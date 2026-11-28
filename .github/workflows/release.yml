@@ -79,6 +79,40 @@ jobs:
 
       - run: npm ci
 
+      # 版本号只认 tag：剥掉 v 前缀后写进 tauri.conf.json 与 Cargo.toml。
+      # 安装包文件名、macOS Info.plist、Windows exe 资源版本都从这两处取，
+      # 漏改一处就会出现「release 标题是 v0.2.0、资产却叫 0.1.0」。
+      # package.json 的 version 不参与打包，故意不动。
+      # 用 workflow_dispatch 手动跑时 ref 不是 tag，跳过注入、沿用仓库里的值。
+      - name: 用 tag 对齐应用版本
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "应用版本 = $VERSION"
+          node -e '
+            const fs = require("node:fs");
+            const v = process.argv[1];
+            const write = (path, re) => {
+              const src = fs.readFileSync(path, "utf8");
+              let hit = false;
+              // 只替换第一处：顶层 version / [package] 的首个 version
+              const next = src.replace(re, (m, head, _old, tail) => {
+                hit = true;
+                return head + v + tail;
+              });
+              if (!hit) throw new Error(path + " 未匹配到版本字段");
+              fs.writeFileSync(path, next);
+            };
+            write("src-tauri/tauri.conf.json", /("version"\s*:\s*")([^"]*)(")/);
+            write("src-tauri/Cargo.toml", /(^version = ")([^"]*)(")/m);
+          ' "$VERSION"
+          # Cargo.lock 里本包版本跟着走，别让构建现场去改锁文件。
+          # 工作目录是仓库根，必须显式指 --manifest-path（根目录没有 Cargo.toml）
+          cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 > /dev/null
+          grep -m1 '"version"' src-tauri/tauri.conf.json
+          grep -m1 '^version = ' src-tauri/Cargo.toml
+
       # macOS 签名：Tauri 用 `var_os("APPLE_CERTIFICATE")` 判断要不要签，
       # **空字符串也算 Some**，所以只把证书项留空是不够的，必须整个 env 不出现。
       # 于是拆成两步：配置了证书的走签名那步，否则走干净的那步。

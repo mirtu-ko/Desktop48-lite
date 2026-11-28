@@ -9,6 +9,7 @@
 //! - 播放路径带 per-session token：只有拿到 `createLiveStream` 返回值的一方才能触发 FFmpeg；
 //! - Origin 白名单只放 Tauri WebView 与开发服务器；
 //! - 每个播放请求一个 FFmpeg，客户端断开 / 10 秒无数据即结束响应并杀进程；
+//! - **首帧门控**：拿到第一块数据才发 200，上游拒连 / 未开播时回 502、迟迟不来回 504；
 //! - `stopLiveStream` 立即撤销会话并中止所有在途转流。
 
 use std::collections::HashMap;
@@ -28,7 +29,7 @@ use bytes::Bytes;
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::net;
@@ -36,6 +37,13 @@ use crate::net;
 pub const SERVER_HOST: &str = "127.0.0.1";
 /// 首帧迟迟不来 / 上游 TCP 活着但不再吐数据时，主动结束响应，交给播放器重连。
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 等首帧的上限，**必须小于** `STREAM_IDLE_TIMEOUT`：转流任务自己的空闲超时也会在
+/// 首块数据前触发，两个计时器同时到点就分不清该回 504 还是 502 了。
+#[cfg(not(test))]
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+/// 单测缩短超时，但留出 macOS 首次执行脚本的安全扫描余量（~0.45s）。
+#[cfg(test)]
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 /// 单场直播最多并发几条转流：播放器重连时新旧连接可能短暂并存，
 /// 留一点余量，但绝不能让人在本机循环 GET 把进程数打满（每个都是 FFmpeg）。
 const MAX_STREAMS_PER_SESSION: usize = 3;
@@ -53,6 +61,15 @@ struct Session {
     ffmpeg_path: PathBuf,
     /// 每次 `create_session` 重新生成；旧 token 立即失效（含在途连接的重连）。
     token: String,
+}
+
+/// 转流任务对「首帧」的唯一回报：响应头在此之前不发。
+/// 任务没回报就结束（sender 被 drop）等价于「FFmpeg 没吐数据就退出了」。
+enum FirstFrame {
+    /// 第一块 FLV 数据已进入响应通道
+    Ready,
+    /// 读 stdout 失败，附带错误文案
+    ReadError(String),
 }
 
 type ActiveEntry = (u64, watch::Sender<bool>);
@@ -347,10 +364,8 @@ fn router(inner: Arc<Inner>) -> Router {
 }
 
 fn allowed_origin(origin: &str) -> bool {
-    // Tauri 生产环境：macOS/Linux 自定义协议或 Windows 的 tauri.localhost。
-    // 开发环境固定 1420（vite strictPort）；file:// / null 兼容旧打包形态。
-    origin == "null"
-        || origin.starts_with("file://")
+    // 放行 Tauri / Vite(1420) / file://；拒绝 "null" 以防本地沙箱页面跨源访问。
+    origin.starts_with("file://")
         || origin == "tauri://localhost"
         || origin == "http://tauri.localhost"
         || origin == "https://tauri.localhost"
@@ -520,10 +535,11 @@ async fn live_flv(
         .arg("-f")
         .arg("flv")
         .arg("pipe:1")
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    crate::platform::hide_console_window(&mut command);
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -555,13 +571,32 @@ async fn live_flv(
     }
 
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
-    let active_id = inner.register_active(live_id, cancel_tx);
+    let mut wait_cancel = cancel_rx.clone();
+    let active_id = inner.register_active(live_id, cancel_tx.clone());
+    // 首帧门控期间若客户端提前断开，drop 时立即取消并杀掉 FFmpeg。
+    struct CancelOnDrop {
+        sender: watch::Sender<bool>,
+        armed: bool,
+    }
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = self.sender.send(true);
+            }
+        }
+    }
+    let mut cancel_guard = CancelOnDrop {
+        sender: cancel_tx.clone(),
+        armed: true,
+    };
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let (first_tx, first_rx) = oneshot::channel::<FirstFrame>();
     let inner_for_task = inner.clone();
     let live_id_owned = live_id.to_string();
 
     tokio::spawn(async move {
         let mut buf = vec![0u8; 64 * 1024];
+        let mut first_tx = Some(first_tx);
         loop {
             tokio::select! {
                 changed = cancel_rx.changed() => {
@@ -577,6 +612,11 @@ async fn live_flv(
                         }
                         Ok(Ok(0)) => break,
                         Ok(Ok(n)) => {
+                            // 首块数据**留在通道里**原样交给响应体，这里只回报「可以发 200 了」，
+                            // 免得为了先看一眼再拼回去而多拷一份字节。
+                            if let Some(sender) = first_tx.take() {
+                                let _ = sender.send(FirstFrame::Ready);
+                            }
                             let chunk = Bytes::copy_from_slice(&buf[..n]);
                             if tx.send(Ok(chunk)).await.is_err() {
                                 break;
@@ -584,7 +624,9 @@ async fn live_flv(
                         }
                         Ok(Err(err)) => {
                             eprintln!("[media] 读取 {live_id_owned} 流失败: {err}");
-                            let _ = tx.send(Err(err)).await;
+                            if let Some(sender) = first_tx.take() {
+                                let _ = sender.send(FirstFrame::ReadError(err.to_string()));
+                            }
                             break;
                         }
                     }
@@ -599,6 +641,44 @@ async fn live_flv(
         eprintln!("[media] {live_id_owned} 转流进程已退出");
     });
 
+    // 首帧门控：拿到第一块数据才发 200。
+    // 直接回 200 + 空流的话，上游拒连 / 流已结束时播放器会先当成「流已建立」，
+    // 一路走到响应自然结束才报错；这里让失败在响应头阶段就变成真实状态码。
+    let first = tokio::select! {
+        // 会话被 stop（切场 / 关播放器）：转流已被取消，没有再等的意义
+        _ = wait_cancel.changed() => {
+            let _ = cancel_tx.send(true);
+            return error_response(StatusCode::BAD_GATEWAY, "直播流已停止", origin);
+        }
+        first = tokio::time::timeout(FIRST_FRAME_TIMEOUT, first_rx) => first,
+    };
+    match first {
+        Ok(Ok(FirstFrame::Ready)) => {}
+        // 读 stdout 就失败了（管道被关等）：FFmpeg 已经起来但吐不出数据
+        Ok(Ok(FirstFrame::ReadError(err))) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("读取直播流失败: {err}"),
+                origin,
+            );
+        }
+        // 转流任务没回报首帧就结束了：FFmpeg 立刻退出（上游拒连 / 推流已停）
+        Ok(Err(_)) => {
+            eprintln!("[media] {live_id} 未产出首帧即结束（上游未开播或推流已中断）");
+            return error_response(StatusCode::BAD_GATEWAY, "直播流未产出数据", origin);
+        }
+        // 超时：FFmpeg 还活着但一直拿不到数据
+        Err(_) => {
+            eprintln!(
+                "[media] {live_id} 超过 {}ms 未等到首帧，结束响应",
+                FIRST_FRAME_TIMEOUT.as_millis()
+            );
+            let _ = cancel_tx.send(true);
+            return error_response(StatusCode::GATEWAY_TIMEOUT, "等待直播流超时", origin);
+        }
+    }
+
+    cancel_guard.armed = false;
     let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
@@ -641,6 +721,42 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
         script
+    }
+
+    /// 只做一件事就退出的假 FFmpeg：用来模拟「上游拒连 / 推流已停」。
+    #[cfg(unix)]
+    fn fake_ffmpeg_with_body(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let script = dir.join(name);
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    /// 本机真实 FFmpeg（没有就跳过用例：CI 上不保证装了）。
+    fn real_ffmpeg() -> Option<PathBuf> {
+        [
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/usr/bin/ffmpeg",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+    }
+
+    /// 等转流登记清空：错误响应返回后 FFmpeg 是异步退出的。
+    async fn wait_until_idle(media: &MediaServer) {
+        for _ in 0..100 {
+            if media.inner.active.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("转流登记没有在 2s 内清空");
     }
 
     #[test]
@@ -723,6 +839,113 @@ mod tests {
 
         media.cleanup();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 上游拒连 / 推流已停：FFmpeg 起来了但一块数据都没吐。
+    /// 以前这里会先回 200 再空结束，播放器要等响应自然收尾才知道失败；
+    /// 现在首帧没到就不发 200，直接 502。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exits_before_first_frame_returns_502() {
+        let dir = temp_dir("no-first-frame");
+        let script = fake_ffmpeg_with_body(
+            &dir,
+            "ffmpeg",
+            "echo 'rtmp://idol.tv.48.cn/live/x: Connection refused' >&2\nexit 1",
+        );
+        let media = MediaServer::new();
+        media.start().unwrap();
+        let session = media
+            .create_session("dead-live", "rtmp://idol.tv.48.cn/live/dead", script)
+            .unwrap();
+
+        let response = reqwest::Client::new()
+            .get(&session.url)
+            .header(header::ORIGIN, "http://localhost:1420")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        // 错误响应也要带 CORS：否则播放器连状态码都读不到，只能报「网络错误」
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("http://localhost:1420")
+        );
+
+        wait_until_idle(&media).await;
+        media.cleanup();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FFmpeg 活着但一直拿不到数据（RTMP 握手卡住）：超时回 504，并顺手掐掉进程。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn silent_ffmpeg_returns_504_and_kills_process() {
+        let dir = temp_dir("hang");
+        let script = fake_ffmpeg_with_body(&dir, "ffmpeg", "sleep 30");
+        let media = MediaServer::new();
+        media.start().unwrap();
+        let session = media
+            .create_session("hang-live", "rtmp://idol.tv.48.cn/live/hang", script)
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let response = reqwest::Client::new()
+            .get(&session.url)
+            .header(header::ORIGIN, "http://localhost:1420")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        // 必须由 FIRST_FRAME_TIMEOUT 决定，不能一直挂着
+        assert!(
+            started.elapsed() < STREAM_IDLE_TIMEOUT,
+            "首帧超时应早于流空闲超时"
+        );
+
+        wait_until_idle(&media).await;
+        media.cleanup();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 实机：真实 FFmpeg 打真实（不可达 / 未开播）的 RTMP 地址。
+    /// 结论只要求「不是假 200」——具体是立刻失败（502）还是握手卡住（504）都算对。
+    #[tokio::test]
+    async fn real_ffmpeg_never_fakes_a_200() {
+        let Some(ffmpeg) = real_ffmpeg() else {
+            eprintln!("[media] 本机没有 ffmpeg，跳过实机用例");
+            return;
+        };
+        let media = MediaServer::new();
+        media.start().unwrap();
+        let session = media
+            .create_session("probe-live", "rtmp://idol.tv.48.cn/live/probe", ffmpeg)
+            .unwrap();
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(30),
+            reqwest::Client::new()
+                .get(&session.url)
+                .header(header::ORIGIN, "http://localhost:1420")
+                .send(),
+        )
+        .await
+        .expect("请求不应挂过 30s")
+        .unwrap();
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+            ),
+            "未开播的流不应返回 {}",
+            response.status()
+        );
+
+        wait_until_idle(&media).await;
+        media.cleanup();
     }
 
     /// 会话 token（测试用：直接读内部表，不经过 URL 解析）。

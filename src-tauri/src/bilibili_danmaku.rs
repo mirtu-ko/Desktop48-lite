@@ -7,17 +7,20 @@
 //! 必须放 Rust：渲染层直接建 WS 会绕过出口白名单，而且没有 brotli 解不了 `protover=3`。
 //! 失败一律静默降级——弹幕拿不到不能影响播放，除首次握手外不向渲染层抛错。
 //!
-//! 本文件只做「一个房间一条连接 + 订阅者 fan-out」，与会话生命周期无关的部分
-//! （谁订阅了哪个房间）在 `bridge.rs` 的通道里。
+//! 两个层次：`DanmakuSession` = 一个房间一条连接；`DanmakuSessions` = 「房间 → 会话 +
+//! 订阅者（窗口 label）」的表。同一窗口重复 `start` 只登记一次，最后一个订阅者离开才关连接；
+//! 窗口销毁由 `float_window` 的 `Destroyed` 调 `stop_window` 兜底（关窗不会触发渲染层退订）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::broadcast;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -49,6 +52,12 @@ const PACKET_HEADER_SIZE: usize = 16;
 const OP_HEARTBEAT: u32 = 2;
 const OP_MESSAGE: u32 = 5;
 const OP_AUTH: u32 = 7;
+/// 鉴权回包：`{"code":0}` 才算这次连接真的可用（正文偶尔是空包）
+const OP_AUTH_REPLY: u32 = 8;
+/// 鉴权被服务端明确拒绝（token 失效）：先换 token 重来，连续失败再放弃。
+const AUTH_FAILED: &str = "弹幕鉴权失败";
+/// 连续鉴权失败上限：换过 token 仍被拒说明不是 token 的问题，再退避也没用。
+const AUTH_FAIL_LIMIT: u32 = 3;
 const HEARTBEAT_BODY: &str = "[object Object]";
 /// 鉴权时请求的协议版本：3 = 正文为 brotli 压缩
 const PROTOVER: u32 = 3;
@@ -162,7 +171,7 @@ fn append_packets(buffer: &[u8], out: &mut Vec<Packet>, depth: usize) {
         }
         out.push(Packet {
             op,
-            body: if op == OP_MESSAGE {
+            body: if op == OP_MESSAGE || op == OP_AUTH_REPLY {
                 serde_json::from_slice(body).ok()
             } else {
                 None
@@ -171,17 +180,29 @@ fn append_packets(buffer: &[u8], out: &mut Vec<Packet>, depth: usize) {
     }
 }
 
+/// 单帧解压上限（4 MiB）：防止异常或恶意压缩包导致内存暴涨。
+const MAX_INFLATE_BYTES: u64 = 4 * 1024 * 1024;
+
 fn inflate_body(body: &[u8], protover: u16) -> Option<Vec<u8>> {
     use std::io::Read as _;
     let mut out = Vec::new();
+    let limit = MAX_INFLATE_BYTES + 1;
     if protover == BROTLI_PROTOVER {
         brotli::Decompressor::new(body, 4096)
+            .take(limit)
             .read_to_end(&mut out)
             .ok()?;
     } else {
         flate2::read::ZlibDecoder::new(body)
+            .take(limit)
             .read_to_end(&mut out)
             .ok()?;
+    }
+    if out.len() as u64 > MAX_INFLATE_BYTES {
+        log_line(&format!(
+            "[danmaku] 丢弃超过解压上限（{MAX_INFLATE_BYTES} 字节）的压缩帧"
+        ));
+        return None;
     }
     Some(out)
 }
@@ -484,19 +505,25 @@ struct SessionState {
 pub struct DanmakuSession {
     pub room_id: u64,
     batches: broadcast::Sender<DanmakuBatch>,
-    closed: Arc<AtomicBool>,
+    /// 关闭信号：用 watch 而不是标志位轮询——读循环卡在 `reader.next()` 时只有它能把人叫醒。
+    /// watch 保留当前值，订阅方晚一步也能立刻看到 true（`Notify` 的许可会丢）。
+    closed: watch::Sender<bool>,
     reconnect_attempt: AtomicU64,
+    /// 连续鉴权失败次数：只在连上并跑到结束（说明 token 可用）时清零
+    auth_failed: AtomicU32,
 }
 
 impl DanmakuSession {
-    /// 起会话：握手 + 建连 + 后台读帧。`Ok(None)` = 握手失败（房间号 / WBI 被拒）。
+    /// 起会话：握手 + 建连 + 后台读帧。`Err` = 握手失败（房间号 / WBI 被拒）。
     pub async fn start(room_id: u64, http: reqwest::Client) -> Result<Arc<Self>, String> {
         let (batches, _) = broadcast::channel(64);
+        let (closed, _) = watch::channel(false);
         let session = Arc::new(Self {
             room_id,
             batches,
-            closed: Arc::new(AtomicBool::new(false)),
+            closed,
             reconnect_attempt: AtomicU64::new(0),
+            auth_failed: AtomicU32::new(0),
         });
 
         let state = handshake(&http, room_id).await?;
@@ -518,8 +545,26 @@ impl DanmakuSession {
         self.batches.subscribe()
     }
 
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        let _ = self.closed.send(true);
+    }
+
+    /// 等到会话被关闭（已关闭则立即返回）。
+    async fn wait_closed(&self) {
+        let mut rx = self.closed.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        // 只关心「变成 true」，中间值变化不算
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
     }
 
     async fn run_loop(
@@ -529,7 +574,7 @@ impl DanmakuSession {
         buvid: String,
     ) {
         loop {
-            if self.closed.load(Ordering::Relaxed) {
+            if self.is_closed() {
                 return;
             }
             let attempt = self.reconnect_attempt.load(Ordering::Relaxed) as u32;
@@ -542,15 +587,39 @@ impl DanmakuSession {
             match self.connect_once(&url, &state, &buvid).await {
                 Ok(()) => {
                     // 正常关闭（本端主动 close）：直接退出
-                    if self.closed.load(Ordering::Relaxed) {
+                    if self.is_closed() {
                         return;
                     }
+                    // 连上并跑到了收尾，说明这份 token 是通的
+                    self.auth_failed.store(0, Ordering::Relaxed);
                 }
                 Err(err) => {
                     log_line(&format!("[danmaku] 房间 {} 连接失败: {err}", self.room_id));
+                    if err.contains(AUTH_FAILED) {
+                        self.auth_failed.fetch_add(1, Ordering::Relaxed);
+                        let failures = self.auth_failed.load(Ordering::Relaxed);
+                        if failures >= AUTH_FAIL_LIMIT {
+                            // 换过 token 还是被拒：不是 token 的问题（IP / 风控），
+                            // 再退避也只会一直占着房间的会话位。关掉，等重新订阅。
+                            log_line(&format!(
+                                "[danmaku] 房间 {} 连续 {failures} 次鉴权失败，停止重连（等重新订阅）",
+                                self.room_id
+                            ));
+                            self.close();
+                            return;
+                        }
+                        // 同一份废 token 重连几次都是同样的结果：先换一份再试
+                        match handshake(&http, self.room_id).await {
+                            Ok(next) => state = next,
+                            Err(err) => log_line(&format!(
+                                "[danmaku] 房间 {} 重新握手失败: {err}",
+                                self.room_id
+                            )),
+                        }
+                    }
                 }
             }
-            if self.closed.load(Ordering::Relaxed) {
+            if self.is_closed() {
                 return;
             }
             self.reconnect_attempt.fetch_add(1, Ordering::Relaxed);
@@ -568,7 +637,11 @@ impl DanmakuSession {
                 }
             }
             let delay = (RECONNECT_BASE_MS * 2u64.pow(attempt.min(5))).min(RECONNECT_MAX_MS);
-            tokio::time::sleep(Duration::from_millis(delay)).await;
+            // 退避期间关会话也要立刻退出：最长 30s 的 sleep 不能拿来拖住会话回收
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                _ = self.wait_closed() => return,
+            }
         }
     }
 
@@ -596,8 +669,8 @@ impl DanmakuSession {
             .map_err(|err| format!("连接弹幕服务器失败: {err}"))?;
         let (mut writer, mut reader) = socket.split();
 
-        // 连上即清零：退避计数语义是「连续失败次数」
-        self.reconnect_attempt.store(0, Ordering::Relaxed);
+        // 退避计数不在这里清零：TCP 连上不代表 token 还有效（服务端会先接受鉴权再踢），
+        // 「连上就清零」会让失效 token 永远到不了重新握手的阈值，弹幕就此永久消失。
         writer
             .send(Message::Binary(
                 pack_packet(
@@ -614,7 +687,7 @@ impl DanmakuSession {
         let heartbeat = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
-                if closed.load(Ordering::Relaxed) {
+                if *closed.borrow() {
                     return;
                 }
                 let packet = pack_packet(HEARTBEAT_BODY, OP_HEARTBEAT);
@@ -627,6 +700,12 @@ impl DanmakuSession {
         // 读帧 + 攒批
         let mut pending: Vec<LiveDanmaku> = Vec::new();
         let mut flush_timer: Option<tokio::time::Instant> = None;
+        let mut closed_rx = self.closed.subscribe();
+        // 订阅前一刻刚好被关闭：`changed()` 只等「之后的变化」，这里不拦就永远等不到
+        if *closed_rx.borrow() {
+            heartbeat.abort();
+            return Ok(());
+        }
         loop {
             let timeout = match flush_timer {
                 Some(deadline) => {
@@ -641,58 +720,83 @@ impl DanmakuSession {
                 }
                 None => Duration::from_secs(5),
             };
-            match tokio::time::timeout(timeout, reader.next()).await {
-                Ok(Some(Ok(Message::Binary(data)))) => {
-                    let mut found = 0usize;
-                    for (op, body) in unpack_packets(&data) {
-                        if op != OP_MESSAGE {
-                            continue;
-                        }
-                        let Some(body) = body else { continue };
-                        let items = extract_danmaku(&body);
-                        if items.is_empty() {
-                            let ignored = list_commands(&body);
-                            if !ignored.is_empty() {
-                                log_line(&format!(
-                                    "[danmaku] 房间 {} 丢弃非弹幕指令: {}",
-                                    self.room_id,
-                                    ignored.join(",")
-                                ));
-                            }
-                            continue;
-                        }
-                        found += items.len();
-                        pending.extend(items);
-                        if pending.len() > MAX_PENDING {
-                            let drop = pending.len() - MAX_PENDING;
-                            pending.drain(..drop);
-                        }
-                    }
-                    if found > 0 && flush_timer.is_none() {
-                        flush_timer = Some(tokio::time::Instant::now() + BATCH_INTERVAL);
-                    }
-                }
-                Ok(Some(Ok(Message::Ping(payload)))) => {
-                    let _ = payload;
-                }
-                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
+            // 热门房间几乎不会有 5 秒静默，只在读超时里看关闭标志会让会话永远退不掉
+            tokio::select! {
+                _ = closed_rx.changed() => {
                     heartbeat.abort();
                     return Ok(());
                 }
-                Ok(Some(Ok(_))) => {}
-                Ok(Some(Err(err))) => {
-                    heartbeat.abort();
-                    return Err(format!("弹幕连接错误: {err}"));
-                }
-                Err(_) => {
-                    if self.closed.load(Ordering::Relaxed) {
+                read = tokio::time::timeout(timeout, reader.next()) => match read {
+                    Ok(Some(Ok(Message::Binary(data)))) => {
+                        let mut found = 0usize;
+                        for (op, body) in unpack_packets(&data) {
+                            if op == OP_AUTH_REPLY {
+                                match auth_code(&body) {
+                                    // 空包当成通过：部分节点不回正文，认死理会陷入无限重连
+                                    Some(0) | None => {
+                                        self.reconnect_attempt.store(0, Ordering::Relaxed);
+                                    }
+                                    Some(code) => {
+                                        heartbeat.abort();
+                                        return Err(format!("{AUTH_FAILED}: code={code}"));
+                                    }
+                                }
+                                continue;
+                            }
+                            if op != OP_MESSAGE {
+                                continue;
+                            }
+                            // 收到业务报文同样说明管道可用：token 过期只影响新连接，不影响在途的
+                            self.reconnect_attempt.store(0, Ordering::Relaxed);
+                            let Some(body) = body else { continue };
+                            let items = extract_danmaku(&body);
+                            if items.is_empty() {
+                                let ignored = list_commands(&body);
+                                if !ignored.is_empty() {
+                                    log_line(&format!(
+                                        "[danmaku] 房间 {} 丢弃非弹幕指令: {}",
+                                        self.room_id,
+                                        ignored.join(",")
+                                    ));
+                                }
+                                continue;
+                            }
+                            found += items.len();
+                            pending.extend(items);
+                            if pending.len() > MAX_PENDING {
+                                let drop = pending.len() - MAX_PENDING;
+                                pending.drain(..drop);
+                            }
+                        }
+                        if found > 0 && flush_timer.is_none() {
+                            flush_timer = Some(tokio::time::Instant::now() + BATCH_INTERVAL);
+                        }
+                    }
+                    Ok(Some(Ok(Message::Ping(payload)))) => {
+                        let _ = payload;
+                    }
+                    Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
                         heartbeat.abort();
                         return Ok(());
                     }
-                }
+                    Ok(Some(Ok(_))) => {}
+                    Ok(Some(Err(err))) => {
+                        heartbeat.abort();
+                        return Err(format!("弹幕连接错误: {err}"));
+                    }
+                    // 读超时：交给循环顶部继续等（服务端静默不等于断开）
+                    Err(_) => {}
+                },
             }
         }
     }
+}
+
+/// 鉴权回包的 `code`：`None` = 空包或没有该字段。
+fn auth_code(body: &Option<serde_json::Value>) -> Option<i64> {
+    body.as_ref()
+        .and_then(|body| body.get("code"))
+        .and_then(|code| code.as_i64())
 }
 
 fn flush_batch(
@@ -822,10 +926,72 @@ async fn resolve_buvid(http: &reqwest::Client) -> String {
     random.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
-/// 供桥层持有：`roomId → 会话`。
+/// 转发回调：把批次推给某个窗口。
+type Deliver = dyn Fn(DanmakuBatch) + Send + Sync;
+
+/// 一个房间的会话 + 各窗口的转发任务。
+struct RoomEntry {
+    /// `None` = 握手还没回来，这条只是占位：让握手期间的 `stop` 能记下「人已经走了」
+    session: Option<Arc<DanmakuSession>>,
+    /// 握手期间登记的订阅者（拿到会话后立刻转成泵）
+    waiting: HashMap<String, Arc<Deliver>>,
+    /// 订阅窗口 label → 转发任务；最后一个走掉才关连接。
+    /// 同一个 label 只登记一次：浮窗「关掉再开同一场」复用了 label，重复登记就是双份弹幕。
+    pumps: HashMap<String, JoinHandle<()>>,
+}
+
+impl RoomEntry {
+    fn placeholder() -> Self {
+        Self {
+            session: None,
+            waiting: HashMap::new(),
+            pumps: HashMap::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.waiting.is_empty() && self.pumps.is_empty()
+    }
+
+    /// 登记订阅并起泵。同 label 已登记则不动——这是「重复 start」的唯一收口。
+    fn attach(&mut self, subscriber: &str, deliver: Arc<Deliver>, session: &Arc<DanmakuSession>) {
+        if self.pumps.contains_key(subscriber) {
+            return;
+        }
+        let mut receiver = session.subscribe();
+        let pump = tokio::spawn(async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(batch) => deliver(batch),
+                    // 追不上进度只丢批次，不断订阅
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    // 会话关闭 → 发送端 drop
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+        self.pumps.insert(subscriber.to_string(), pump);
+    }
+
+    /// 握手完成后把等待中的订阅者转成泵。
+    fn attach_waiting(&mut self, session: &Arc<DanmakuSession>) {
+        let waiting: Vec<(String, Arc<Deliver>)> = self.waiting.drain().collect();
+        for (label, deliver) in waiting {
+            self.attach(&label, deliver, session);
+        }
+    }
+}
+
+/// 供桥层持有：`roomId → 会话 + 订阅者`。
+///
+/// 锁只用 `std::sync::Mutex`：临界区里没有 await（握手在锁外），所以 `stop` / `stop_window`
+/// 能直接给同步调用点用（窗口 `Destroyed`、进程退出）。
 #[derive(Default)]
 pub struct DanmakuSessions {
-    sessions: Mutex<std::collections::HashMap<u64, Arc<DanmakuSession>>>,
+    rooms: std::sync::Mutex<HashMap<u64, RoomEntry>>,
+    /// 每房间一把起会话的锁：握手要几秒，期间同房间的第二次 start 必须排队而不是并建一条连接。
+    /// 只增不减：每条只是一个待用 Arc，量级等于「看过多少个房间」，不做回收（删掉会让并发 start 各自新建一把锁）。
+    starting: std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl DanmakuSessions {
@@ -833,50 +999,182 @@ impl DanmakuSessions {
         Self::default()
     }
 
-    /// 起会话（已存在则复用）；返回是否新建。
-    pub async fn start(&self, room_id: u64, http: reqwest::Client) -> Result<bool, String> {
-        {
-            let guard = self.sessions.lock().await;
-            if guard.contains_key(&room_id) {
-                return Ok(false);
-            }
-        }
-        let session = DanmakuSession::start(room_id, http).await?;
-        self.sessions.lock().await.insert(room_id, session);
-        Ok(true)
-    }
-
-    pub async fn subscribe(&self, room_id: u64) -> Option<broadcast::Receiver<DanmakuBatch>> {
-        self.sessions
+    fn lock_rooms(&self) -> std::sync::MutexGuard<'_, HashMap<u64, RoomEntry>> {
+        self.rooms
             .lock()
-            .await
-            .get(&room_id)
-            .map(|session| session.subscribe())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub async fn stop(&self, room_id: u64) -> bool {
-        let removed = self.sessions.lock().await.remove(&room_id);
-        match removed {
-            Some(session) => {
-                session.close();
-                true
-            }
-            None => false,
-        }
+    fn lock_starting(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<tokio::sync::Mutex<()>>>> {
+        self.starting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub async fn cleanup(&self) {
-        let drained: Vec<Arc<DanmakuSession>> = {
-            let mut guard = self.sessions.lock().await;
-            guard.drain().map(|(_, session)| session).collect()
+    /// 起会话并登记订阅（同房间复用连接，同窗口重复调用只登记一次）。
+    ///
+    /// `Ok(())` = 会话可用；`Err` = 握手失败，渲染层据此提示一次。
+    pub async fn start<F>(
+        &self,
+        room_id: u64,
+        subscriber: &str,
+        http: reqwest::Client,
+        deliver: F,
+    ) -> Result<(), String>
+    where
+        F: Fn(DanmakuBatch) + Send + Sync + 'static,
+    {
+        let start_lock = {
+            let mut guard = self.lock_starting();
+            guard
+                .entry(room_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
         };
-        for session in drained {
-            session.close();
+        let _serial = start_lock.lock().await;
+
+        let deliver: Arc<Deliver> = Arc::new(deliver);
+        let reuse = {
+            let mut guard = self.lock_rooms();
+            // 会话已终态（鉴权失败 / 对端关闭）时旧 pump 早已退出，再挂上去新窗口
+            // 就永远收不到弹幕。整条记录作废，让它落到下面重新握手。
+            let dead = guard
+                .get(&room_id)
+                .and_then(|entry| entry.session.as_ref())
+                .is_some_and(|session| session.is_closed());
+            if dead && let Some(stale) = guard.remove(&room_id) {
+                for (_, pump) in stale.pumps {
+                    pump.abort();
+                }
+                log_line(&format!(
+                    "[danmaku] 房间 {room_id} 丢弃已终结的会话，重新握手"
+                ));
+            }
+            match guard.get_mut(&room_id) {
+                Some(entry) => match entry.session.clone() {
+                    Some(session) => {
+                        entry.attach(subscriber, deliver.clone(), &session);
+                        true
+                    }
+                    None => {
+                        // 只可能是本函数上一轮的占位（start 已按房间串行），登记等人回来
+                        entry
+                            .waiting
+                            .insert(subscriber.to_string(), deliver.clone());
+                        true
+                    }
+                },
+                None => false,
+            }
+        };
+        if reuse {
+            return Ok(());
+        }
+        // 先落占位再握手：这中间窗口关掉时，stop 能把它连同订阅一起删掉
+        let mut entry = RoomEntry::placeholder();
+        entry.waiting.insert(subscriber.to_string(), deliver);
+        self.lock_rooms().insert(room_id, entry);
+
+        match DanmakuSession::start(room_id, http).await {
+            Ok(session) => {
+                let orphan = {
+                    let mut guard = self.lock_rooms();
+                    match guard.get_mut(&room_id) {
+                        Some(entry) => {
+                            entry.session = Some(session.clone());
+                            entry.attach_waiting(&session);
+                            // 占位还在但一个人都没剩（握手期间退了订又没删掉）：等于没人要
+                            if entry.is_empty() {
+                                guard.remove(&room_id);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        // 握手期间订阅者走光，占位已被 stop 收走：连上也没人收
+                        None => true,
+                    }
+                };
+                if orphan {
+                    session.close();
+                    log_line(&format!(
+                        "[danmaku] 房间 {room_id} 握手期间订阅者已离开，丢弃连接"
+                    ));
+                }
+                Ok(())
+            }
+            Err(err) => {
+                // 占位必须删：留着会让下次 start 以为已有会话而直接返回 Ok
+                self.lock_rooms().remove(&room_id);
+                Err(err)
+            }
         }
     }
 
-    pub async fn active_rooms(&self) -> Vec<u64> {
-        self.sessions.lock().await.keys().copied().collect()
+    /// 退订某窗口；最后一个订阅者离开时关连接。
+    pub fn stop(&self, room_id: u64, subscriber: &str) {
+        let removed = {
+            let mut guard = self.lock_rooms();
+            let Some(entry) = guard.get_mut(&room_id) else {
+                return;
+            };
+            entry.waiting.remove(subscriber);
+            if let Some(pump) = entry.pumps.remove(subscriber) {
+                pump.abort();
+            }
+            if !entry.is_empty() {
+                return;
+            }
+            guard.remove(&room_id)
+        };
+        if let Some(entry) = removed {
+            match entry.session {
+                Some(session) => {
+                    session.close();
+                    log_line(&format!("[danmaku] 房间 {room_id} 会话已停止"));
+                }
+                // 占位被删即可：start 拿到会话后会看到空位自行丢弃
+                None => log_line(&format!("[danmaku] 房间 {room_id} 取消握手中的会话")),
+            }
+        }
+    }
+
+    /// 窗口销毁兜底：该窗口的所有订阅一并退掉（播放窗关闭不触发渲染层退订）。
+    pub fn stop_window(&self, subscriber: &str) {
+        let rooms: Vec<u64> = {
+            let guard = self.lock_rooms();
+            guard
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.pumps.contains_key(subscriber) || entry.waiting.contains_key(subscriber)
+                })
+                .map(|(room, _)| *room)
+                .collect()
+        };
+        for room in rooms {
+            self.stop(room, subscriber);
+        }
+    }
+
+    pub fn cleanup(&self) {
+        let drained: Vec<RoomEntry> = {
+            let mut guard = self.lock_rooms();
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in drained {
+            if let Some(session) = entry.session {
+                session.close();
+            }
+            for (_, pump) in entry.pumps {
+                pump.abort();
+            }
+        }
+    }
+
+    pub fn active_rooms(&self) -> Vec<u64> {
+        self.lock_rooms().keys().copied().collect()
     }
 }
 
@@ -913,6 +1211,56 @@ mod tests {
         assert_eq!(parsed[1].0, OP_HEARTBEAT);
         // 心跳包正文不解析成 JSON
         assert!(parsed[1].1.is_none());
+    }
+
+    #[test]
+    fn auth_reply_body_is_parsed() {
+        let parsed = unpack_packets(&pack_packet("{\"code\":0}", OP_AUTH_REPLY));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, OP_AUTH_REPLY);
+        assert_eq!(auth_code(&parsed[0].1), Some(0));
+        // 空正文当成通过：不能因为「没解析出 code」就判鉴权失败
+        assert_eq!(auth_code(&None), None);
+    }
+
+    /// 同一窗口重复 start 只能有一条转发任务：浮窗「关掉再开同一场」label 不变，
+    /// 多建一条泵就是把每条弹幕推两遍（P0：弹幕成倍重复）。
+    #[tokio::test]
+    async fn same_subscriber_gets_one_pump() {
+        fn test_session(room_id: u64) -> Arc<DanmakuSession> {
+            let (batches, _) = broadcast::channel(8);
+            let (closed, _) = watch::channel(false);
+            Arc::new(DanmakuSession {
+                room_id,
+                batches,
+                closed,
+                reconnect_attempt: AtomicU64::new(0),
+                auth_failed: AtomicU32::new(0),
+            })
+        }
+
+        let session = test_session(7);
+        let hits = Arc::new(AtomicU64::new(0));
+        let mut entry = RoomEntry::placeholder();
+        entry.session = Some(session.clone());
+        for _ in 0..3 {
+            let hits = hits.clone();
+            entry.attach(
+                "live:9",
+                Arc::new(move |_| {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                }),
+                &session,
+            );
+        }
+        assert_eq!(entry.pumps.len(), 1, "重复 attach 不应多建转发任务");
+
+        let _ = session.batches.send(DanmakuBatch {
+            room_id: 7,
+            items: Vec::new(),
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 1, "一批只推一次");
     }
 
     #[test]

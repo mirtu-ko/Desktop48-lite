@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { FEEDBACK_CONTACT_MAX, FEEDBACK_CONTENT_MAX, formatFeedbackMeta } from '@common/feedback'
-import { ChatDotRound, Connection, Refresh } from '@element-plus/icons-vue'
+/**
+ * lite 差异（跟版合并时必读）：
+ * - 无自动更新：use-updater、更新说明预览、下载进度全部移除，版本行是静态 Releases 入口。
+ * - 无缓存占用统计与清理（Tauri 的 WebView 缓存口径与 Electron 不同，全量清理会连 localStorage 偏好一起清）。
+ */
+import { Connection, Refresh } from '@element-plus/icons-vue'
 import { trackEvent } from '@renderer/utils/umami'
 import { ElMessage } from 'element-plus'
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 
 /**
- * 应用组：版本、网络诊断、问题反馈。
- * 诊断与反馈状态只在本组内用，生命周期跟设置页（KeepAlive）一致。
+ * 应用组：版本与网络诊断。
  */
 
 // 版本行：版本号由主进程提供，更新入口固定指向本项目 Releases
@@ -93,67 +96,6 @@ async function handleCopyDiagnose() {
   ElMessage({ message: '诊断结果已复制，可粘贴发给开发者', type: 'success' })
 }
 
-// ===== 问题反馈 =====
-// 报文的采集与发送都在主进程（main/feedback.ts）：渲染层只提交用户输入，
-// 环境摘要由主进程补齐，上报地址也不经过这里。
-
-/** 环境摘要与上报通道可用性；端点未配置时 endpointReady=false，提交按钮禁用 */
-const feedbackState = ref<Awaited<ReturnType<typeof window.mainAPI.feedbackMeta>> | null>(null)
-/** 反馈弹窗：卡片只放入口，输入区在弹窗内，避免设置页被一块长表单撑开 */
-const feedbackDialogVisible = ref(false)
-const feedbackContent = ref('')
-const feedbackContact = ref('')
-const feedbackSubmitting = ref(false)
-
-const feedbackReady = computed(() => feedbackState.value?.endpointReady ?? false)
-/** 剩余可写字数：负数不展示（超长由主进程校验兜底并回报具体原因） */
-const feedbackRemaining = computed(() => FEEDBACK_CONTENT_MAX - feedbackContent.value.length)
-
-async function loadFeedbackMeta() {
-  try {
-    feedbackState.value = await window.mainAPI.feedbackMeta()
-  }
-  catch (error) {
-    console.error('[feedback] 环境摘要读取失败:', error)
-  }
-}
-
-/** 复制环境摘要：不依赖上报通道，端点未配置时仍可用于其它反馈渠道 */
-async function handleCopyFeedbackMeta() {
-  const state = feedbackState.value
-  if (!state)
-    return
-  await navigator.clipboard.writeText(formatFeedbackMeta(state.meta))
-  ElMessage({ message: '环境信息已复制', type: 'success' })
-}
-
-async function handleSubmitFeedback() {
-  if (!feedbackContent.value.trim()) {
-    ElMessage.warning('请先填写问题描述')
-    return
-  }
-  feedbackSubmitting.value = true
-  try {
-    await window.mainAPI.submitFeedback({
-      content: feedbackContent.value,
-      contact: feedbackContact.value,
-    })
-    ElMessage({ message: '反馈已提交，感谢你的反馈', type: 'success' })
-    feedbackContent.value = ''
-    feedbackContact.value = ''
-    feedbackDialogVisible.value = false
-  }
-  catch (error) {
-    // 主进程的报错已按用户可读口径组织（校验失败 / 超时 / HTTP 状态码）
-    ElMessage.error(error instanceof Error ? error.message : '提交失败，请稍后重试')
-  }
-  finally {
-    feedbackSubmitting.value = false
-  }
-}
-
-/** 页面挂载时由父页调用：反馈入口的可用性依赖主进程的环境摘要 */
-defineExpose({ loadFeedbackMeta })
 
 </script>
 
@@ -223,104 +165,6 @@ defineExpose({ loadFeedbackMeta })
       </div>
     </div>
   </section>
-
-  <section class="setting-card glass-card">
-    <div class="setting-row">
-      <span
-        class="row-icon icon-tile"
-        :style="{ '--tile-color': 'var(--color-setting)' }"
-      >
-        <el-icon><ChatDotRound /></el-icon>
-      </span>
-      <div class="row-text row-text--fluid">
-        <div class="row-title">
-          问题反馈
-        </div>
-        <div class="row-desc">
-          描述使用中遇到的问题，提交时会附带版本与运行环境；不收集账号凭据、手机号与聊天内容
-        </div>
-      </div>
-      <div class="row-actions">
-        <el-button
-          type="primary"
-          @click="feedbackDialogVisible = true"
-        >
-          反馈一下
-        </el-button>
-      </div>
-    </div>
-  </section>
-
-  <el-dialog
-    v-model="feedbackDialogVisible"
-    title="问题反馈"
-    width="min(520px, calc(100vw - 32px))"
-    align-center
-    append-to-body
-    :close-on-click-modal="false"
-    :close-on-press-escape="!feedbackSubmitting"
-  >
-    <template #header>
-      <div class="dialog-head">
-        <span class="dialog-head-icon icon-tile" :style="{ '--tile-color': 'var(--color-setting)' }">
-          <el-icon :size="18"><ChatDotRound /></el-icon>
-        </span>
-        <span class="dialog-head-title">问题反馈</span>
-      </div>
-    </template>
-    <div class="feedback-form">
-      <p class="feedback-intro">
-        提交时会附带应用版本、运行平台与客户端身份档，便于定位问题。请勿填写账号密码或他人隐私信息。
-      </p>
-      <div class="feedback-content-field">
-        <el-input
-          v-model="feedbackContent"
-          type="textarea"
-          :rows="6"
-          :maxlength="FEEDBACK_CONTENT_MAX"
-          resize="none"
-          placeholder="发生了什么？例如：进入某成员房间后消息不再刷新，重启应用可恢复"
-        />
-        <div class="feedback-hint">
-          还可输入 {{ feedbackRemaining }} 字
-        </div>
-      </div>
-      <el-input
-        v-model="feedbackContact"
-        :maxlength="FEEDBACK_CONTACT_MAX"
-        placeholder="联系方式（可选，便于回复你）"
-      />
-      <p v-if="!feedbackReady" class="feedback-warn">
-        上报服务尚未配置，暂无法提交；可先复制环境信息通过其它渠道反馈。
-      </p>
-    </div>
-    <template #footer>
-      <div class="feedback-dialog-footer">
-        <el-button
-          :disabled="!feedbackState"
-          @click="handleCopyFeedbackMeta"
-        >
-          复制环境信息
-        </el-button>
-        <div class="feedback-dialog-actions">
-          <el-button
-            :disabled="feedbackSubmitting"
-            @click="feedbackDialogVisible = false"
-          >
-            取消
-          </el-button>
-          <el-button
-            type="primary"
-            :disabled="!feedbackReady"
-            :loading="feedbackSubmitting"
-            @click="handleSubmitFeedback"
-          >
-            提交
-          </el-button>
-        </div>
-      </div>
-    </template>
-  </el-dialog>
 
   <el-dialog
     v-model="diagnoseDialogVisible"
@@ -492,60 +336,5 @@ defineExpose({ loadFeedbackMeta })
   color: var(--el-text-color-primary);
 }
 
-/* 问题反馈弹窗：说明、输入区、字数提示与页脚 */
-.feedback-form {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-/* 正文输入框：字数提示提到右下角，文本框底部留出内边距以免遮住末行文字 */
-.feedback-content-field {
-  position: relative;
-}
-
-.feedback-content-field :deep(.el-textarea__inner) {
-  padding-bottom: 28px;
-}
-
-.feedback-intro {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.7;
-  color: var(--el-text-color-secondary);
-}
-
-.feedback-hint {
-  /* 绝对定位到文本框右下角：不占布局，文字浮在输入区留白处 */
-  position: absolute;
-  right: 10px;
-  bottom: 6px;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--el-text-color-secondary);
-  /* 不拦截点击：浮层下方的区域仍可直接聚焦输入框 */
-  pointer-events: none;
-}
-
-.feedback-warn {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.7;
-  color: var(--el-color-warning);
-}
-
-/* 页脚：查看回复靠左，取消与提交靠右 */
-.feedback-dialog-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.feedback-dialog-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
 
 </style>

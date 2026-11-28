@@ -15,7 +15,6 @@ pub mod database;
 pub mod db_slot;
 pub mod diagnose;
 pub mod download;
-pub mod feedback;
 pub mod ffmpeg;
 pub mod float_chrome;
 pub mod float_window;
@@ -108,7 +107,10 @@ pub fn wire_maximize_events(window: tauri::WebviewWindow) {
         // 显示器插拔 / 缩放变化后把窗口收回可见区（只在越界时动，不覆盖用户调过的尺寸）。
         // 与 Electron 的 display-metrics-changed 同语义。
         tauri::WindowEvent::ScaleFactorChanged { .. } => {
-            if let Some(window) = handle.get_webview_window(&label) {
+            // 只对主窗做工作区收回，避免误触发独立播放窗的 `note_resized`。
+            if label == "main"
+                && let Some(window) = handle.get_webview_window(&label)
+            {
                 let _ = &last;
                 window_geometry::refit_main_window(&window);
             }
@@ -269,33 +271,33 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("Tauri 应用启动失败");
 
-    app.run(|handle, event| {
+    let cleaned_up = AtomicBool::new(false);
+    app.run(move |handle, event| {
         // macOS 点击 Dock 图标（应用在后台但没有可见窗口）时唤回主窗。
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = event {
             windows::show_main_window(handle);
         }
 
-        // 日志写线程异步落盘：退出前给一个确认点，保住最后几行（日志记录的正是退出原因）。
-        // 必须在清理块之前：清理过程本身也会写日志。
-        if matches!(event, tauri::RunEvent::Exit) {
-            app_log::flush();
-        }
-
-        // 窗口关闭后进程可能很快退出，先撤销会话、让转流任务收尾并杀掉 FFmpeg。
-        // `kill_on_drop` 只覆盖任务被正常丢弃的情况，不能替代这里的显式清理。
+        // 退出前清理会话与 FFmpeg 子进程（`AtomicBool` 防止重复执行）。
         if matches!(
             event,
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
-        ) && let Some(context) = handle.try_state::<BridgeContext>()
+        ) && !cleaned_up.swap(true, Ordering::SeqCst)
+            && let Some(context) = handle.try_state::<BridgeContext>()
         {
             context.media().cleanup();
+            context.tasks().cleanup();
             context.sleep().cleanup();
             context.danmaku().cleanup();
-            // B 站弹幕是异步会话，退出时只能标记关闭（连接随进程结束）
-            let bilibili = context.bilibili_danmaku();
-            tauri::async_runtime::block_on(bilibili.cleanup());
+            context.room_qchat().cleanup();
+            context.bilibili_danmaku().cleanup();
             std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+
+        // 放在清理之后，确保清理阶段日志落盘。
+        if matches!(event, tauri::RunEvent::Exit) {
+            app_log::flush();
         }
     });
 }

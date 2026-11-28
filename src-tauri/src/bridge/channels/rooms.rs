@@ -43,6 +43,11 @@ pub(crate) async fn dispatch(
             let channel_id: String = arg(args, 0)?;
             crate::room::room_question(&ctx.pocket, &channel_id).await
         }
+        // 小房间门禁定性（暗号 / 赠送鸡腿 / 贡献守护 / 未知）；null = 无门禁
+        "pocketGetRoomGate" => {
+            let channel_id: String = arg(args, 0)?;
+            crate::room::room_gate(&ctx.pocket, &channel_id).await
+        }
         // 提交小房间暗号：服务端校验通过才放行；万能口令由 Rust 直通，不下发到渲染层判断
         "pocketCheckRoomAnswer" => {
             let _channel_id: String = arg(args, 0)?;
@@ -121,7 +126,7 @@ pub(crate) async fn dispatch(
                 None
             };
             let device_id = ctx.device_id.clone();
-            let http = ctx.bilibili_http.clone();
+            let http = crate::net::new_nim_client()?;
             let app = ctx.app_handle().ok();
             let target = subscriber.clone();
             ctx.room_qchat

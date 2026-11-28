@@ -383,9 +383,13 @@ impl NimQChatClient {
 
     /// 建立双会话并恢复订阅。
     pub async fn connect(self: &Arc<Self>) -> Result<(), String> {
+        self.connect_detailed().await.map_err(|err| err.to_string())
+    }
+
+    async fn connect_detailed(self: &Arc<Self>) -> Result<(), SessionError> {
         let options = &self.options;
         if options.app_key.is_empty() || options.account.is_empty() || options.token.is_empty() {
-            return Err("缺少云信 AppKey、账号或令牌".to_string());
+            return Err(protocol_error("缺少云信 AppKey、账号或令牌", 0));
         }
         self.stopped.store(false, Ordering::Relaxed);
         self.destroy_sessions().await;
@@ -397,14 +401,15 @@ impl NimQChatClient {
         result
     }
 
-    async fn establish(self: &Arc<Self>) -> Result<(), String> {
+    async fn establish(self: &Arc<Self>) -> Result<(), SessionError> {
         let address = request_nim_address(
             &self.http,
             &self.options.app_key,
             &self.options.account,
             self.options.sdk_version,
         )
-        .await?;
+        .await
+        .map_err(|msg| protocol_error(&msg, 0))?;
 
         let nim = Arc::new(
             CommonlinkSession::connect(&LoginSpec {
@@ -419,8 +424,7 @@ impl NimQChatClient {
                 login_command: CMD_NIM_LOGIN,
                 login_label: "NIM".to_string(),
             })
-            .await
-            .map_err(|err| err.to_string())?,
+            .await?,
         );
         *self.nim_session.lock().await = Some(nim.clone());
 
@@ -432,13 +436,13 @@ impl NimQChatClient {
                 encode_properties(&[(1, "0".to_string())]),
                 "获取 QChat 地址失败",
             )
-            .await
-            .map_err(|err| err.to_string())?;
+            .await?;
         let addresses = decode_string_array(&response.body);
         let Some(first) = addresses.first() else {
-            return Err("云信没有返回 QChat 连接地址".to_string());
+            return Err(protocol_error("云信没有返回 QChat 连接地址", 0));
         };
-        let qchat_address = crate::nim::parse_tcp_address(first)?;
+        let qchat_address =
+            crate::nim::parse_tcp_address(first).map_err(|msg| protocol_error(&msg, 0))?;
 
         let qchat = Arc::new(
             CommonlinkSession::connect(&LoginSpec {
@@ -453,10 +457,15 @@ impl NimQChatClient {
                 login_command: CMD_QCHAT_LOGIN,
                 login_label: "QChat".to_string(),
             })
-            .await
-            .map_err(|err| err.to_string())?,
+            .await?,
         );
         *self.qchat_session.lock().await = Some(qchat.clone());
+
+        // 建连期间若已调用 destroy()，立即清理并退出，避免残留连接。
+        if self.stopped.load(Ordering::Relaxed) {
+            self.destroy();
+            return Err(protocol_error("会话已销毁（退房或登出）", 0));
+        }
 
         // 置位必须在恢复订阅之前：subscribe_channel 以 connected 为守卫
         self.connected.store(true, Ordering::Relaxed);
@@ -569,6 +578,37 @@ impl NimQChatClient {
     pub fn destroy(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.connected.store(false, Ordering::Relaxed);
+        // 关闭双 TCP 连接；锁忙时交异步任务收尾。
+        let mut pending_nim = false;
+        if let Ok(mut guard) = self.nim_session.try_lock() {
+            if let Some(session) = guard.take() {
+                session.destroy();
+            }
+        } else {
+            pending_nim = true;
+        }
+        let mut pending_qchat = false;
+        if let Ok(mut guard) = self.qchat_session.try_lock() {
+            if let Some(session) = guard.take() {
+                session.destroy();
+            }
+        } else {
+            pending_qchat = true;
+        }
+        if (pending_nim || pending_qchat)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let nim_slot = self.nim_session.clone();
+            let qchat_slot = self.qchat_session.clone();
+            runtime.spawn(async move {
+                if let Some(session) = nim_slot.lock().await.take() {
+                    session.destroy();
+                }
+                if let Some(session) = qchat_slot.lock().await.take() {
+                    session.destroy();
+                }
+            });
+        }
     }
 
     async fn destroy_sessions(&self) {
@@ -622,6 +662,9 @@ impl NimQChatClient {
         let client = self.clone();
         tokio::spawn(async move {
             let mut qchat_rx = loop {
+                if client.stopped.load(Ordering::Relaxed) {
+                    return;
+                }
                 let session = client.qchat_session.lock().await.clone();
                 if let Some(session) = session {
                     break session.subscribe();
@@ -683,15 +726,22 @@ impl NimQChatClient {
                 if client.stopped.load(Ordering::Relaxed) {
                     return;
                 }
-                match client.connect().await {
-                    Ok(()) => return,
+                match client.connect_detailed().await {
+                    Ok(()) => {
+                        // 重连新建了 qchat_session，必须重新挂起推送泵，否则重连后假活。
+                        if !client.stopped.load(Ordering::Relaxed) {
+                            client.spawn_pump();
+                        }
+                        return;
+                    }
                     Err(err) => {
-                        if is_fatal_auth_error(&err, 0) {
+                        let message = err.to_string();
+                        if is_fatal_auth_error(&message, err.code) {
                             client.destroy();
-                            client.emit(QChatEvent::FatalAuthError { message: err });
+                            client.emit(QChatEvent::FatalAuthError { message });
                             return;
                         }
-                        client.report(err);
+                        client.report(message);
                     }
                 }
             }

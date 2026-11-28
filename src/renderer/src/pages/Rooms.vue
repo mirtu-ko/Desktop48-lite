@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * lite 差异（跟版合并时必读）：
+ * - 只读：无消息发送入口。composerVisible 恒为 false，模板里的输入条是死代码，
+ *   上游改输入条（草稿 / 连接确认 / 断开）时整体跳过。
+ * - 加载 / 错误文案只渲染一处：列表有内容走底部 .main-foot，列表为空走中部空态。
+ * - 关注来源变更统一走 applyRoomFollowSource，不要直接改 room.followSource。
+ * - 小房间锁定层两种形态：暗号给输入框，赠送 / 贡献门槛只说明（smallGateNotice，门禁由 Rust 定性）。
+ */
 // 口袋「房间」页：左栏关注成员房间列表，右栏房间消息流（成员在房间频道的留言，非直播间弹幕）。
 // 数据与连接编排见 composables/use-pocket-rooms.ts（本页只做展示与交互）。
 
@@ -6,7 +14,6 @@ import type { PocketRoom } from '@renderer/composables/use-pocket-rooms'
 import type { PocketRoomCopyKey, PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
 import type { InputInstance } from 'element-plus'
 import type { Component, ComponentPublicInstance, VNode } from 'vue'
-import { ROOM_MESSAGE_LIMIT } from '@common/pocket-rooms'
 import { ArrowRight, Calendar, ChatDotRound, Check, Close, Delete, DocumentCopy, Lock, Microphone, Picture, Refresh, StarFilled, VideoCamera } from '@element-plus/icons-vue'
 import RoomAlbum from '@renderer/components/rooms/RoomAlbum.vue'
 import RoomDateDialog from '@renderer/components/rooms/RoomDateDialog.vue'
@@ -18,6 +25,7 @@ import RoomVoiceBar from '@renderer/components/rooms/RoomVoiceBar.vue'
 import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
 import PreviewImage from '@renderer/components/ui/PreviewImage.vue'
 import { usePocketRooms } from '@renderer/composables/use-pocket-rooms'
+import { useUnreadSeenGuard } from '@renderer/composables/use-unread-seen'
 import { useMemberDirectoryStore } from '@renderer/stores/member-directory'
 import { useFollowedMembersStore } from '@renderer/stores/member-flags'
 import { useMemberTeamPromotionStore } from '@renderer/stores/member-team-promotion'
@@ -28,6 +36,7 @@ import { debugLog } from '@renderer/utils/debug'
 import { isPlaceholderText, liveShareTitle, pocketRoomCopyTargets } from '@renderer/utils/pocket-room-message'
 import { resolveDateChannel, resolveRoomArchiveStart } from '@renderer/utils/room-date-jump'
 import { shouldTrackRoomEnter } from '@renderer/utils/room-enter-tracker'
+import { unreadShownText, unreadBadgeText as unreadText } from '@renderer/utils/room-unread'
 import Tools from '@renderer/utils/tools'
 import { trackEvent } from '@renderer/utils/umami'
 import { useDebounceFn, useDocumentVisibility, useEventListener, useIntersectionObserver, useResizeObserver } from '@vueuse/core'
@@ -38,6 +47,7 @@ import { useRoute, useRouter } from 'vue-router'
 
 const {
   rooms,
+  pageActive,
   loading,
   liveRefreshing,
   loadError,
@@ -56,6 +66,7 @@ const {
   smallLocked,
   smallQuestion,
   smallQuestionLoading,
+  smallGateNotice,
   chatStatus,
   chatStatusText,
   roomClosed,
@@ -100,8 +111,10 @@ const {
 const router = useRouter()
 const route = useRoute()
 
-/** 页面可见性：窗口隐藏 / 最小化时暂停左列直播特效动画（见 .rooms-page.is-paused） */
+/** 窗口可见性：与 pageActive 合并为 pageVisible */
 const docVisibility = useDocumentVisibility()
+/** 房间页可见性：合并 KeepAlive 激活态与窗口可见性，不可见时暂停左列动效与未读补标 */
+const pageVisible = computed(() => pageActive.value && docVisibility.value === 'visible')
 
 /** 精华消息弹层是否打开 */
 const essenceOpen = ref(false)
@@ -191,12 +204,7 @@ const essenceSummary = computed(() => {
   return message.text || '[消息]'
 })
 
-/** 未读数字角标文案：计数按列表一页封顶，触顶即「至少这么多」，收敛为 50+ */
-function unreadText(count: number): string {
-  return count >= ROOM_MESSAGE_LIMIT ? `${ROOM_MESSAGE_LIMIT}+` : String(count)
-}
-
-/** 左列房间未读角标文案：v-if 与插值共用同一出口，计数语义与封顶规则只此一处 */
+/** 左列房间未读角标文案：v-if 与插值共用同一出口，计数语义与封顶规则见 utils/room-unread */
 function roomUnreadText(userId: number): string {
   return unreadText(unreadCountOf(userId))
 }
@@ -368,6 +376,9 @@ function setUnreadAnchorEl(el: Element | ComponentPublicInstance | null) {
  * count 由调用方在清零前取得（乐观清零后只剩 0）。回包时已切房 / 换频道则不落锚点。
  */
 async function markRoomReadCapturing(userId: number, target: 'room' | 'small', count: number) {
+  // 先复核当前仍在目标房间与频道：避免切换加载期间又切走，把没在看的频道未读误清掉
+  if (selectedUserId.value !== userId || viewMode.value !== target)
+    return false
   unreadJumped.value = false
   const prev = await markRoomRead(userId, target)
   if (selectedUserId.value !== userId || viewMode.value !== target)
@@ -392,14 +403,25 @@ const unreadAnchorBeyond = computed(() =>
   unreadAnchor.value?.beyond === true && unreadIndex.value === 0,
 )
 
+/**
+ * 分割线与底部胶囊共用的条数文案：两处必须完全一致（非 beyond 报精确条数，beyond 走 50+ 封顶），
+ * 避免「分割线 4 条、胶囊 3 条」或补页超 50 条时「分割线 65 条、胶囊 50+ 条」。
+ */
+const unreadShownLabel = computed(() =>
+  unreadShownText({
+    region: unreadRegionCount.value,
+    snapshot: unreadAnchor.value?.count ?? 0,
+    beyond: unreadAnchorBeyond.value,
+  }),
+)
+
 /** 分割线文案：正常报「以下是 N 条」；水位在未加载区域时降级为提示上翻 */
 const unreadDividerText = computed(() => {
-  const anchor = unreadAnchor.value
-  if (!anchor)
+  if (!unreadAnchor.value)
     return ''
   return unreadAnchorBeyond.value
-    ? `新消息从更早开始（${unreadText(anchor.count)} 条），上翻继续查看`
-    : `以下是 ${unreadRegionCount.value} 条新消息`
+    ? `新消息从更早开始（${unreadShownLabel.value} 条），上翻继续查看`
+    : `以下是 ${unreadShownLabel.value} 条新消息`
 })
 
 /**
@@ -421,15 +443,31 @@ async function onViewModeChange(mode: 'room' | 'small') {
     return
   const userId = selectedUserId.value
   if (mode !== 'room') {
-    // 小房间未读同样在清零前截（两个频道各有自己的水位与条数）
+    // 小房间未读同样在清零前截（两个频道各有自己的水位与条数）：
+    // 1. 门禁锁定态：点过来即清零（避免没有门禁权限的用户永远消不掉角标），
+    //    同时保留截下的水位锚点——若用户随后输入暗号解锁，加载完消息仍能画出未读分割线；
+    // 2. 已解锁态：等首屏消息就绪后再标已读并回底（加载失败不清，保留角标待重试）。
     const hadUnread = userId !== null ? unreadChannelOf(userId).small : 0
     unreadAnchor.value = null
     unreadJumped.value = false
     beginEntryMark()
     try {
-      void setViewMode(mode)
-      if (userId !== null && hadUnread > 0)
-        await markRoomReadCapturing(userId, 'small', hadUnread)
+      await setViewMode(mode)
+      if (userId !== null && hadUnread > 0) {
+        if (smallLocked.value) {
+          await markRoomReadCapturing(userId, 'small', hadUnread)
+        }
+        else if (chatStatus.value === 'ready') {
+          const hasContent = messages.value.length > 0
+          if (hasContent || messageScope.value === 'all') {
+            await markRoomReadCapturing(userId, 'small', hasContent ? hadUnread : 0)
+            if (hasContent && selectedUserId.value === userId && viewMode.value === 'small') {
+              await nextTick()
+              scrollToBottom()
+            }
+          }
+        }
+      }
     }
     finally {
       endEntryMark()
@@ -473,6 +511,16 @@ const roomTabs = computed<Array<{ mode: 'room' | 'small', name: string, unread: 
     })
   }
   return tabs
+})
+
+/** 不可作答门禁的说明：原文已转述，这里只说「本地无从解锁、条件满足后自动放行」 */
+const smallGateHint = computed(() => {
+  const kind = smallGateNotice.value?.kind
+  if (kind === 'chicken-leg')
+    return '这是成员给小房间设的赠送门槛，本应用无法代为解锁；条件满足后重新进入即可查看'
+  if (kind === 'contribution')
+    return '这是成员给小房间设的贡献 / 守护门槛（服务端只用同一个业务码回，分不出是哪一种），本应用无法代为解锁；条件满足后重新进入即可查看'
+  return '当前账号未通过该小房间的准入条件，本应用无法代为解锁'
 })
 
 /** 小房间暗号输入层（锁定态展示） */
@@ -581,6 +629,30 @@ let preservingScroll = false
 /** 上翻历史时收到的新消息数：浮标提示用，回底 / 切房清零 */
 const newCount = ref(0)
 
+/** 当前房间、当前频道的角标未读：贴底自愈的触发源（贴底时它应为 0） */
+const activeUnreadCount = computed(() => {
+  const userId = selectedUserId.value
+  if (userId === null)
+    return 0
+  const unread = unreadChannelOf(userId)
+  return viewMode.value === 'small' ? unread.small : unread.big
+})
+
+/**
+ * 贴底自愈（见 composables/use-unread-seen）：检测轮把已经看过的消息又数成未读时补标一次。
+ * 收尾在途不补——分割线还要截旧水位（entryMarkDepth）。
+ */
+useUnreadSeenGuard({
+  unread: activeUnreadCount,
+  selectedUserId,
+  viewMode,
+  atBottom,
+  pageVisible,
+  hasMessages: computed(() => messages.value.length > 0),
+  entryBusy: () => entryMarkDepth > 0,
+  markRead: (userId, target) => void markRoomRead(userId, target),
+})
+
 function onListScroll() {
   const el = listRef.value
   if (!el)
@@ -604,7 +676,7 @@ function onListScroll() {
     newCount.value = 0
     // 上翻后回到底部即补标（贴底即已读，与 length 监听同口径）；只在刚回底这一刻标，
     // 停在底部时新消息由 length 监听管
-    if (!wasAtBottom && docVisibility.value === 'visible' && entryMarkDepth === 0
+    if (!wasAtBottom && pageVisible.value && entryMarkDepth === 0
       && selectedUserId.value !== null && messages.value.length) {
       void markRoomRead(selectedUserId.value, viewMode.value)
     }
@@ -687,6 +759,9 @@ function onRoomWrapDblClick(room: PocketRoom, event: MouseEvent) {
  * unreadCount 传条数：锚点要用它，而 markRoomRead 会乐观清零，之后只剩 0。
  */
 async function settleBigRoomEnter(userId: number, unreadCount: number) {
+  // 选房 / 切页签期间已切到其他房间或小房间：直接退出，不误清当前房间的锚点或未读
+  if (selectedUserId.value !== userId || viewMode.value !== 'room')
+    return
   // 加载失败：未读保留，留到下次进房成功再清
   if (chatStatus.value !== 'ready') {
     unreadAnchor.value = null
@@ -733,12 +808,21 @@ async function enterRoom(userId: number) {
 /**
  * 临时房间的边界就是这条路由 query：成员详情卡底栏入口 push `/rooms?member=<userId>`，
  * query 一旦消失（Dock 切回房间页、走别的入口）即撤掉临时条目——离开页面就不再保留。
- * 成员不在关注名单里也照样打开，这正是「临时」的用途（不写关注名单、不落盘）。
+ * 成员不在关注名单里也照样打开，这正是「临时」的用途（不写关注名单、不落盘）；
+ * 若该成员已在关注列表中（如托盘点击未读房间），走 enterRoom 保留未读分割线与收尾保护。
  */
 watch(() => route.query.member, async (value) => {
   const userId = Number(Array.isArray(value) ? value[0] : value)
   if (!Number.isFinite(userId) || userId <= 0) {
     closeTemporaryRoom()
+    return
+  }
+  if (rooms.value.some(room => room.userId === userId)) {
+    closeTemporaryRoom()
+    await enterRoom(userId)
+    // 已关注成员进房后清掉 query：避免残留 ?member 挡住后续页内回显补标（临时房间保留 query 维系其生命周期）
+    if (route.path === '/rooms' && route.query.member === value)
+      void router.replace({ path: '/rooms' })
     return
   }
   const result = await openTemporaryRoom(userId)
@@ -777,25 +861,43 @@ watch(() => messages.value.length, async (len, oldLen) => {
     return
   }
   newCount.value = 0
-  // 贴底浏览即已读：主进程清当前视图频道未读并对齐基线，广播后角标同步消失；上翻不标记。
-  // 收尾在途时让位（见 entryMarkDepth）；窗口隐藏期间不标——用户看不见，静默清零等于吞掉
-  // 未读，回显时由 docVisibility 监听补标
-  if (docVisibility.value === 'visible' && entryMarkDepth === 0 && selectedUserId.value !== null && messages.value.length)
+  // 贴底浏览即已读：清当前视图频道未读并对齐基线，广播后角标同步消失；上翻不标记。
+  // 收尾在途时让位（见 entryMarkDepth）；不可见（窗口隐藏或 KeepAlive 停用）时不标，
+  // 回到可见后由 pageVisible 监听补标
+  if (pageVisible.value && entryMarkDepth === 0 && selectedUserId.value !== null && messages.value.length)
     void markRoomRead(selectedUserId.value, viewMode.value)
   await nextTick()
   scrollToBottom()
 })
 
 /**
- * 回显补标：隐藏期间贴底到的消息先攒着未读（见 length 监听），回显时消息已在视口里，
- * 按「贴底即已读」补一次标记。上翻中（!atBottom）不补——那正是没看完的样子。
+ * 回显 / 切回补标：不可见期间攒有未读时，截旧水位画「以下是 N 条新消息」分割线再清零
+ * （新消息由 onActivated 的轮询补齐后分割线自动落位）；无未读时仅常规补标。
+ * 带 member 深链切入且指向其他房间（如托盘点另一位未读成员）时让位给 enterRoom，避免误标旧房间。
  */
-watch(docVisibility, (visibility) => {
-  if (visibility !== 'visible')
+watch(pageVisible, async (visible) => {
+  if (!visible)
     return
-  if (entryMarkDepth > 0 || selectedUserId.value === null || !messages.value.length || !atBottom.value)
+  const rawQueryMember = route.query.member
+  const queryMember = Number(Array.isArray(rawQueryMember) ? rawQueryMember[0] : rawQueryMember)
+  if (Number.isFinite(queryMember) && queryMember > 0 && queryMember !== selectedUserId.value)
     return
-  void markRoomRead(selectedUserId.value, viewMode.value)
+  const userId = selectedUserId.value
+  if (entryMarkDepth > 0 || userId === null || !messages.value.length || !atBottom.value)
+    return
+  const target = viewMode.value
+  const hadUnread = activeUnreadCount.value
+  if (hadUnread <= 0) {
+    void markRoomRead(userId, target)
+    return
+  }
+  beginEntryMark()
+  try {
+    await markRoomReadCapturing(userId, target, hadUnread)
+  }
+  finally {
+    endEntryMark()
+  }
 })
 
 /**
@@ -1618,7 +1720,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="page-root rooms-page" :class="{ 'is-paused': docVisibility === 'hidden' }">
+  <div class="page-root rooms-page" :class="{ 'is-paused': !pageVisible }">
     <!-- 未登录：居中登录卡片（房间依赖账号关注关系） -->
     <div v-if="!loggedIn && !loading" class="gate">
       <div class="gate-card frosted-surface">
@@ -2189,8 +2291,29 @@ onMounted(() => {
               </div>
 
               <!-- 小房间暗号锁定层：不展示消息内容，仅在暗号校验通过后进房 -->
+              <!-- 小房间门禁层：不展示消息内容。两种形态——
+                   暗号门禁给输入框（本地可作答）；赠送鸡腿一类的门槛只说明原因，本地无从解锁，
+                   给输入框只会把人引到「输错了无数遍」的死路 -->
               <div v-else-if="smallLocked" class="small-lock">
-                <div class="small-lock-card">
+                <div v-if="smallGateNotice" class="small-lock-card">
+                  <span class="small-lock-badge">
+                    <el-icon :size="18">
+                      <Lock />
+                    </el-icon>
+                  </span>
+                  <p class="small-lock-title">
+                    「{{ smallChannelName || '小房间' }}」需要权限
+                  </p>
+                  <!-- 门槛原文是服务端对当前账号的判定（含刷新说明），原样转述，不自己编改写规则 -->
+                  <blockquote v-if="smallGateNotice.message" class="small-lock-question">
+                    {{ smallGateNotice.message }}
+                  </blockquote>
+                  <p class="small-lock-hint">
+                    {{ smallGateHint }}
+                  </p>
+                </div>
+
+                <div v-else class="small-lock-card">
                   <span class="small-lock-badge">
                     <el-icon :size="18">
                       <Lock />
@@ -2351,7 +2474,7 @@ onMounted(() => {
                   <el-icon :size="12">
                     <ArrowRight />
                   </el-icon>
-                  {{ unreadText(unreadAnchor.count) }} 条未读
+                  {{ unreadShownLabel }} 条未读
                 </button>
               </Transition>
 

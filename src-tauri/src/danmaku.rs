@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -38,12 +39,41 @@ pub struct PocketDanmakuBatch {
     pub items: Option<Vec<crate::nim::ChatMessage>>,
 }
 
+/// 订阅窗口的投递闭包：多窗口共享连接、各自独立 fan-out。
+type Deliver = dyn Fn(PocketDanmakuBatch) + Send + Sync;
+
 struct Session {
-    /// 订阅窗口 label；窗口销毁时由上层调 `stop`
-    subscribers: Vec<String>,
+    /// 订阅窗口 label → 独立转发任务
+    pumps: HashMap<String, JoinHandle<()>>,
+    batches: tokio::sync::broadcast::Sender<PocketDanmakuBatch>,
     client: std::sync::Arc<NimChatroomClient>,
-    /// 事件转发任务：最后一个订阅者离开时 abort
-    pump: JoinHandle<()>,
+    /// 事件中继：将 `events_rx` 广播到 `batches`，最后一个订阅者离开时 abort
+    relay: JoinHandle<()>,
+    /// 初连失败即置 false，避免后续窗口复用已终结会话
+    alive: std::sync::Arc<AtomicBool>,
+}
+
+impl Session {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed) && !self.relay.is_finished()
+    }
+
+    fn attach(&mut self, subscriber: &str, deliver: std::sync::Arc<Deliver>) {
+        if self.pumps.contains_key(subscriber) {
+            return;
+        }
+        let mut rx = self.batches.subscribe();
+        let pump = tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(batch) => deliver(batch),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+        self.pumps.insert(subscriber.to_string(), pump);
+    }
 }
 
 #[derive(Default)]
@@ -62,7 +92,7 @@ impl DanmakuSessions {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 起会话（已存在则只登记订阅）。
+    /// 起会话（已存在则只追加该窗口的独立转发泵，复用同一连接）。
     ///
     /// 返回 `Ok(false)` = 无凭据（未登录），渲染层据此报终态；
     /// `Err` = 参数无效，属于调用方的 bug。
@@ -86,13 +116,26 @@ impl DanmakuSessions {
             return Err(format!("无效的聊天室 ID: {room_key}"));
         }
 
-        // 已有会话：只追加订阅者（两个窗口同时打开同一直播时不该建两条连接）
+        let deliver: std::sync::Arc<Deliver> = std::sync::Arc::new(deliver);
+
+        // 已有存活会话则复用并追加 pump；已终结则作废重建。
         {
             let mut guard = self.lock();
-            if let Some(session) = guard.get_mut(&room_key) {
-                if !session.subscribers.iter().any(|label| label == subscriber) {
-                    session.subscribers.push(subscriber.to_string());
+            let dead = guard
+                .get(&room_key)
+                .is_some_and(|session| !session.is_alive());
+            if dead && let Some(session) = guard.remove(&room_key) {
+                session.client.destroy();
+                session.relay.abort();
+                for (_, pump) in session.pumps {
+                    pump.abort();
                 }
+                log_line(&format!(
+                    "[pocket-danmaku] 聊天室 {room_key} 丢弃已终结的会话，重新连接"
+                ));
+            }
+            if let Some(session) = guard.get_mut(&room_key) {
+                session.attach(subscriber, deliver.clone());
                 return Ok(true);
             }
         }
@@ -116,35 +159,37 @@ impl DanmakuSessions {
             events_tx,
         ));
 
-        let room_for_pump = room_key.clone();
-        let deliver = std::sync::Arc::new(deliver);
-        let deliver_in_pump = deliver.clone();
-        let pump = tokio::spawn(async move {
+        let alive = std::sync::Arc::new(AtomicBool::new(true));
+        let alive_for_connect = alive.clone();
+        let (batches, _) = tokio::sync::broadcast::channel(128);
+        let batches_in_relay = batches.clone();
+        let room_for_relay = room_key.clone();
+        let relay = tokio::spawn(async move {
             while let Some(event) = events_rx.recv().await {
                 let batch = match event {
                     ChatroomEvent::Connected => PocketDanmakuBatch {
-                        chatroom_id: room_for_pump.clone(),
+                        chatroom_id: room_for_relay.clone(),
                         kind: "status",
                         status: Some("connected"),
                         message: None,
                         items: None,
                     },
                     ChatroomEvent::Reconnecting { attempt } => PocketDanmakuBatch {
-                        chatroom_id: room_for_pump.clone(),
+                        chatroom_id: room_for_relay.clone(),
                         kind: "status",
                         status: Some("reconnecting"),
                         message: Some(format!("第 {attempt} 次重连")),
                         items: None,
                     },
                     ChatroomEvent::Disconnected { message } => PocketDanmakuBatch {
-                        chatroom_id: room_for_pump.clone(),
+                        chatroom_id: room_for_relay.clone(),
                         kind: "status",
                         status: Some("disconnected"),
                         message: Some(message),
                         items: None,
                     },
                     ChatroomEvent::Message { message } => PocketDanmakuBatch {
-                        chatroom_id: room_for_pump.clone(),
+                        chatroom_id: room_for_relay.clone(),
                         kind: "messages",
                         status: None,
                         message: None,
@@ -152,11 +197,13 @@ impl DanmakuSessions {
                     },
                     // 内部异常只记日志：弹幕拿不到不能影响播放
                     ChatroomEvent::Error { message } => {
-                        log_line(&format!("[pocket-danmaku] {room_for_pump} 异常: {message}"));
+                        log_line(&format!(
+                            "[pocket-danmaku] {room_for_relay} 异常: {message}"
+                        ));
                         continue;
                     }
                 };
-                deliver_in_pump(batch);
+                let _ = batches_in_relay.send(batch);
             }
         });
 
@@ -172,25 +219,28 @@ impl DanmakuSessions {
             let mut guard = self.lock();
             if let Some(existing) = guard.get_mut(&room_key) {
                 // 竞争：本轮等待期间另一个窗口已经建好了会话
-                if !existing.subscribers.iter().any(|label| label == subscriber) {
-                    existing.subscribers.push(subscriber.to_string());
-                }
-                pump.abort();
+                existing.attach(subscriber, deliver.clone());
+                // 销毁未使用的重复 client，避免残留云信会话
+                client.destroy();
+                relay.abort();
                 return Ok(true);
             }
-            guard.insert(
-                room_key.clone(),
-                Session {
-                    subscribers: vec![subscriber.to_string()],
-                    client: client.clone(),
-                    pump,
-                },
-            );
+            let mut session = Session {
+                pumps: HashMap::new(),
+                batches,
+                client: client.clone(),
+                relay,
+                alive: alive.clone(),
+            };
+            session.attach(subscriber, deliver);
+            guard.insert(room_key.clone(), session);
         }
 
         // 初连失败不自动重连（断线重连在客户端内部）；渲染层重开浮窗会再起新会话
         tokio::spawn(async move {
             if let Err(err) = client.connect().await {
+                // 标死，防止后续窗口复用
+                alive_for_connect.store(false, Ordering::Relaxed);
                 log_line(&format!(
                     "[pocket-danmaku] 聊天室 {room_key} 连接失败: {err}"
                 ));
@@ -207,15 +257,17 @@ impl DanmakuSessions {
             let Some(session) = guard.get_mut(&room_key) else {
                 return;
             };
-            session.subscribers.retain(|label| label != subscriber);
-            if !session.subscribers.is_empty() {
+            if let Some(pump) = session.pumps.remove(subscriber) {
+                pump.abort();
+            }
+            if !session.pumps.is_empty() {
                 return;
             }
             guard.remove(&room_key)
         };
         if let Some(session) = removed {
             session.client.destroy();
-            session.pump.abort();
+            session.relay.abort();
             log_line(&format!("[pocket-danmaku] 聊天室 {room_key} 会话已停止"));
         }
     }
@@ -226,7 +278,7 @@ impl DanmakuSessions {
             let guard = self.lock();
             guard
                 .iter()
-                .filter(|(_, session)| session.subscribers.iter().any(|label| label == subscriber))
+                .filter(|(_, session)| session.pumps.contains_key(subscriber))
                 .map(|(room, _)| room.clone())
                 .collect()
         };
@@ -243,7 +295,10 @@ impl DanmakuSessions {
         };
         for session in drained {
             session.client.destroy();
-            session.pump.abort();
+            session.relay.abort();
+            for (_, pump) in session.pumps {
+                pump.abort();
+            }
         }
     }
 

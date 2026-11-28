@@ -119,11 +119,16 @@ struct RunningTask {
     stop_requested: bool,
 }
 
+/// 内部主键：`download:<liveId>` / `record:<liveId>`，避免同场直播的录制与回放下载互相覆盖。
+fn task_key(kind: TaskKind, live_id: &str) -> String {
+    format!("{}:{live_id}", kind.slug())
+}
+
 #[derive(Default)]
 pub struct TaskRuntime {
-    /// 快照表：渲染层刷新后据此恢复列表，直到显式 Remove 才删
+    /// 快照表：按 `(kind, liveId)` 存储，渲染层刷新后据此恢复列表，直到显式 Remove 才删
     snapshots: Arc<Mutex<HashMap<String, TaskSnapshot>>>,
-    /// 进程句柄（退出停止 / 优雅退出用）
+    /// 进程句柄（按 `(kind, liveId)` 存储，退出停止 / 优雅退出用）
     running: Arc<Mutex<HashMap<String, RunningTask>>>,
     /// 全局并发计数（与快照表分离：finish 的卡片还在列表里但进程已退出）
     active: Arc<AtomicUsize>,
@@ -164,9 +169,6 @@ impl TaskRuntime {
     }
 
     /// 该类型的任务快照。
-    ///
-    /// 快照按 liveId 存，同一场直播可能既有下载又有录制，所以必须按 kind 过滤，
-    /// 不能整表返回（否则两个任务列表会互相串）。
     pub fn list(&self, kind: TaskKind) -> Vec<TaskSnapshot> {
         self.snapshots
             .lock()
@@ -180,10 +182,10 @@ impl TaskRuntime {
             .unwrap_or_default()
     }
 
-    /// 从快照表删除任务（对应渲染层移除卡片）。
-    pub fn remove(&self, live_id: &str) {
+    /// 从快照表删除指定类型的任务（对应渲染层移除卡片）。
+    pub fn remove(&self, kind: TaskKind, live_id: &str) {
         if let Ok(mut guard) = self.snapshots.lock() {
-            guard.remove(live_id);
+            guard.remove(&task_key(kind, live_id));
         }
     }
 
@@ -192,23 +194,18 @@ impl TaskRuntime {
         self.active.load(Ordering::Relaxed)
     }
 
-    /// 停止任务：向 stdin 写 `q` 让 ffmpeg 自己收尾，超时强杀兜底。
-    ///
-    /// 写 `q` 成功不代表进程会退出：网络栈 hang 时 ffmpeg 可能永不收尾，
-    /// 所以置一个超时标记，由 `start()` 里的看门狗到点强杀。
-    pub async fn stop(&self, live_id: &str) -> bool {
+    /// 停止指定类型的任务：向 stdin 写 `q` 让 ffmpeg 自己收尾，超时强杀兜底。
+    pub async fn stop(&self, kind: TaskKind, live_id: &str) -> bool {
+        let key = task_key(kind, live_id);
         let (stdin, kill) = {
             let mut guard = match self.running.lock() {
                 Ok(guard) => guard,
                 Err(_) => return false,
             };
-            match guard.get_mut(live_id) {
+            match guard.get_mut(&key) {
                 Some(task) => {
                     if task.stop_requested {
-                        // 已经下发过停止（多半是另一个窗口点的）：不再重复强杀
-                        log_line(&format!(
-                            "[task] 停止已在进行中，忽略重复请求 liveId={live_id}"
-                        ));
+                        log_line(&format!("[task] 停止已在进行中，忽略重复请求 {key}"));
                         return true;
                     }
                     task.stop_requested = true;
@@ -221,8 +218,7 @@ impl TaskRuntime {
             && stdin.write_all(b"q").await.is_ok()
             && stdin.flush().await.is_ok()
         {
-            log_line(&format!("[task] 已请求优雅退出 liveId={live_id}"));
-            // 超时未退则置强杀标记（看门狗在退出循环里检查）
+            log_line(&format!("[task] 已请求优雅退出 {key}"));
             let kill_later = kill.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(GRACEFUL_STOP_TIMEOUT).await;
@@ -230,25 +226,42 @@ impl TaskRuntime {
             });
             return true;
         }
-        // 两种情况：还没 spawn 完（占位中 stdin 仍是 None），或写 q 失败。
-        // 都置强杀标记，由 `wait_with_kill` 结束进程（占位期的话，spawn 后立刻被杀）。
-        log_line(&format!(
-            "[task] 无法优雅退出，改为强制结束 liveId={live_id}"
-        ));
+        log_line(&format!("[task] 无法优雅退出，改为强制结束 {key}"));
         kill.store(true, Ordering::Relaxed);
         false
     }
 
-    /// 应用退出：停止全部任务（让 ffmpeg 写完文件尾）。
+    /// 应用退出：向所有在途 ffmpeg 发送 `q` 并置强杀兜底，避免留下孤儿进程。
     pub fn cleanup(&self) {
-        let ids: Vec<String> = self
-            .running
-            .lock()
-            .map(|guard| guard.keys().cloned().collect())
-            .unwrap_or_default();
-        for live_id in ids {
-            // 退出路径不 await：写 q 后进程会自己收尾，超时由进程回收逻辑兜底
-            log_line(&format!("[task] 退出清理 liveId={live_id}"));
+        let handles: Vec<(String, Option<tokio::process::ChildStdin>, KillFlag)> = {
+            let Ok(mut guard) = self.running.lock() else {
+                return;
+            };
+            guard
+                .iter_mut()
+                .map(|(key, task)| {
+                    task.stop_requested = true;
+                    (key.clone(), task.stdin.take(), task.kill.clone())
+                })
+                .collect()
+        };
+        for (key, stdin, kill) in handles {
+            log_line(&format!("[task] 退出清理 {key}"));
+            if let Some(mut stdin) = stdin {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let kill_later = kill.clone();
+                    runtime.spawn(async move {
+                        let _ = stdin.write_all(b"q").await;
+                        let _ = stdin.flush().await;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        kill_later.store(true, Ordering::Relaxed);
+                    });
+                } else {
+                    kill.store(true, Ordering::Relaxed);
+                }
+            } else {
+                kill.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -279,23 +292,14 @@ impl TaskRuntime {
         if !ffmpeg_path.exists() {
             return Err(format!("FFmpeg 不存在: {}", ffmpeg_path.display()));
         }
-        // 4) 并发熔断
-        if self.active.load(Ordering::Relaxed) >= MAX_CONCURRENT_TASKS {
-            return Err(format!(
-                "下载/录制任务已达并发上限（{MAX_CONCURRENT_TASKS}），请先停止或等待部分任务完成"
-            ));
-        }
-        // 5) 文件冲突：只有「同一任务重启」允许覆盖自己上次写的文件
+        let key = task_key(kind, live_id);
+        // 4) 文件冲突：只有「同一任务重启」允许覆盖自己上次写的文件
         let intended = save_path.join(filename);
         let is_restart = self
             .snapshots
             .lock()
             .ok()
-            .and_then(|guard| {
-                guard
-                    .get(live_id)
-                    .map(|snapshot| snapshot.file_path.clone())
-            })
+            .and_then(|guard| guard.get(&key).map(|snapshot| snapshot.file_path.clone()))
             .map(|previous| previous == intended.to_string_lossy())
             .unwrap_or(false);
         let file_path = if is_restart {
@@ -310,23 +314,23 @@ impl TaskRuntime {
             ));
         }
 
-        // 6) 同一 liveId 只允许一个 ffmpeg：占位与查重在同一把锁内完成，
-        //    两个窗口几乎同时点「开始」也只会有一次 spawn。
-        //    没有这道闸时，第二个 ffmpeg 会写同一个文件，还会把 `running` 里的停止句柄
-        //    覆盖掉——旧进程从此停不下来，表现就是「点了停止但录制还在继续」。
-        //    判据只看 running（进程存活 / 正在启动）：已结束的任务留在 snapshots 里，仍可重启。
-        //    占位先于 spawn：spawn 失败或启动期被停止时都要回滚 / 置强杀，不能留下永久占位。
+        // 5) 在同一把锁内原子完成查重占位与并发上限校验
         let kill: KillFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let mut guard = self
                 .running
                 .lock()
                 .map_err(|_| "任务状态锁已损坏".to_string())?;
-            if guard.contains_key(live_id) {
+            if guard.contains_key(&key) {
                 return Err("该任务已在运行，请先停止后再试".to_string());
             }
+            if guard.len() >= MAX_CONCURRENT_TASKS {
+                return Err(format!(
+                    "下载/录制任务已达并发上限（{MAX_CONCURRENT_TASKS}），请先停止或等待部分任务完成"
+                ));
+            }
             guard.insert(
-                live_id.to_string(),
+                key.clone(),
                 RunningTask {
                     stdin: None,
                     kill: kill.clone(),
@@ -335,7 +339,7 @@ impl TaskRuntime {
             );
         }
 
-        // 7) 起进程
+        // 6) 起进程
         let mut command = Command::new(ffmpeg_path);
         command
             .arg("-hide_banner")
@@ -352,12 +356,13 @@ impl TaskRuntime {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::platform::hide_console_window(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
-                // 回滚占位：否则该 liveId 会永远显示「已在运行」
+                // 回滚占位：否则该任务会永远显示「已在运行」
                 if let Ok(mut guard) = self.running.lock() {
-                    guard.remove(live_id);
+                    guard.remove(&key);
                 }
                 return Err(format!("启动 ffmpeg 失败: {err}"));
             }
@@ -381,13 +386,13 @@ impl TaskRuntime {
             error: None,
         };
         if let Ok(mut guard) = self.snapshots.lock() {
-            guard.insert(live_id.to_string(), snapshot.clone());
+            guard.insert(key.clone(), snapshot.clone());
         }
         // 把 stdin 交给占位条目（优雅退出的入口）；占位已被 stop 置过强杀标记时，
         // 下面 `wait_with_kill` 会立刻结束进程。
         let stdin = child.stdin.take();
         if let Ok(mut guard) = self.running.lock()
-            && let Some(task) = guard.get_mut(live_id)
+            && let Some(task) = guard.get_mut(&key)
         {
             task.stdin = stdin;
         }
@@ -398,11 +403,12 @@ impl TaskRuntime {
             snapshot,
         });
 
-        // 8) stderr 读进度 + 等退出
+        // 7) stderr 读进度 + 等退出
         let runtime_snapshots = self.snapshots.clone();
         let runtime_running = self.running.clone();
         let runtime_active = self.active.clone();
         let events = self.events.clone();
+        let key_owned = key;
         let live_id_owned = live_id.to_string();
         let file_path_owned = file_path.to_string_lossy().to_string();
         let prefix = kind.prefix();
@@ -475,6 +481,7 @@ impl TaskRuntime {
                 let _ = reader.await;
                 finish_task(
                     status,
+                    &key_owned,
                     &live_id_owned,
                     &file_path_owned,
                     prefix,
@@ -487,6 +494,7 @@ impl TaskRuntime {
                 let status = wait_with_kill(&mut child, &kill).await;
                 finish_task(
                     status,
+                    &key_owned,
                     &live_id_owned,
                     &file_path_owned,
                     prefix,
@@ -526,6 +534,7 @@ async fn wait_with_kill(
 #[allow(clippy::too_many_arguments)]
 fn finish_task(
     status: std::io::Result<std::process::ExitStatus>,
+    key: &str,
     live_id: &str,
     file_path: &str,
     prefix: &'static str,
@@ -536,11 +545,11 @@ fn finish_task(
 ) {
     active.fetch_sub(1, Ordering::Relaxed);
     if let Ok(mut guard) = running.lock() {
-        guard.remove(live_id);
+        guard.remove(key);
     }
     let set_status = |status: &str, error: Option<String>| {
         if let Ok(mut guard) = snapshots.lock()
-            && let Some(snapshot) = guard.get_mut(live_id)
+            && let Some(snapshot) = guard.get_mut(key)
         {
             snapshot.status = status.to_string();
             snapshot.error = error;
@@ -825,7 +834,7 @@ mod tests {
     async fn start_rejects_duplicate_live_id() {
         let runtime = TaskRuntime::new();
         runtime.running.lock().unwrap().insert(
-            "live1".to_string(),
+            task_key(TaskKind::Record, "live1"),
             RunningTask {
                 stdin: None,
                 kill: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -846,7 +855,13 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("已在运行"));
         // 占位仍在：这不是失败的启动，已有进程的句柄不受影响
-        assert!(runtime.running.lock().unwrap().contains_key("live1"));
+        assert!(
+            runtime
+                .running
+                .lock()
+                .unwrap()
+                .contains_key(&task_key(TaskKind::Record, "live1"))
+        );
     }
 
     /// 停止请求幂等：两个窗口各点一次「停止」是常态，
@@ -858,32 +873,38 @@ mod tests {
         // 启动占位期（进程还没起来）：只能置强杀标记，spawn 后被立刻结束
         let starting_kill: KillFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         runtime.running.lock().unwrap().insert(
-            "live1".to_string(),
+            task_key(TaskKind::Record, "live1"),
             RunningTask {
                 stdin: None,
                 kill: starting_kill.clone(),
                 stop_requested: false,
             },
         );
-        assert!(!runtime.stop("live1").await);
+        assert!(!runtime.stop(TaskKind::Record, "live1").await);
         assert!(starting_kill.load(Ordering::Relaxed));
         // 重复请求直接视为成功
-        assert!(runtime.stop("live1").await);
+        assert!(runtime.stop(TaskKind::Record, "live1").await);
+        // 同 liveId 的 Download 不受 Record 影响
+        assert!(!runtime.stop(TaskKind::Download, "live1").await);
 
         // 已下发过优雅停止（stdin 已取走、强杀时钟还在走）：重复请求不能强杀
         let graceful_kill: KillFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         runtime.running.lock().unwrap().insert(
-            "live2".to_string(),
+            task_key(TaskKind::Record, "live2"),
             RunningTask {
                 stdin: None,
                 kill: graceful_kill.clone(),
                 stop_requested: true,
             },
         );
-        assert!(runtime.stop("live2").await);
+        assert!(runtime.stop(TaskKind::Record, "live2").await);
         assert!(!graceful_kill.load(Ordering::Relaxed));
 
         // 未登记的任务
-        assert!(!runtime.stop("nope").await);
+        assert!(!runtime.stop(TaskKind::Record, "nope").await);
+
+        // cleanup 必须置位全部在途任务的强杀标记
+        runtime.cleanup();
+        assert!(graceful_kill.load(Ordering::Relaxed));
     }
 }

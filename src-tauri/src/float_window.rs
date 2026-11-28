@@ -22,6 +22,8 @@ const FLOAT_BAR_WIDTH_START: f64 = 320.0;
 const FLOAT_BAR_WIDTH_END: f64 = 900.0;
 /// 视频元数据未就绪时的兜底宽高比（多数直播为竖屏）。
 const FLOAT_DEFAULT_ASPECT: f64 = 9.0 / 16.0;
+/// 公演（直播 / 录播）恒为横屏：建窗就按 16:9 开，避免首帧到达后再从竖屏跳变。
+const FLOAT_LANDSCAPE_ASPECT: f64 = 16.0 / 9.0;
 const FLOAT_MIN_WIDTH: f64 = 240.0;
 const FLOAT_MIN_HEIGHT: f64 = 160.0;
 const FLOAT_INITIAL_MIN_WIDTH_PORTRAIT: f64 = 320.0;
@@ -285,6 +287,18 @@ pub fn float_bar_height(window_width: f64) -> f64 {
     (FLOAT_BAR_HEIGHT_MIN + (FLOAT_BAR_HEIGHT - FLOAT_BAR_HEIGHT_MIN) * progress).round()
 }
 
+/// 建窗初始宽高比：公演（`source === "open"`）直接开 16:9 横屏窗，
+/// 个人直播 / 回放与电台默认 9:16 兜底。
+/// 对照 Electron `resolveInitialFloatAspect`；lite 的工作区几何整体搬到了主进程侧，
+/// 所以判定只在这里做一份，渲染层不参与建窗尺寸。
+pub fn resolve_initial_float_aspect(source: Option<&str>) -> f64 {
+    if source == Some("open") {
+        FLOAT_LANDSCAPE_ASPECT
+    } else {
+        FLOAT_DEFAULT_ASPECT
+    }
+}
+
 /// 在 box 内为给定宽高比内接出最大矩形（宽优先，超高再回缩）。
 pub fn fit_aspect_in_box(aspect: f64, box_w: f64, box_h: f64) -> Size {
     let mut w = box_w;
@@ -444,7 +458,11 @@ pub fn open(
     }
 
     let area = anchor_area(app);
-    let size = compute_initial_window_size(FLOAT_DEFAULT_ASPECT, area);
+    // 公演横屏、个人直播竖屏：建窗即定形，别等首帧元数据回来再跳一次
+    let aspect = resolve_initial_float_aspect(payload.source.as_deref());
+    let size = compute_initial_window_size(aspect, area);
+    // 载荷随后交给 record（会被 move），先把日志要用的来源留一份
+    let source_label = payload.source.clone().unwrap_or_else(|| "-".to_string());
     let (x, y) = resolve_float_window_position(area, size, windows.count());
     let initial_topmost = initial_float_topmost(topmost_preference);
 
@@ -533,8 +551,19 @@ pub fn open(
         tauri::WindowEvent::Destroyed => {
             if let Some(state) = handle.try_state::<crate::bridge::BridgeContext>() {
                 state.float_windows().forget(&label_for_events);
+                if let Some(("live", live_id)) = split_label(&label_for_events) {
+                    state.media().stop_session(live_id);
+                }
                 // 播放窗关闭不触发渲染层退订：连带退掉它订阅的弹幕会话
                 state.danmaku().stop_window(&label_for_events);
+                state.bilibili_danmaku().stop_window(&label_for_events);
+                // 防休眠租约按窗口归属：播放中关窗 / 重载后，渲染层记不住那个 id
+                let released = state.sleep().release_window(&label_for_events);
+                if released > 0 {
+                    log_line(&format!(
+                        "[float] 播放窗关闭，回收 {released} 条防休眠租约: {label_for_events}"
+                    ));
+                }
             }
             log_line(&format!("[float] 播放窗已关闭: {label_for_events}"));
         }
@@ -546,7 +575,10 @@ pub fn open(
         .map_err(|err| format!("显示播放窗失败: {err}"))?;
     // 上屏后才拿得到标准按钮。
     crate::float_chrome::hide_macos_traffic_lights(&window);
-    log_line(&format!("[float] 已创建独立播放窗: {label}"));
+    log_line(&format!(
+        "[float] 已创建独立播放窗: {label} {}×{} (source={source_label})",
+        size.w, size.h
+    ));
     Ok(())
 }
 
@@ -599,6 +631,51 @@ mod tests {
         let landscape = fit_aspect_in_box(16.0 / 9.0, 600.0, 400.0);
         assert_eq!(landscape.w, 600.0);
         assert!(landscape.h <= 400.0);
+    }
+
+    /// 建窗比例按载荷来源分档：公演横屏，其余一律竖屏兜底。
+    #[test]
+    fn initial_aspect_follows_payload_source() {
+        assert_eq!(resolve_initial_float_aspect(Some("open")), 16.0 / 9.0);
+        assert_eq!(resolve_initial_float_aspect(Some("user")), 9.0 / 16.0);
+        assert_eq!(resolve_initial_float_aspect(None), 9.0 / 16.0);
+    }
+
+    /// 渲染层真的把 `source: 'open'` 送到建窗这一层：字段名走 camelCase，
+    /// 改契约 / 丢字段都会让公演退回竖屏，所以连反序列化一起钉住。
+    #[test]
+    fn show_payload_keeps_open_source_through_ipc_shape() {
+        let payload: FloatPlayerPayload = serde_json::from_value(serde_json::json!({
+            "liveId": "1330968594399170560",
+            "title": "公演",
+            "startTime": 1700000000.0,
+            "source": "open",
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_initial_float_aspect(payload.source.as_deref()),
+            16.0 / 9.0
+        );
+    }
+
+    /// 公演窗必须真的开成横屏：以前恒用 9:16，公演要等首帧元数据回来才翻转，
+    /// 用户先看到的是一个竖条窗口。
+    #[test]
+    fn show_window_opens_landscape() {
+        let area = Area {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let show = compute_initial_window_size(resolve_initial_float_aspect(Some("open")), area);
+        assert!(show.w > show.h, "公演窗应横屏: {}×{}", show.w, show.h);
+        let live = compute_initial_window_size(resolve_initial_float_aspect(None), area);
+        assert!(live.w < live.h, "个人直播窗应竖屏: {}×{}", live.w, live.h);
+        // 两档都要装得下，别为了比例把窗口顶出工作区
+        for size in [show, live] {
+            assert!(size.w <= area.width && size.h <= area.height);
+        }
     }
 
     #[test]

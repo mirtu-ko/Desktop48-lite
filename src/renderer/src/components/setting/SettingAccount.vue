@@ -1,4 +1,8 @@
 <script setup lang="ts">
+/**
+ * lite 差异（跟版合并时必读）：
+ * - 登录固定单档口袋48：无「口袋48 / 塞纳河48」档位选择 UI 与身份徽标。
+ */
 import type { usePocketAccount } from '@renderer/composables/use-pocket-account'
 import type { InputInstance } from 'element-plus'
 import { Lock, User, WarningFilled } from '@element-plus/icons-vue'

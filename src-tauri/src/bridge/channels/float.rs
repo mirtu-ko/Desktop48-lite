@@ -128,7 +128,7 @@ pub(crate) async fn dispatch(
             }
             Ok(Value::Null)
         }
-        // 全局偏好覆盖各窗的临时图钉
+        // 全局偏好覆盖各窗的临时图钉（只作用于独立播放窗，不影响主窗）
         "floatWindowSetTopmostPreference" => {
             let topmost: String = arg(args, 0)?;
             ctx.db.with(|db| db.set_config("floatTopmost", &topmost))?;
@@ -138,9 +138,9 @@ pub(crate) async fn dispatch(
                     if let Some(window) = app.get_webview_window(&label) {
                         let _ = window.set_always_on_top(desired);
                     }
+                    ctx.broadcast_to(&label, "windowOnTopmostChange", json!(topmost));
                 }
             }
-            ctx.apply_float_topmost(&topmost);
             Ok(Value::Null)
         }
 

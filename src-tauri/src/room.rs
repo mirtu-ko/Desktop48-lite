@@ -27,8 +27,8 @@ const ROOM_ESSENCE_MESSAGE_URL: &str =
 const ROOM_LAST_MESSAGE_URL: &str =
     "https://pocketapi.48.cn/im/api/v1/team/classic/last/message/get";
 
-/// 消息分页条数（与 Electron `ROOM_MESSAGE_LIMIT` 同值）
-const ROOM_MESSAGE_LIMIT: i64 = 30;
+/// 消息分页条数（与前端 `ROOM_MESSAGE_LIMIT` 同值，供列表拉取与未读计数共用）
+pub const ROOM_MESSAGE_LIMIT: i64 = 50;
 /// 发言权限缓存
 const ROOM_PERMISSION_TTL: Duration = Duration::from_secs(30);
 /// server 频道列表缓存
@@ -261,6 +261,13 @@ impl RoomCache {
     fn store_server_channels(&self, key: String, value: Value) {
         Self::store(&self.server_channels, key, value);
     }
+
+    /// 登出 / 切号时清空账号维度的房间权限缓存。
+    pub fn clear_account_cache(&self) {
+        if let Ok(mut guard) = self.permissions.lock() {
+            guard.clear();
+        }
+    }
 }
 
 /// 房间频道（`{ serverId, channelId }`）。
@@ -382,9 +389,12 @@ pub async fn room_channels_batch(
 
 /// 频道归属反查（`room/info` → `channelInfo.ownerId`）。
 ///
-/// 小房间发现靠它区分「普通频道」与「暗号小房间」：拿到正常回包 = 普通频道；
-/// 回包 message 里带 `questionId` 信封 = 被暗号拦下（见 `parse_question_envelope`）。
-pub async fn room_channel_owner(pocket: &PocketAccount, channel_id: &str) -> Result<Value, String> {
+/// 小房间发现靠它区分「普通频道」与「门禁小房间」：拿到正常回包 = 普通频道；
+/// 回包被门禁拦下 = 可能是成员的小房间（见 [`RoomGate`]）。
+pub async fn room_channel_owner(
+    pocket: &PocketAccount,
+    channel_id: &str,
+) -> Result<Value, RoomInfoError> {
     let Some(envelope) = pocket
         .post_room(ROOM_INFO_URL, &json!({ "channelId": channel_id }))
         .await?
@@ -392,8 +402,10 @@ pub async fn room_channel_owner(pocket: &PocketAccount, channel_id: &str) -> Res
         return Ok(json!({ "channelId": channel_id, "serverId": "", "ownerId": 0 }));
     };
     if envelope.success == Some(false) {
-        // 业务失败原样上抛：调用方靠 message 判断是「暗号门禁」还是「频道不存在」
-        return Err(envelope.message_or("获取房间归属失败"));
+        // 业务失败带上定性结果：调用方要靠它区分「门禁」与「真的打不开」
+        let message = envelope.message_or("获取房间归属失败");
+        let gate = classify_room_gate(envelope.status, &message);
+        return Err(RoomInfoError { message, gate });
     }
     let content = envelope.content.unwrap_or_else(|| json!({}));
     let channel_info = content
@@ -452,6 +464,136 @@ pub fn parse_question_envelope(message: &str) -> Option<Value> {
         "questionId": question_id,
         "question": parsed.get("question").map(|value| loose_text(Some(value))).unwrap_or_default(),
     }))
+}
+
+/// 小房间门禁类型（`room/info` 拦下时的业务原因，与渲染层 `PocketRoomGateKind` 同值）：
+/// - `question`：暗号题（2001），可本地作答；
+/// - `chicken-leg`：赠送门槛（纯文本），不可作答；
+/// - `contribution`：贡献 / 守护门槛（2002 / 2003），不可作答，界面不必区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomGateKind {
+    Question,
+    ChickenLeg,
+    Contribution,
+    Unknown,
+}
+
+impl RoomGateKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::ChickenLeg => "chicken-leg",
+            Self::Contribution => "contribution",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// 已实测可能是成员小房间的门禁：只认暗号与赠送鸡腿。
+    /// 贡献 / 守护与 unknown 不并入——认错会把别人的频道记成某位成员的小房间，比漏认糟。
+    pub fn is_small_room(self) -> bool {
+        matches!(self, Self::Question | Self::ChickenLeg)
+    }
+}
+
+/// 一道门禁的定性结果；`message` 是服务端原文（`question` 为空：它的原文是 JSON 信封，题面另有通道）
+#[derive(Debug, Clone)]
+pub struct RoomGate {
+    pub kind: RoomGateKind,
+    pub status: Option<i64>,
+    pub message: String,
+}
+
+impl RoomGate {
+    /// 契约形态（`PocketRoomGate`；`status` 缺省时不出现）
+    pub fn to_value(&self) -> Value {
+        let mut value = json!({ "kind": self.kind.as_str(), "message": self.message });
+        if let Some(status) = self.status {
+            value["status"] = json!(status);
+        }
+        value
+    }
+}
+
+/// `room/info` 业务失败：服务端原文 + 门禁定性。
+///
+/// 归属自愈要据此区分「被门禁挡住（频道是活的）」与「真的打不开」；
+/// 渲染层要据此说清为什么进不去。
+#[derive(Debug, Clone)]
+pub struct RoomInfoError {
+    pub message: String,
+    pub gate: RoomGate,
+}
+
+impl std::fmt::Display for RoomInfoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for RoomInfoError {
+    fn from(message: String) -> Self {
+        let gate = classify_room_gate(None, &message);
+        Self { message, gate }
+    }
+}
+
+impl RoomInfoError {
+    pub fn is_login_expired(&self) -> bool {
+        self.message.contains("登录已过期")
+    }
+
+    /// 已实测可能是小房间的门禁（暗号 / 赠送鸡腿）
+    pub fn small_room_gate(&self) -> Option<&RoomGate> {
+        self.gate.kind.is_small_room().then_some(&self.gate)
+    }
+}
+
+/// 赠送门槛的原文特征：服务端文案由 App 侧定义，可能存在改写，按关键字兜底
+const CHICKEN_LEG_HINTS: [&str; 1] = ["鸡腿"];
+
+/// 把 `room/info` 的失败回包定性成门禁：暗号信封 → 鸡腿文案 → 业务码 → unknown。
+///
+/// 文案必须先于码值：`room/info` 的 2002 不是贡献专属，鸡腿门槛也回 2002，
+/// 先按码判会把赠送门槛误报成贡献。码值分不出贡献与守护，同归 `contribution`。
+pub fn classify_room_gate(status: Option<i64>, message: &str) -> RoomGate {
+    let raw = message.trim();
+    if parse_question_envelope(raw).is_some() {
+        return RoomGate {
+            kind: RoomGateKind::Question,
+            status,
+            message: String::new(),
+        };
+    }
+    let kind = if CHICKEN_LEG_HINTS.iter().any(|hint| raw.contains(hint)) {
+        RoomGateKind::ChickenLeg
+    } else if status == Some(2002) || status == Some(2003) {
+        RoomGateKind::Contribution
+    } else {
+        RoomGateKind::Unknown
+    };
+    RoomGate {
+        kind,
+        status,
+        message: raw.to_string(),
+    }
+}
+
+/// 拉取小房间门禁（渲染层的锁态与提示文案都靠它）；正常回包 = `null`。
+pub async fn room_gate(pocket: &PocketAccount, channel_id: &str) -> Result<Value, String> {
+    if channel_id.is_empty() {
+        return Ok(Value::Null);
+    }
+    let Some(envelope) = pocket
+        .post_room(ROOM_INFO_URL, &json!({ "channelId": channel_id }))
+        .await?
+    else {
+        return Ok(Value::Null);
+    };
+    if envelope.success != Some(false) {
+        return Ok(Value::Null);
+    }
+    let message = envelope.message.unwrap_or_default();
+    Ok(classify_room_gate(envelope.status, &message).to_value())
 }
 
 /// 万能暗号：客户端直通，不发起任何请求。
@@ -832,6 +974,41 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn gate_classification_prefers_text_over_status() {
+        // 暗号：原文是 JSON 信封，message 归一为空串
+        let gate = classify_room_gate(Some(2001), r#"{"questionId":"596","question":"?"}"#);
+        assert_eq!(gate.kind, RoomGateKind::Question);
+        assert!(gate.message.is_empty());
+        assert!(gate.kind.is_small_room());
+
+        // 鸡腿门槛也回 2002：文案必须先于码值，否则会被误报成贡献门槛
+        let gate = classify_room_gate(Some(2002), "最近30天内赠送过鸡腿礼物");
+        assert_eq!(gate.kind, RoomGateKind::ChickenLeg);
+        assert!(gate.kind.is_small_room());
+
+        // 贡献 / 守护同归 contribution，且不算小房间
+        let gate = classify_room_gate(Some(2002), "需要贡献值达标");
+        assert_eq!(gate.kind, RoomGateKind::Contribution);
+        assert!(!gate.kind.is_small_room());
+        assert_eq!(
+            classify_room_gate(Some(2003), "").kind,
+            RoomGateKind::Contribution
+        );
+
+        // 认不出来一律 unknown：宁可漏认，也不把别人的频道记成某位成员的小房间
+        let gate = classify_room_gate(None, "频道不存在");
+        assert_eq!(gate.kind, RoomGateKind::Unknown);
+    }
+
+    #[test]
+    fn gate_value_omits_missing_status() {
+        let gate = classify_room_gate(None, "最近30天内赠送过鸡腿礼物");
+        let value = gate.to_value();
+        assert_eq!(value["kind"], json!("chicken-leg"));
+        assert!(value.get("status").is_none());
     }
 
     #[test]

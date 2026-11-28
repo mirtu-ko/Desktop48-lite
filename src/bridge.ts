@@ -31,28 +31,6 @@ export interface BilibiliRoomInfo {
   liveStatus: number
 }
 
-/** 运行环境摘要（与 `common/feedback.ts` 的 FeedbackMeta 同形） */
-export interface FeedbackMeta {
-  appVersion: string
-  platform: string
-  arch: string
-  /** 运行时版本（Electron 版为 Electron 版本，Tauri 版为 Tauri 版本） */
-  electron: string
-  locale: string
-  clientProfile: string
-  loggedIn: boolean
-}
-
-export interface FeedbackMetaResponse {
-  meta: FeedbackMeta
-  endpointReady: boolean
-}
-
-export interface FeedbackInput {
-  content: string
-  contact?: string
-}
-
 // 自动更新已整块移除：检查 / 下载 / 安装三个通道与 `updaterState` 事件都不再存在。
 // 设置页只留一个跳 GitHub Releases 的静态入口，走通用 `openExternal`。
 
@@ -159,6 +137,14 @@ export interface PocketRoomQuestion {
   question: string
 }
 
+/** 小房间门禁（room/info 失败回包的定性结果）；null = 无门禁 */
+export interface PocketRoomGate {
+  kind: 'question' | 'chicken-leg' | 'contribution' | 'unknown'
+  /** 服务端业务码；回包没给时省略 */
+  status?: number
+  message: string
+}
+
 export interface ChannelSpec<A extends unknown[], R> {
   args: A
   result: R
@@ -235,10 +221,6 @@ export interface Channels {
   pathJoin: ChannelSpec<[...paths: string[]], string>
   /** 应用版本号 */
   getAppVersion: ChannelSpec<[], string>
-  /** 反馈页初始化：环境摘要 + 上报通道是否可用 */
-  feedbackMeta: ChannelSpec<[], FeedbackMetaResponse>
-  /** 提交问题反馈（环境摘要由 Rust 补齐） */
-  submitFeedback: ChannelSpec<[input: FeedbackInput], null>
   /** 直播 ID → 聊天室 ID（未登录 / 无聊天室返回空串） */
   pocketGetChatroomId: ChannelSpec<[liveId: string], string>
   /** 直播复盘（未登录报错） */
@@ -272,6 +254,8 @@ export interface Channels {
   pocketCheckRoomAnswer: ChannelSpec<[channelId: string, questionId: string, answer: string], PocketRoomAnswerResult>
   /** 小房间的暗号问题；null = 无门禁 */
   pocketGetRoomQuestion: ChannelSpec<[channelId: string], PocketRoomQuestion | null>
+  /** 小房间门禁定性；null = 无门禁 */
+  pocketGetRoomGate: ChannelSpec<[channelId: string], PocketRoomGate | null>
   /** 标记已读：拉一页最新消息对齐水位并清零该成员未读 */
   pocketMarkRead: ChannelSpec<[userId: number, target?: 'room' | 'small'], PocketRoomReadMark | null>
   /** 进入房间频道：起 QChat 双会话并订阅；事件走 pocketRoomBatch */

@@ -41,7 +41,7 @@ pub fn is_path_in_allowed_roots(
     })
 }
 
-/// 绝对化 + 消掉 `.` / `..`（不触碰文件系统，路径不存在也能判定）。
+/// 绝对化并消掉 `.` / `..`，对已存在路径（或最近已存在祖先）展开符号链接以防越界。
 fn resolve(path: &str) -> PathBuf {
     let raw = Path::new(path);
     let absolute = if raw.is_absolute() {
@@ -51,17 +51,36 @@ fn resolve(path: &str) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(raw)
     };
-    let mut output = PathBuf::new();
+    let mut normalized = PathBuf::new();
     for component in absolute.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                output.pop();
+                normalized.pop();
             }
-            other => output.push(other.as_os_str()),
+            other => normalized.push(other.as_os_str()),
         }
     }
-    output
+    if let Ok(real) = std::fs::canonicalize(&normalized) {
+        return real;
+    }
+    // 路径尚不存在时，尽量对最近的已存在祖先解析符号链接再拼回剩余段
+    let mut tail = Vec::new();
+    let mut probe = normalized.as_path();
+    while let Some(parent) = probe.parent() {
+        if let Some(name) = probe.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(real_parent) = std::fs::canonicalize(parent) {
+            let mut joined = real_parent;
+            for part in tail.into_iter().rev() {
+                joined.push(part);
+            }
+            return joined;
+        }
+        probe = parent;
+    }
+    normalized
 }
 
 /// 本平台是否按大小写不敏感比较（与 Node `process.platform === 'win32'` 同口径）。

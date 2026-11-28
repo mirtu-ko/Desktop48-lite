@@ -161,6 +161,84 @@ pub fn new_client_with_timeout(timeout: Duration) -> Result<reqwest::Client, Str
     Ok(client)
 }
 
+// ===== B 站（弹幕 / 房间信息）专用出口 =====
+// 独立重定向策略：只放行 https + B 站自家域名，避免与 48 系白名单冲突。
+
+/// B 站入口域名（精确匹配）。
+const BILIBILI_HOSTS: &[&str] = &["bilibili.com", "api.bilibili.com", "live.bilibili.com"];
+/// B 站跳转可能落到的兄弟域名（后缀匹配）。
+const BILIBILI_SUFFIXES: &[&str] = &[
+    ".bilibili.com",
+    ".hdslb.com",
+    ".bilivideo.com",
+    ".biliapi.com",
+    ".biliapi.net",
+];
+
+fn is_bilibili_host(host: &str) -> bool {
+    BILIBILI_HOSTS.contains(&host)
+        || BILIBILI_SUFFIXES
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+}
+
+/// 弹幕 / 房间信息共用客户端（12s 超时，重定向仅限 B 站域名）。
+pub fn new_bilibili_client() -> Result<reqwest::Client, String> {
+    const MAX_REDIRECTS: usize = 5;
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(8))
+        .gzip(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error(io::Error::other("B 站请求重定向次数过多"));
+            }
+            let url = attempt.url().clone();
+            let allowed = url.scheme() == "https"
+                && url
+                    .host_str()
+                    .is_some_and(|host| is_bilibili_host(&host.to_ascii_lowercase()));
+            if allowed {
+                attempt.follow()
+            } else {
+                attempt.error(io::Error::other(format!(
+                    "重定向目标不在 B 站域名内: {url}"
+                )))
+            }
+        }))
+        .build()
+        .map_err(|err| format!("B 站 HTTP 客户端初始化失败: {err}"))
+}
+
+/// 云信 LBS 地址解析专用客户端（12s 超时，重定向仅限云信域名）。
+pub fn new_nim_client() -> Result<reqwest::Client, String> {
+    const MAX_REDIRECTS: usize = 5;
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(8))
+        .gzip(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error(io::Error::other("云信请求重定向次数过多"));
+            }
+            let url = attempt.url().clone();
+            let allowed = url.scheme() == "https"
+                && url.host_str().is_some_and(|host| {
+                    let host = host.to_ascii_lowercase();
+                    host == "netease.im"
+                        || host.ends_with(".netease.im")
+                        || host.ends_with(".netease.com")
+                });
+            if allowed {
+                attempt.follow()
+            } else {
+                attempt.error(io::Error::other(format!("重定向目标不在云信域名内: {url}")))
+            }
+        }))
+        .build()
+        .map_err(|err| format!("云信 HTTP 客户端初始化失败: {err}"))
+}
+
 // ===== 出口限流 =====
 
 struct TokenState {
@@ -564,6 +642,25 @@ mod tests {
         assert!(!merged.contains_key("User-Agent"));
         assert!(merged.contains_key("appinfo"));
         assert!(merged.contains_key("pa"));
+    }
+
+    #[test]
+    fn bilibili_hosts_are_their_own_whitelist() {
+        for host in [
+            "api.bilibili.com",
+            "live.bilibili.com",
+            "i0.hdslb.com",
+            "upos-sz-mirror.bilivideo.com",
+        ] {
+            assert!(is_bilibili_host(host), "{host} 应放行");
+        }
+        for host in ["example.com", "bilibili.com.evil.com", "48.cn"] {
+            assert!(!is_bilibili_host(host), "{host} 不应放行");
+        }
+        // 两份白名单互不覆盖：B 站客户端不接管 48 系，48 系也不会误放 B 站
+        assert!(!is_allowed_http_url(
+            "https://api.bilibili.com/x/web-interface/nav"
+        ));
     }
 
     #[test]

@@ -568,7 +568,7 @@ impl Database {
         if owner.is_empty() {
             return Err("Invalid member team promotion ownerId".to_string());
         }
-        let user_id = js_num(promotion.get("userId"))
+        let user_id = positive_user_id(promotion.get("userId"))
             .ok_or_else(|| "Invalid member team promotion: userId".to_string())?;
         let team_name = promotion
             .get("teamName")
@@ -646,6 +646,23 @@ fn owner_of(item: &Value) -> &str {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim()
+}
+
+/// 升格写入用的严格成员 ID 解析：必须显式提供且为正整数（拒绝缺失 / null / 空串 / 非正数）。
+fn positive_user_id(value: Option<&Value>) -> Option<f64> {
+    let number = match value {
+        Some(Value::Number(number)) => number.as_f64(),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<f64>().ok()
+            }
+        }
+        _ => None,
+    }?;
+    (number.is_finite() && number > 0.0).then_some(number)
 }
 
 /// JS `Number(...)` 口径：数字直取，字符串（含空白）解析，其余 null。
@@ -1129,29 +1146,44 @@ mod tests {
 
     #[test]
     fn promotion_rejects_bad_input() {
-        let db = Database::from_value(fixture());
-        assert!(
-            db.set_member_team_promotion(&json!({ "teamName": "A", "teamColor": "" }), "owner-a")
-                .is_err()
-        );
-        assert!(
-            db.set_member_team_promotion(
+        let (dir, db) = temp_promotion_db("promo-bad-input");
+        let err = db
+            .set_member_team_promotion(&json!({ "teamName": "A", "teamColor": "" }), "owner-a")
+            .unwrap_err();
+        assert!(err.contains("userId"), "{err}");
+        let err = db
+            .set_member_team_promotion(
+                &json!({ "userId": null, "teamName": "A", "teamColor": "" }),
+                "owner-a",
+            )
+            .unwrap_err();
+        assert!(err.contains("userId"), "{err}");
+        let err = db
+            .set_member_team_promotion(
+                &json!({ "userId": "", "teamName": "A", "teamColor": "" }),
+                "owner-a",
+            )
+            .unwrap_err();
+        assert!(err.contains("userId"), "{err}");
+        let err = db
+            .set_member_team_promotion(
                 &json!({ "userId": 1, "teamName": "  ", "teamColor": "" }),
-                "owner-a"
+                "owner-a",
             )
-            .is_err()
-        );
-        assert!(
-            db.set_member_team_promotion(&json!({ "userId": 1, "teamName": "A" }), "owner-a")
-                .is_err()
-        );
-        assert!(
-            db.set_member_team_promotion(
+            .unwrap_err();
+        assert!(err.contains("teamName"), "{err}");
+        let err = db
+            .set_member_team_promotion(&json!({ "userId": 1, "teamName": "A" }), "owner-a")
+            .unwrap_err();
+        assert!(err.contains("teamColor"), "{err}");
+        let err = db
+            .set_member_team_promotion(
                 &json!({ "userId": 1, "teamName": "A", "teamColor": "" }),
-                " "
+                " ",
             )
-            .is_err()
-        );
+            .unwrap_err();
+        assert!(err.contains("ownerId"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * lite 差异（跟版合并时必读）：
+ * - 无 topmostSupported / ensureTopmostSupport：lite 不做 Linux 置顶能力探测。
+ * - canDownload 恒 true：没有系统包降级分支。
+ */
 import type { useAppConfig } from '@renderer/composables/use-app-config'
 import type { useFfmpegSetup } from '@renderer/composables/use-ffmpeg-setup'
 import { Cpu, Folder, Position } from '@element-plus/icons-vue'

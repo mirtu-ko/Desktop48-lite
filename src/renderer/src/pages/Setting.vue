@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * lite 差异（跟版合并时必读）：
+ * - 无自动更新：useUpdater、?focus=update 聚焦逻辑已移除。
+ * - 分组内容都在 components/setting/*，本文件只做导航与跨组共享状态。
+ */
 import { useAppConfig } from '@renderer/composables/use-app-config'
 import { useFfmpegSetup } from '@renderer/composables/use-ffmpeg-setup'
 import { usePocketFollowSync } from '@renderer/composables/use-pocket-follow'
@@ -24,7 +29,7 @@ import { usePocketCheckIn } from '../composables/use-pocket-checkin'
  * - SettingAccount  账号：use-pocket-account（登录态 / 登录 / 验证）
  * - SettingMedia    播放与文件：use-app-config、use-ffmpeg-setup、stores/float-topmost
  * - SettingContent  内容与可见性：stores/member-flags
- * - SettingApp      应用：版本、网络诊断、问题反馈
+ * - SettingApp      应用：版本、网络诊断
  * - SettingAbout    关于：data/setting-links 的静态清单
  *
  * 页面只持有「跨分组共享」的东西：分组标题（导航滚动锚点必须由页面自己渲染）、
@@ -113,9 +118,6 @@ async function handleClearBlocked() {
   })
 }
 
-/** SettingApp 的反馈入口依赖主进程环境摘要，挂载时拉一次 */
-const appRef = ref<InstanceType<typeof SettingApp> | null>(null)
-
 const settingScrollRef = ref<any>(null)
 const settingRootRef = ref<HTMLElement | null>(null)
 
@@ -128,7 +130,6 @@ onMounted(async () => {
   await refreshPocketAuthState()
   // 已登录则静默拉取一次口袋关注（friends/id 一次性返回，无分页成本）
   syncPocketFollowIfStale(5 * 60 * 1000)
-  await appRef.value?.loadFeedbackMeta()
 })
 
 // ===== 左侧分组导航 =====
@@ -257,7 +258,7 @@ function scrollToGroup(id: string) {
           @clear-all="handleClearBlocked"
           @go-members="goMembers"
         />
-        <SettingApp ref="appRef" />
+        <SettingApp />
         <SettingAbout />
       </div>
     </div>

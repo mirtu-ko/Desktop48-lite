@@ -21,7 +21,6 @@ const EVENT_CHANNELS = new Set<string>([
   'pocketDanmakuBatch',
   'pocketRoomBatch',
   'pocketUnreadBatch',
-  'openRoomFromTray',
   'pocketAuthExpired',
   'downloadTaskProgress',
   'downloadTaskEnd',

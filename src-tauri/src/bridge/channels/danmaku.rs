@@ -104,7 +104,7 @@ pub(crate) async fn dispatch(
             let caller_label = caller.map(|window| window.label().to_string());
             let app = ctx.app.get().cloned();
             let result = crate::room_album::run_download(
-                &ctx.bilibili_http,
+                &ctx.http,
                 &sources,
                 filter_small,
                 picked,

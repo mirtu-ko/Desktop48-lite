@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use super::super::{BridgeContext, arg, emit_to_window_label, to_value};
+use super::super::{BridgeContext, arg, caller_label, emit_to_window_label, to_value};
 
 pub(crate) async fn dispatch(
     ctx: &BridgeContext,
@@ -23,45 +23,28 @@ pub(crate) async fn dispatch(
         }
 
         // ===== B 站直播弹幕 =====
-        // false = 握手失败（房间号取不到 / WBI 被拒 / 网络异常），渲染层据此提示一次
+        // false = 握手失败（房间号取不到 / WBI 被拒 / 网络异常），渲染层据此提示一次。
+        // 订阅者 = 发起窗口的 label：同一房间多窗口共用一条连接，按窗口 fan-out
         "danmakuStart" => {
             let room_id: u64 = arg(args, 0)?;
-            let subscriber = caller
-                .map(|window| window.label().to_string())
-                .unwrap_or_else(|| "main".to_string());
+            let subscriber = caller_label(caller);
+            let app = ctx.app_handle().ok();
+            let target = subscriber.clone();
             match ctx
                 .danmaku_sessions
-                .start(room_id, ctx.bilibili_http.clone())
+                .start(
+                    room_id,
+                    &subscriber,
+                    ctx.bilibili_http.clone(),
+                    move |batch| {
+                        if let Some(app) = &app {
+                            emit_to_window_label(app, &target, "danmakuBatch", &batch);
+                        }
+                    },
+                )
                 .await
             {
-                Ok(_) => {
-                    // 起一条转发任务：批次推给发起窗口
-                    if let Some(mut receiver) = ctx.danmaku_sessions.subscribe(room_id).await {
-                        let app = ctx.app_handle().ok();
-                        let target = subscriber.clone();
-                        tokio::spawn(async move {
-                            loop {
-                                match receiver.recv().await {
-                                    Ok(batch) => {
-                                        if let Some(app) = &app {
-                                            emit_to_window_label(
-                                                app,
-                                                &target,
-                                                "danmakuBatch",
-                                                &batch,
-                                            );
-                                        }
-                                    }
-                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                        continue;
-                                    }
-                                    Err(_) => return,
-                                }
-                            }
-                        });
-                    }
-                    Ok(Value::Bool(true))
-                }
+                Ok(()) => Ok(Value::Bool(true)),
                 Err(err) => {
                     crate::app_log::log_line(&format!("[danmaku] 房间 {room_id} 握手失败: {err}"));
                     Ok(Value::Bool(false))
@@ -70,7 +53,8 @@ pub(crate) async fn dispatch(
         }
         "danmakuStop" => {
             let room_id: u64 = arg(args, 0)?;
-            ctx.danmaku_sessions.stop(room_id).await;
+            // 只退自己这个窗口的订阅：另一个窗口还开着同一场时连接要继续
+            ctx.danmaku_sessions.stop(room_id, &caller_label(caller));
             Ok(Value::Null)
         }
         "bilibiliRoomInfos" => to_value(&ctx.bilibili.room_infos(&ctx.bilibili_http).await),

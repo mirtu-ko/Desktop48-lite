@@ -77,13 +77,11 @@ pub const CHANNELS: &[&str] = &[
     "notifyLiveUnavailable",
     "danmakuStart",
     "danmakuStop",
-    // 设置页：路径拼接 / 版本号 / 问题反馈
+    // 设置页：路径拼接 / 版本号
     // （自动更新已整块移除：设置页只留一个跳 GitHub Releases 的静态入口，不再有检查/下载通道）
     "pathJoin",
     "getAppVersion",
-    "feedbackMeta",
-    "submitFeedback",
-    // 置顶偏好：设置页写入，独立播放窗按它决定默认层级（当前作用于主窗）
+    // 置顶偏好：设置页写入，独立播放窗按它决定默认层级
     "floatWindowSetTopmostPreference",
     // 独立播放窗：创建 / 载荷回取 / 按比例定形 / 播放状态 / 本窗置顶
     "openFloatWindow",
@@ -118,10 +116,11 @@ pub const CHANNELS: &[&str] = &[
     "pocketGetRoomLastMessages",
     "pocketUnreadState",
     "pocketMarkRead",
-    // 小房间（暗号频道）：发现 / 作废 / 暗号问题
+    // 小房间（门禁频道）：发现 / 作废 / 暗号问题 / 门禁定性
     "pocketRefreshSmallChannel",
     "pocketInvalidateSmallChannel",
     "pocketGetRoomQuestion",
+    "pocketGetRoomGate",
     "pocketCheckRoomAnswer",
     "roomAlbumDownload",
     "pocketRoomQChatEnter",
@@ -285,7 +284,8 @@ impl BridgeContext {
             downloader: download::FfmpegDownloader::new(data_dir.to_path_buf()),
             pocket: Arc::new(pocket),
             bilibili: bilibili::BilibiliRoomCache::new(),
-            bilibili_http: net::new_client_with_timeout(std::time::Duration::from_secs(12))?,
+            // B 站出口单独一份策略：它的 CDN 跳转不在 48 系白名单里（见 `net::new_bilibili_client`）
+            bilibili_http: net::new_bilibili_client()?,
             floats: crate::float_window::FloatWindows::new(),
             danmaku: crate::danmaku::DanmakuSessions::new(),
             room_cache: crate::room::RoomCache::load(data_dir),
@@ -351,7 +351,16 @@ impl BridgeContext {
 
     /// 一轮未读检测：关注 = 口袋关注 ∪ 本地关注 − 屏蔽（与渲染层房间页同口径）。
     pub async fn unread_tick(&self) -> Result<bool, String> {
-        let pocket_ids = self.pocket.followed_ids().await.unwrap_or_default();
+        // 区分「无关注」与「拉取失败」，避免后者误触发差集清理清空缓存和水位。
+        let (pocket_ids, followed_loaded) = match self.pocket.followed_ids().await {
+            Ok(ids) => (ids, true),
+            Err(err) => {
+                crate::app_log::log_line(&format!(
+                    "[pocket-unread] 关注列表拉取失败，本轮不清理频道缓存: {err}"
+                ));
+                (Vec::new(), false)
+            }
+        };
         let local_ids = self
             .db
             .with(|db| db.member_flag_ids("followed").unwrap_or_default());
@@ -364,7 +373,10 @@ impl BridgeContext {
                 followed.push(id);
             }
         }
-        let changed = self.unread.tick(&self.pocket, &followed, &blocked).await?;
+        let changed = self
+            .unread
+            .tick(&self.pocket, &followed, followed_loaded, &blocked)
+            .await?;
         // 小房间发现排在计数之后：它要读 channels 里已解析的大房间，也要把新频道纳入下一轮计数。
         // 失败只记日志——小房间拿不到不该影响大房间未读。
         let discovered = match self
@@ -405,12 +417,16 @@ impl BridgeContext {
         });
     }
 
-    /// 未读变了就广播给渲染层。
-    ///
-    /// 未读有两条变化路径（定时轮询、`pocketMarkRead`），都收敛到这一个入口，
-    /// 新增变化点只调这里。
+    /// 广播未读快照并同步系统角标（未读变化的唯一入口）。
     pub fn publish_unread(&self) {
-        match to_value(&self.unread.snapshot()) {
+        let snapshot = self.unread.snapshot();
+        let total: i64 = snapshot.rooms.values().map(|room| room.count).sum();
+        if let Some(app) = self.app.get()
+            && let Some(window) = app.get_webview_window("main")
+        {
+            let _ = window.set_badge_count((total > 0).then_some(total));
+        }
+        match to_value(&snapshot) {
             Ok(snapshot) => self.broadcast("pocketUnreadBatch", snapshot),
             Err(err) => crate::app_log::log_line(&format!(
                 "[pocket-unread] 快照序列化失败，跳过本轮广播: {err}"
@@ -423,6 +439,11 @@ impl BridgeContext {
         &self.danmaku
     }
 
+    /// 房间 QChat 会话表（退出清理入口）。
+    pub fn room_qchat(&self) -> &crate::room_qchat::RoomQChatSessions {
+        &self.room_qchat
+    }
+
     /// 独立播放窗状态表（窗口生命周期与置顶策略）。
     pub fn float_windows(&self) -> &crate::float_window::FloatWindows {
         &self.floats
@@ -433,26 +454,6 @@ impl BridgeContext {
     pub fn set_app_handle(&self, app: AppHandle) {
         self.pocket.set_app_handle(app.clone());
         let _ = self.app.set(app);
-    }
-
-    /// 主窗口句柄：窗口壳通道（最小化 / 最大化 / 关闭）与最大化事件用。
-    fn main_window(&self) -> Result<tauri::WebviewWindow, String> {
-        self.app
-            .get()
-            .ok_or_else(|| "窗口尚未就绪".to_string())?
-            .get_webview_window("main")
-            .ok_or_else(|| "主窗口不存在".to_string())
-    }
-
-    /// 置顶偏好落到窗口层：`always` 立即生效，`playing` / `never` 不置顶。
-    /// 独立播放窗会按同一份偏好初始化，这里先作用于主窗，避免设置「看起来没反应」。
-    fn apply_float_topmost(&self, topmost: &str) {
-        let always = topmost == "always";
-        if let Ok(window) = self.main_window()
-            && let Err(err) = window.set_always_on_top(always)
-        {
-            crate::app_log::log_line(&format!("[float] 置顶设置失败: {err}"));
-        }
     }
 
     fn app_handle(&self) -> Result<AppHandle, String> {
@@ -667,6 +668,7 @@ impl BridgeContext {
             "pocketRefreshSmallChannel"
             | "pocketInvalidateSmallChannel"
             | "pocketGetRoomQuestion"
+            | "pocketGetRoomGate"
             | "pocketCheckRoomAnswer"
             | "pocketUnreadState"
             | "pocketMarkRead"
@@ -706,8 +708,6 @@ impl BridgeContext {
             // 设置页 / 账号 / 窗口壳
             "pathJoin"
             | "getAppVersion"
-            | "feedbackMeta"
-            | "submitFeedback"
             | "createLiveStream"
             | "stopLiveStream"
             | "preventSleep"
@@ -732,6 +732,13 @@ impl BridgeContext {
 fn arg<T: DeserializeOwned>(args: &[Value], index: usize) -> Result<T, String> {
     serde_json::from_value(args.get(index).cloned().unwrap_or(Value::Null))
         .map_err(|err| format!("参数 #{} 解析失败: {err}", index + 1))
+}
+
+/// 发起窗口的 label：多窗口订阅、防休眠租约都按它归属（无窗口调用点归到主窗）。
+pub(super) fn caller_label(caller: Option<&tauri::WebviewWindow>) -> String {
+    caller
+        .map(|window| window.label().to_string())
+        .unwrap_or_else(|| "main".to_string())
 }
 
 /// `openExternal` 的 URL 闸门：只放行 http/https，拒绝 `file:` / `javascript:` 等。
@@ -765,7 +772,6 @@ fn to_value<T: Serialize>(value: &T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|err| format!("回包序列化失败: {err}"))
 }
 
-/// `pathJoin` 的参数来自渲染层位置参数，非字符串一律拒绝（避免把 null 拼进路径）。
 /// 推一条事件给指定窗口（订阅者模型：弹幕只发给订阅了该聊天室的窗口）。
 fn emit_to_window_label<T: Serialize>(app: &AppHandle, label: &str, event: &str, payload: &T) {
     use tauri::Emitter;
@@ -778,13 +784,6 @@ fn emit_to_window_label<T: Serialize>(app: &AppHandle, label: &str, event: &str,
         }
         Err(err) => crate::app_log::log_line(&format!("[event] {event} 序列化失败: {err}")),
     }
-}
-
-fn arg_str(value: &Value) -> String {
-    value
-        .as_str()
-        .map(str::to_string)
-        .unwrap_or_else(|| value.to_string())
 }
 
 /// 系统标准用户目录的锚点（macOS / Linux 看 HOME，Windows 看 USERPROFILE）。
@@ -1067,7 +1066,6 @@ mod tests {
             "openFloatWindow",
             "pocketUnreadState",
             "pocketCheckRoomAnswer",
-            "feedbackMeta",
         ] {
             assert!(
                 !channel_allowed_for_window("live:63", channel),

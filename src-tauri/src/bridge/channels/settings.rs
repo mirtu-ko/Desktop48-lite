@@ -1,4 +1,4 @@
-//! 设置页与账号：路径拼接、版本 / 反馈、直播转流、登录签到、窗口壳。
+//! 设置页与账号：路径拼接、版本、直播转流、登录签到、窗口壳。
 //!
 //! 自动更新（检查 / 下载 / 安装）已整块移除：设置页只保留一个跳 GitHub Releases 的静态入口，
 //! 该跳转走通用的 `openExternal` 通道，不需要这里再单独提供更新通道。
@@ -8,35 +8,28 @@
 
 use serde_json::{Value, json};
 
-use super::super::{BridgeContext, arg, arg_str, to_value};
-use crate::{feedback, ffmpeg, identity};
+use super::super::{BridgeContext, arg, caller_label, to_value};
+use crate::{ffmpeg, identity};
 
 pub(crate) async fn dispatch(
     ctx: &BridgeContext,
     channel: &str,
     args: &[Value],
-    _caller: Option<&tauri::WebviewWindow>,
+    caller: Option<&tauri::WebviewWindow>,
 ) -> Result<Value, String> {
     match channel {
-        // ===== 设置页（对照 register-system-ipc.ts / register-feedback-ipc.ts） =====
+        // ===== 设置页（对照 register-system-ipc.ts） =====
         "pathJoin" => {
-            let parts: Vec<String> = args.iter().map(arg_str).collect::<Vec<_>>();
-            let joined = parts
-                .iter()
-                .fold(std::path::PathBuf::new(), |acc, part| acc.join(part));
+            let mut joined = std::path::PathBuf::new();
+            for (index, value) in args.iter().enumerate() {
+                let part = value
+                    .as_str()
+                    .ok_or_else(|| format!("pathJoin 参数 #{} 必须是字符串", index + 1))?;
+                joined.push(part);
+            }
             Ok(Value::String(joined.to_string_lossy().to_string()))
         }
         "getAppVersion" => Ok(Value::String(env!("CARGO_PKG_VERSION").to_string())),
-        "feedbackMeta" => to_value(&feedback::FeedbackMetaResponse {
-            meta: feedback::collect_meta(&ctx.pocket.auth_state()),
-            endpoint_ready: feedback::is_endpoint_ready(),
-        }),
-        "submitFeedback" => {
-            let input: feedback::FeedbackInput = arg(args, 0)?;
-            let meta = feedback::collect_meta(&ctx.pocket.auth_state());
-            feedback::submit_feedback(&ctx.bilibili_http, &input, meta).await?;
-            Ok(Value::Null)
-        }
         "createLiveStream" => {
             let rtmp_url: String = arg(args, 0)?;
             let live_id: String = arg(args, 1)?;
@@ -46,7 +39,8 @@ pub(crate) async fn dispatch(
             to_value(&ctx.media.create_session(&live_id, &rtmp_url, binary)?)
         }
         "preventSleep" => {
-            let id = ctx.sleep.prevent()?;
+            // 租约按窗口归属，销毁 / 重载时由 Rust 整窗回收。
+            let id = ctx.sleep.prevent(&caller_label(caller))?;
             Ok(Value::Number(id.into()))
         }
         "allowSleep" => {
@@ -77,6 +71,9 @@ pub(crate) async fn dispatch(
                 .pocket
                 .login_by_code(&mobile, &code, area, profile)
                 .await?;
+            ctx.room_cache.clear_account_cache();
+            ctx.room_qchat.reset();
+            ctx.danmaku.reset();
             ctx.refresh_unread_after_login();
             to_value(&state)
         }
@@ -85,14 +82,19 @@ pub(crate) async fn dispatch(
             let mobile: Option<String> = arg(args, 1)?;
             let profile: Option<String> = arg(args, 2)?;
             let state = ctx.pocket.login_by_token(&token, mobile, profile).await?;
+            ctx.room_cache.clear_account_cache();
+            ctx.room_qchat.reset();
+            ctx.danmaku.reset();
             ctx.refresh_unread_after_login();
             to_value(&state)
         }
         "pocketGetAuthState" => to_value(&ctx.pocket.auth_state()),
         "pocketLogout" => {
             ctx.pocket.logout()?;
-            // 退出后未读属于上一个账号，不能留在角标里。
-            // 轮询里的 `tick_inner` 也会兜底清，但要等下一轮（60s），用户会先看到残留。
+            // 退出后断开旧账号的实时推送连接，并清空未读与预览。
+            ctx.room_cache.clear_account_cache();
+            ctx.room_qchat.reset();
+            ctx.danmaku.reset();
             ctx.unread.clear_account_unread();
             ctx.publish_unread();
             Ok(Value::Null)

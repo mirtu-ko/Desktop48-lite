@@ -40,15 +40,25 @@ pub(crate) async fn dispatch(
                 .map(Value::String)
         }
         "downloadTaskStop" | "recordTaskStop" => {
+            let kind = if channel == "recordTaskStop" {
+                crate::tasks::TaskKind::Record
+            } else {
+                crate::tasks::TaskKind::Download
+            };
             let live_id: String = arg(args, 0)?;
-            ctx.tasks.stop(&live_id).await;
+            ctx.tasks.stop(kind, &live_id).await;
             Ok(Value::Null)
         }
         "downloadTaskList" => to_value(&ctx.tasks.list(crate::tasks::TaskKind::Download)),
         "recordTaskList" => to_value(&ctx.tasks.list(crate::tasks::TaskKind::Record)),
         "downloadTaskRemove" | "recordTaskRemove" => {
+            let kind = if channel == "recordTaskRemove" {
+                crate::tasks::TaskKind::Record
+            } else {
+                crate::tasks::TaskKind::Download
+            };
             let live_id: String = arg(args, 0)?;
-            ctx.tasks.remove(&live_id);
+            ctx.tasks.remove(kind, &live_id);
             Ok(Value::Null)
         }
 

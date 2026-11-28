@@ -66,18 +66,6 @@ function changeMenu(path: string) {
   void router.push(path === '/lives' ? lastLivePath : path)
 }
 
-/**
- * 托盘点未读房间：切到房间页并带上成员 query（Rooms.vue 的 watch 负责选中房间）。
- * 已在同一个 `?member=` 时 push 不触发 watch，先清空再带上，重复点击也能重新定位。
- */
-window.mainAPI.openRoomFromTray((userId) => {
-  const member = String(userId)
-  if (route.path === '/rooms' && route.query.member === member)
-    void router.replace({ path: '/rooms' }).then(() => router.push({ path: '/rooms', query: { member } }))
-  else
-    void router.push({ path: '/rooms', query: { member } })
-})
-
 /** 应用级快捷键：Cmd/Ctrl+1..7 切页、Cmd/Ctrl+R 刷新、Cmd/Ctrl+, 设置、Home 回顶。 */
 useAppShortcuts({
   switchMenu: (index) => {

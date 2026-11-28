@@ -43,6 +43,49 @@ struct ChannelState {
 struct RoomSession {
     client: std::sync::Arc<NimQChatClient>,
     channels: HashMap<String, ChannelState>,
+    batches: tokio::sync::broadcast::Sender<PocketRoomBatch>,
+    pumps: HashMap<String, tokio::task::JoinHandle<()>>,
+    relay: tokio::task::JoinHandle<()>,
+}
+
+impl RoomSession {
+    fn attach<F>(&mut self, subscriber: &str, deliver: F)
+    where
+        F: Fn(PocketRoomBatch) + Send + Sync + 'static,
+    {
+        if self.pumps.contains_key(subscriber) {
+            return;
+        }
+        let mut rx = self.batches.subscribe();
+        let pump = tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(batch) => deliver(batch),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+        self.pumps.insert(subscriber.to_string(), pump);
+    }
+
+    fn detach_if_unused(&mut self, subscriber: &str) {
+        let still_used = self
+            .channels
+            .values()
+            .any(|channel| channel.subscribers.iter().any(|label| label == subscriber));
+        if !still_used && let Some(pump) = self.pumps.remove(subscriber) {
+            pump.abort();
+        }
+    }
+
+    fn shutdown(self) {
+        self.client.destroy();
+        self.relay.abort();
+        for (_, pump) in self.pumps {
+            pump.abort();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -105,8 +148,8 @@ impl RoomQChatSessions {
 
         let key = key_of(server_id, channel_id);
 
-        // 已有会话：只登记订阅者；连接与订阅状态由客户端自己维护
-        {
+        // 单把锁内完成查重、建会话与登记订阅者，避免并发 enter 产生重复连接（TOCTOU）
+        let client = {
             let mut guard = self.lock();
             if let Some(session) = guard.get_mut(&accid) {
                 let channel = session
@@ -120,12 +163,7 @@ impl RoomQChatSessions {
                 if !channel.subscribers.iter().any(|label| label == subscriber) {
                     channel.subscribers.push(subscriber.to_string());
                 }
-            }
-        }
-
-        let client = {
-            let mut guard = self.lock();
-            if let Some(session) = guard.get(&accid) {
+                session.attach(subscriber, deliver);
                 session.client.clone()
             } else {
                 let (sdk_version, package_name) = nim_identity(profile);
@@ -142,12 +180,12 @@ impl RoomQChatSessions {
                     http,
                     events_tx,
                 ));
-                let deliver = std::sync::Arc::new(deliver);
-                let deliver_pump = deliver.clone();
+                let (batches, _) = tokio::sync::broadcast::channel(128);
+                let batches_in_relay = batches.clone();
                 let client_pump = client.clone();
 
-                // 事件转发：状态 + 实时消息（消息推给所有频道订阅者）
-                tokio::spawn(async move {
+                // 事件中继：广播给该账号会话下的全部订阅窗口
+                let relay = tokio::spawn(async move {
                     while let Some(event) = events_rx.recv().await {
                         let batch = match event {
                             QChatEvent::Connected => PocketRoomBatch {
@@ -185,30 +223,31 @@ impl RoomQChatSessions {
                                 items: Some(vec![*message]),
                             },
                         };
-                        deliver_pump(batch);
+                        let _ = batches_in_relay.send(batch);
                     }
                 });
 
                 // 推送泵：等 QChat 会话就绪后接管 24/11
                 client_pump.spawn_pump();
 
-                guard.insert(
-                    accid.clone(),
-                    RoomSession {
-                        client: client.clone(),
-                        channels: HashMap::new(),
+                let mut channels = HashMap::new();
+                channels.insert(
+                    key.clone(),
+                    ChannelState {
+                        server_id: server_id.to_string(),
+                        channel_id: channel_id.to_string(),
+                        subscribers: vec![subscriber.to_string()],
                     },
                 );
-                if let Some(session) = guard.get_mut(&accid) {
-                    session.channels.insert(
-                        key.clone(),
-                        ChannelState {
-                            server_id: server_id.to_string(),
-                            channel_id: channel_id.to_string(),
-                            subscribers: vec![subscriber.to_string()],
-                        },
-                    );
-                }
+                let mut session = RoomSession {
+                    client: client.clone(),
+                    channels,
+                    batches,
+                    pumps: HashMap::new(),
+                    relay,
+                };
+                session.attach(subscriber, deliver);
+                guard.insert(accid.clone(), session);
                 client
             }
         };
@@ -223,13 +262,11 @@ impl RoomQChatSessions {
                 });
             }
         }
-        client
-            .subscribe_channel(server_id, channel_id)
-            .await
-            .map_err(|err| {
-                log_line(&format!("[pocket-room-qchat] 订阅失败：{key} {err}"));
-                err
-            })?;
+        if let Err(err) = client.subscribe_channel(server_id, channel_id).await {
+            log_line(&format!("[pocket-room-qchat] 订阅失败：{key} {err}"));
+            self.rollback(&accid, &key, subscriber);
+            return Err(err);
+        }
         Ok(EnterResult {
             ok: true,
             message: None,
@@ -239,73 +276,121 @@ impl RoomQChatSessions {
     /// 失败回滚：摘掉本次登记；空频道会话连同连接一并销毁
     /// （连接成功但订阅失败时登录态已建立，留着就是一条顶着手机端下线的空转连接）。
     fn rollback(&self, accid: &str, key: &str, subscriber: &str) {
-        let mut guard = self.lock();
-        let Some(session) = guard.get_mut(accid) else {
-            return;
-        };
-        if let Some(channel) = session.channels.get_mut(key) {
-            channel.subscribers.retain(|label| label != subscriber);
-            if channel.subscribers.is_empty() {
-                session.channels.remove(key);
+        let removed = {
+            let mut guard = self.lock();
+            let Some(session) = guard.get_mut(accid) else {
+                return;
+            };
+            if let Some(channel) = session.channels.get_mut(key) {
+                channel.subscribers.retain(|label| label != subscriber);
+                if channel.subscribers.is_empty() {
+                    session.channels.remove(key);
+                }
             }
-        }
-        if session.channels.is_empty() {
-            session.client.destroy();
-            guard.remove(accid);
+            session.detach_if_unused(subscriber);
+            if session.channels.is_empty() {
+                guard.remove(accid)
+            } else {
+                None
+            }
+        };
+        if let Some(session) = removed {
+            session.shutdown();
         }
     }
 
     /// 离开频道：退订；无剩余订阅者时断开连接（切房先订新房再退旧房）。
     pub async fn leave(&self, server_id: &str, channel_id: &str, subscriber: &str) {
         let key = key_of(server_id, channel_id);
-        let (client, accid) = {
+        let (client_to_unsub, shutdown_session) = {
             let mut guard = self.lock();
-            let Some((accid, session)) = guard.iter_mut().next() else {
+            let target_accid = guard
+                .iter()
+                .find(|(_, session)| session.channels.contains_key(&key))
+                .map(|(accid, _)| accid.clone());
+            let Some(accid) = target_accid else {
+                return;
+            };
+            let Some(session) = guard.get_mut(&accid) else {
                 return;
             };
             let Some(channel) = session.channels.get_mut(&key) else {
                 return;
             };
             channel.subscribers.retain(|label| label != subscriber);
-            if !channel.subscribers.is_empty() {
+            let channel_empty = channel.subscribers.is_empty();
+            if channel_empty {
+                session.channels.remove(&key);
+            }
+            session.detach_if_unused(subscriber);
+            if !channel_empty {
                 return;
             }
-            session.channels.remove(&key);
-            let empty = session.channels.is_empty();
             let client = session.client.clone();
-            let accid = accid.clone();
-            if empty {
-                client.destroy();
-                guard.remove(&accid);
+            if session.channels.is_empty() {
                 log_line(&format!(
                     "[pocket-room-qchat] {accid} 无剩余订阅，连接已断开"
                 ));
+                (Some(client), guard.remove(&accid))
+            } else {
+                (Some(client), None)
             }
-            (client, accid)
         };
-        let _ = accid;
-        client.unsubscribe_channel(server_id, channel_id).await;
+        if let Some(session) = shutdown_session {
+            session.shutdown();
+        } else if let Some(client) = client_to_unsub {
+            client.unsubscribe_channel(server_id, channel_id).await;
+        }
     }
 
-    /// 窗口销毁兜底：该窗口的所有频道订阅一并退掉。
+    /// 窗口销毁兜底：该窗口的所有频道订阅一并退掉，空会话连同连接一并关闭。
     pub fn leave_window(&self, subscriber: &str) {
-        let rooms: Vec<(String, String)> = {
-            let guard = self.lock();
-            guard
-                .values()
-                .flat_map(|session| session.channels.values())
-                .filter(|channel| channel.subscribers.iter().any(|label| label == subscriber))
-                .map(|channel| (channel.server_id.clone(), channel.channel_id.clone()))
-                .collect()
-        };
-        for (server_id, channel_id) in rooms {
-            let key = key_of(&server_id, &channel_id);
+        let mut to_shutdown: Vec<RoomSession> = Vec::new();
+        let mut to_unsub: Vec<(std::sync::Arc<NimQChatClient>, String, String)> = Vec::new();
+        {
             let mut guard = self.lock();
-            for session in guard.values_mut() {
-                if let Some(channel) = session.channels.get_mut(&key) {
+            let mut empty_accounts = Vec::new();
+            for (accid, session) in guard.iter_mut() {
+                let mut empty_keys = Vec::new();
+                for (key, channel) in session.channels.iter_mut() {
+                    let before = channel.subscribers.len();
                     channel.subscribers.retain(|label| label != subscriber);
+                    if channel.subscribers.len() != before && channel.subscribers.is_empty() {
+                        empty_keys.push((
+                            key.clone(),
+                            channel.server_id.clone(),
+                            channel.channel_id.clone(),
+                        ));
+                    }
+                }
+                for (key, server_id, channel_id) in empty_keys {
+                    session.channels.remove(&key);
+                    to_unsub.push((session.client.clone(), server_id, channel_id));
+                }
+                session.detach_if_unused(subscriber);
+                if session.channels.is_empty() {
+                    empty_accounts.push(accid.clone());
                 }
             }
+            for accid in empty_accounts {
+                if let Some(session) = guard.remove(&accid) {
+                    to_shutdown.push(session);
+                }
+            }
+        }
+        for session in to_shutdown {
+            session.shutdown();
+        }
+        if !to_unsub.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                for (client, server_id, channel_id) in to_unsub {
+                    if client.is_connected() {
+                        client.unsubscribe_channel(&server_id, &channel_id).await;
+                    }
+                }
+            });
         }
     }
 
@@ -316,7 +401,7 @@ impl RoomQChatSessions {
             guard.drain().map(|(_, session)| session).collect()
         };
         for session in drained {
-            session.client.destroy();
+            session.shutdown();
         }
     }
 

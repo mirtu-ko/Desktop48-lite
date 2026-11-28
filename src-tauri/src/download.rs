@@ -126,7 +126,15 @@ impl FfmpegDownloader {
         app: Option<AppHandle>,
     ) -> Result<(), String> {
         let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error(std::io::Error::other("重定向次数过多"))
+                } else if attempt.url().scheme() != "https" {
+                    attempt.error(std::io::Error::other("FFmpeg 下载重定向必须使用 HTTPS"))
+                } else {
+                    attempt.follow()
+                }
+            }))
             .connect_timeout(Duration::from_secs(8))
             .gzip(false)
             .build()

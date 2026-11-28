@@ -1,3 +1,8 @@
+/**
+ * lite 差异（跟版合并时必读）：
+ * - 单档登录：LOGIN_PROFILE 固定 DEFAULT_POCKET_CLIENT_PROFILE，无 loginProfile / profileOptions 切换。
+ */
+
 import type { PocketVerifyResult } from '@preload/ipc-contract'
 import { DEFAULT_POCKET_CLIENT_PROFILE } from '@common/pocket-client-profile'
 import {

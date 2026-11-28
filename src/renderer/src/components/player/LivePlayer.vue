@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * lite 差异（跟版合并时必读）：
+ * - 无弹幕发送：输入条、发送按钮、sendBarrage / pocketStatus 整块已删，上游删改这类代码时跳过。
+ * - 全屏态在 onMounted 里用 syncFullscreen() 同步（窗口全屏），勿改回元素全屏。
+ * - 弹幕开关只管气泡层显隐；QChat 连接授权在 use-pocket-rooms 的 qchatOptIn，不在此处。
+ */
 import type { LiveResultView } from '@renderer/services/live-result'
 import type { LoadFailureKind } from '@renderer/utils/live-stream'
 import type { PocketDisableNotice, PocketRankUser } from '@renderer/utils/pocket-chat-message'
@@ -10,9 +16,12 @@ import { useLiveSession } from '@renderer/composables/use-live-session'
 import useMediaDownload from '@renderer/composables/use-media-download'
 import { useMediaShortcuts } from '@renderer/composables/use-media-shortcuts'
 import { useOnlinePoll } from '@renderer/composables/use-online-poll'
+import { usePlayerControlsVisibility } from '@renderer/composables/use-player-controls-visibility'
+import { isShowLive } from '@renderer/composables/use-show-actions'
 import { useSleepBlocker } from '@renderer/composables/use-sleep-blocker'
 import { useStreamRetry } from '@renderer/composables/use-stream-retry'
 import { useVideoRotation } from '@renderer/composables/use-video-rotation'
+import Apis from '@renderer/services/apis'
 import EventBus from '@renderer/services/event-bus'
 import { loadLiveResult } from '@renderer/services/live-result'
 import { danmakuPlacement, ensureDanmakuPlacement, setDanmakuPlacement } from '@renderer/stores/danmaku-placement'
@@ -77,22 +86,37 @@ const failedEndAvatars = reactive(new Set<string>())
 const isManuallyUnmounted = ref(false)
 
 let livePlayTracked = false
+/** 一次播放会话只报一条 live:end（下架等关窗路径不走 finishLiveEnded，需单独去重） */
+let liveEndTracked = false
+
+/** live:end 归因：结束卡 / 下架 / 推送，不合并 */
+type LiveEndBy = 'detail' | 'error' | 'list' | 'push' | 'removed'
+
+/** 终态上报（一次会话一条），失败率按此去重 */
+function trackLiveEnded(by: LiveEndBy) {
+  if (liveEndTracked)
+    return
+  liveEndTracked = true
+  trackEvent('live:end', { by, auth: pocketAuthState.value.loggedIn ? 'in' : 'guest' })
+}
 
 const isRadio = computed(() => props.liveType !== 1)
 
 /** 详情明确反馈直播已被删除：广播下架 + 关闭浮窗 */
 function closeUnavailableLive() {
   debugLog('live', `①直播:直播反馈不可用，关闭浮窗（liveId=${props.liveId}）`)
+  // 下架不进结束卡，但也算本场终结
+  trackLiveEnded('removed')
   ElMessage.error('直播不存在')
   EventBus.emit('live-unavailable', props.liveId)
   emit('close')
 }
 
 /** 状态查询确认本场已下播：埋点后进结束卡（不关窗） */
-function finishLiveEnded(by: 'detail' | 'error' | 'list') {
+function finishLiveEnded(by: Exclude<LiveEndBy, 'removed'>) {
   if (liveEnded.value || isManuallyUnmounted.value)
     return
-  trackEvent('live:end', { by, auth: pocketAuthState.value.loggedIn ? 'in' : 'guest' })
+  trackLiveEnded(by)
   void enterLiveEnded()
 }
 
@@ -106,19 +130,26 @@ const {
   videoWrapperStyle,
   videoStyle,
   rotateHint,
+  shortcutHint,
   rotateLeft,
   rotateRight,
   resetRotation,
   onBoxDblClick,
   isFullscreen,
   toggleFullscreen,
-  syncFullscreen,
   playing,
   muted,
+  volume,
   togglePlay,
   toggleMute,
+  applySavedVolume,
+  onVolumeSliderInput,
+  adjustVolume,
+  VOLUME_STEP,
   onVolumeChange,
   updateVideoDimensions,
+  // lite：全屏态以窗口为准，挂载时同步一次（用户可能按 Esc / 绿灯退出全屏）
+  syncFullscreen,
 } = useVideoRotation({
   videoBoxRef,
   getMedia: () => (isRadio.value ? nativeAudio.value : nativeVideo.value),
@@ -136,33 +167,14 @@ watch(playing, value => emit('playing', value))
 // 公演（open）只用 B 站弹幕（房间号由 payload 携带）；个人直播（user）只用口袋48互动消息
 // （聊天室 ID 由详情接口携带，需登录且直播进行中）。两类互不混用。
 const danmakuRoomId = computed(() => (props.source === 'open' && props.bilibiliRoomId > 0 ? props.bilibiliRoomId : undefined))
+/**
+ * 弹幕开关只管「看不看得见」，不管「连不连」：关闭时只收起气泡层，
+ * 订阅照旧（enabled 恒为 true），互动榜 / 在线人数 / 下播推送等同一路上的消息不受影响，
+ * 重新打开也无需重连。
+ */
 const danmakuEnabled = ref(true)
 // 摆放偏好是全局单例，读一次即可（两个播放器并发调用共用同一次 IPC）
 void ensureDanmakuPlacement()
-
-const {
-  fontSize: danmakuFontSize,
-  position: danmakuPosition,
-  topLeft: rankPosition,
-  canFloatLeft: canFloatDanmaku,
-  floating: danmakuFloating,
-} = useDanmakuLayer({
-  videoRect: () => videoRect.value,
-  compact: () => props.compact,
-  fullscreen: () => isFullscreen.value,
-  // 黑边不够宽（videoRect.left < 60）时由 computeDanmakuLayout 自行回落画面内，
-  // 与全屏无关：窗口态下竖屏直播同样留得出左侧栏
-  placement: () => danmakuPlacement.value,
-  // 公演 B 站弹幕可能很长；限制在窗口宽度的 33%，避免单条横跨整块画面
-  maxWidth: () => (props.source === 'open' ? '33vw' : undefined),
-})
-
-/** 摆放只在「左侧黑边够宽」时开放：按钮只在此时出现，状态由 is-on 表示（不用 disabled） */
-function toggleDanmakuPlacement() {
-  const next = danmakuFloating.value ? 'video' : 'left'
-  void setDanmakuPlacement(next)
-  trackEvent('danmaku:placement', { placement: next })
-}
 
 // ── 已播时长（在线人数不走轮询，见下方 LIVEUPDATE）──────────────
 const elapsedTime = ref(0)
@@ -208,22 +220,47 @@ const session = useLiveSession({
 const { localPlaybackUrl, coverImage, realName, carousels, carouselTime, chatroomId, ownerUserId, activeRtmpUrl } = session
 
 // 弹幕订阅须在 session 之后创建：口袋源读 session.chatroomId，同步时立即求值
-const pocketChatroomId = computed(() => (props.source === 'user' ? chatroomId.value : ''))
-/** 有任一弹幕源才显示气泡层与开关（个人直播未登录时两边都没有，连开关都不给） */
+const pocketChatroomId = computed(() =>
+  props.source === 'user' && pocketAuthState.value.loggedIn ? chatroomId.value : '')
+/** 有任一弹幕源才显示气泡层与开关：未登录无口袋会话，公演的 B 站弹幕不受影响 */
 const hasDanmakuRoom = computed(() => danmakuRoomId.value !== undefined || !!pocketChatroomId.value)
 const showDanmaku = computed(() => hasDanmakuRoom.value && danmakuEnabled.value)
 
 /** 弹幕开关：翻转并上报使用率（只记用户主动切换，不记初始状态） */
 function toggleDanmaku() {
   danmakuEnabled.value = !danmakuEnabled.value
+  // 只切气泡层显隐，不断开连接：口袋会话与互动榜照旧
   trackEvent('danmaku:toggle', { enabled: danmakuEnabled.value ? 'on' : 'off' })
 }
 
 // ── 互动榜单（口袋 LIVEUPDATE 消息）─────────────────────────────
 // 榜单不进气泡层，独立锚画面左边缘、贴窗口顶（悬于气泡层正上方并左对齐）；可由胶囊开关收起。
 // 同报文的 online / allMoney 路由到胶囊在线人数与榜单面板的礼物流水段
+const RANK_VISIBLE_STORAGE_KEY = 'desktop48:live:rank-visible'
+function loadSavedRankVisible(isCompact: boolean): boolean {
+  try {
+    const raw = globalThis.localStorage?.getItem(RANK_VISIBLE_STORAGE_KEY)
+    if (raw === '1')
+      return true
+    if (raw === '0')
+      return false
+  }
+  catch {
+    // 忽略存储读取失败
+  }
+  return !isCompact
+}
 const rankUsers = ref<PocketRankUser[]>([])
-const rankVisible = ref(true)
+const rankVisible = ref(loadSavedRankVisible(props.compact))
+function toggleRankVisible() {
+  rankVisible.value = !rankVisible.value
+  try {
+    globalThis.localStorage?.setItem(RANK_VISIBLE_STORAGE_KEY, rankVisible.value ? '1' : '0')
+  }
+  catch {
+    // 忽略存储写入失败
+  }
+}
 /** 加载失败的榜单头像（按 userId 记账）：回退首字母占位 */
 const failedRankAvatars = reactive(new Set<string>())
 
@@ -248,7 +285,7 @@ const endTopUsers = computed(() => liveResult.value?.topUsers.slice(0, 3) ?? [])
  */
 async function handleDisableSpeak(notice: PocketDisableNotice) {
   if (notice.op === 3) {
-    if (notice.targetId && notice.targetId !== pocketAuthState.value.userId)
+    if (!notice.targetId || !pocketAuthState.value.userId || notice.targetId !== pocketAuthState.value.userId)
       return
     ElMessage.warning('你已经被踢出直播间')
     emit('close')
@@ -283,7 +320,9 @@ const { danmakuItems, stop: stopDanmaku } = useLiveDanmaku({
   roomId: () => danmakuRoomId.value,
   liveId: () => props.liveId,
   pocketRoomId: () => pocketChatroomId.value,
-  enabled: () => danmakuEnabled.value,
+  // 连接恒开：气泡层的显隐由 danmakuEnabled 单独控制（隐藏消息 ≠ 断开互动会话），
+  // 关掉弹幕后再开会话会让互动榜、在线人数、下播推送一并失联
+  enabled: () => true,
   onRank: (users) => {
     rankUsers.value = users
     debugLog('rankUsers', users)
@@ -301,6 +340,70 @@ const { danmakuItems, stop: stopDanmaku } = useLiveDanmaku({
   onDisableSpeak: handleDisableSpeak,
   onLiveEnd: closeLiveEnded,
   onLiveRestream: handleLiveRestream,
+})
+
+// ── 弹幕发送 ────────────────────────────────────────────────────
+// 发送走播放器已建立的同一条聊天室会话（13/6），因此入口只在「个人直播 + 已登录 +
+// 已拿到聊天室 ID」时出现；公演用的是 B 站弹幕，没有可写通道。
+// 隐藏消息不影响发送：会话一直在，按钮常驻，发出去的消息照样送达
+// ── 无操作自动隐藏控件 ──────────────────────────────────────────
+const {
+  controlsVisible,
+  cursorHidden,
+  reveal: revealControls,
+  onControlEnter,
+  onControlLeave,
+  onContainerLeave,
+} = usePlayerControlsVisibility({
+  isFullscreen,
+  keepVisible: () => !playing.value || mediaLoading.value || liveEnded.value,
+})
+
+function onActionsFocusOut(event: FocusEvent) {
+  const container = event.currentTarget as HTMLElement | null
+  const next = event.relatedTarget as Node | null
+  if (!container || !next || !container.contains(next))
+    onControlLeave()
+}
+
+const {
+  fontSize: danmakuFontSize,
+  position: danmakuPosition,
+  topLeft: rankPosition,
+  canFloatLeft: canFloatDanmaku,
+  floating: danmakuFloating,
+} = useDanmakuLayer({
+  videoRect: () => videoRect.value,
+  compact: () => props.compact,
+  fullscreen: () => isFullscreen.value,
+  // 黑边不够宽（videoRect.left < 60）时由 computeDanmakuLayout 自行回落画面内，
+  // 与全屏无关：窗口态下竖屏直播同样留得出左侧栏
+  placement: () => danmakuPlacement.value,
+  controlsVisible: () => controlsVisible.value,
+  // 公演 B 站弹幕可能很长；限制在窗口宽度的 33%，避免单条横跨整块画面
+  maxWidth: () => (props.source === 'open' ? '33vw' : undefined),
+})
+
+/** 摆放只在「左侧黑边够宽」时开放：按钮只在此时出现，状态由 is-on 表示（不用 disabled） */
+function toggleDanmakuPlacement() {
+  const next = danmakuFloating.value ? 'video' : 'left'
+  void setDanmakuPlacement(next)
+  trackEvent('danmaku:placement', { placement: next })
+}
+
+/** 按下画面空白处先把控件叫回来 */
+function onVideoPointerDown() {
+  revealControls()
+}
+
+watch(shortcutHint, (hint) => {
+  if (hint)
+    revealControls()
+})
+
+watch(nativeAudio, (el) => {
+  if (el)
+    applySavedVolume(el)
 })
 
 // ── 游客在线人数轮询 ────────────────────────────────────────────
@@ -353,6 +456,7 @@ function markLoadFailed(kind: LoadFailureKind) {
   loadFailureKind.value = resolved
   stopStallTimer()
   retry.clearTimer()
+  releaseSleepBlocker()
   trackEvent('live:load-failed', { by: resolved })
   debugLog('live', `①直播:加载失败（${resolved}），交出失败卡`)
 }
@@ -404,7 +508,7 @@ function armStallWatchdog() {
     // 这里只兜住「既没出画也没任何错误事件」的静默卡顿
     if (!mediaLoading.value || liveEnded.value || loadFailed.value || isManuallyUnmounted.value)
       return
-    trackEvent('live:stall', { title: realName.value, phase: stallRetries === 0 ? 'first' : 'after-rebuild' })
+    trackEvent('live:stall', { starName: realName.value, phase: stallRetries === 0 ? 'first' : 'after-rebuild' })
     if (stallRetries >= 1) {
       markLoadFailed('stream')
       return
@@ -419,6 +523,20 @@ function armStallWatchdog() {
   }, STALL_TIMEOUT_MS)
 }
 
+// ── 加载态文案 ──────────────────────────────────────────────────
+/**
+ * 首播 / 断流重连 / 起播慢三档，模板不拼字符串。
+ * 判据用 retryCount 而非 isRecoveringStream：后者在 attempt 成功后即复位，
+ * 覆盖不到「已重建、等 canplay」那段，用户会在画面回来前又看到「正在加载直播」。
+ */
+const loadingView = computed(() => {
+  if (retry.retryCount.value > 0)
+    return { label: '正在重新连接', hint: '直播画面中断，正在恢复…' }
+  if (stallRecovering.value)
+    return { label: '加载较慢', hint: '正在重新连接直播源…' }
+  return { label: '正在加载直播', hint: '连接直播源中，请稍候' }
+})
+
 /** 失败卡上的手动重试：清状态后完整重建一次，看门狗随之重新计时 */
 async function retryAfterStall() {
   clearLoadFailure()
@@ -427,6 +545,7 @@ async function retryAfterStall() {
   // 耗尽后的重试预算要归零，否则下一次 ERROR 一进 schedule() 就又耗尽
   retry.reset()
   mediaLoading.value = true
+  void acquireSleepBlocker()
   try {
     await recoverStream()
     armStallWatchdog()
@@ -454,6 +573,10 @@ async function recoverStream() {
       return
     }
     session.applyLiveDetail(data)
+    if (props.source === 'user' && !chatroomId.value)
+      void session.refreshChatroomId()
+    if (!data.playStreamPath.trim())
+      throw new Error('未获取到直播流地址')
     await session.restartLiveStream(data.playStreamPath)
   }
   catch (error) {
@@ -478,6 +601,8 @@ function beginSession() {
   debugLog('live', `①直播会话开始（liveId=${props.liveId}, source=${props.source}），复位 loading 与重试计数`)
   mediaLoading.value = true
   retry.reset()
+  // 换场 / 重开允许新会话重新上报终态
+  liveEndTracked = false
 }
 
 /** canplay：加载完成，复位恢复态与重试预算并刷新视频尺寸 */
@@ -493,11 +618,12 @@ function onPlayerCanPlay() {
     livePlayTracked = true
     markPlayDurationStarted()
     trackEvent('live:play', {
-      title: realName.value,
+      starName: realName.value,
       media: isRadio.value ? 'radio' : 'video',
       source: props.source === 'open' ? 'open' : 'user',
     })
   }
+  applySavedVolume()
   if (!isRadio.value)
     updateVideoDimensions()
 }
@@ -520,7 +646,7 @@ function handleStreamError(reason: string, isNetwork: boolean) {
   trackEvent('player:error', {
     type: 'live',
     network: isNetwork ? 'net' : 'other',
-    title: realName.value,
+    starName: realName.value,
     liveId: props.liveId,
   })
   if (isNetwork) {
@@ -553,6 +679,7 @@ async function enterLiveEnded() {
   session.stopStreamNow()
   player.destroyPlayer()
   player.resetMediaElement()
+  releaseSleepBlocker()
   mediaLoading.value = false
   EventBus.emit('live-unavailable', props.liveId)
   // 游客（未登录）拿不到复盘：接口必须带 token，必然 400 —— 直接停在简版卡，不白跑一次
@@ -589,7 +716,6 @@ async function confirmExhaustedEnding() {
     if (shortCircuitIfOffline())
       return
     debugLog('live', `①直播:重试耗尽（${retry.retryCount.value} 次），核对直播状态`)
-    // 只有个人直播在 getLiveList 里，公演查了必然「不在列表」被误判为下播
     if (props.source === 'user') {
       try {
         const ongoing = await refreshLiveStatus(true)
@@ -606,6 +732,23 @@ async function confirmExhaustedEnding() {
         debugLog('live', `①直播:直播状态查询失败，按加载失败处理 ${error}`)
       }
     }
+    else if (props.source === 'open') {
+      try {
+        const content = await Apis.openLives(0, '0', false, { silent: true })
+        if (isStale())
+          return
+        const matched = (content.liveList || []).find(item => String(item.liveId) === String(props.liveId))
+        if (!matched || !isShowLive(matched)) {
+          debugLog('live', '①直播:公演排期列表已无本场进行中，判定下播')
+          finishLiveEnded('list')
+          return
+        }
+        debugLog('live', '①直播:本场公演仍在进行中，按加载失败处理')
+      }
+      catch (error) {
+        debugLog('live', `①直播:公演状态查询失败，按加载失败处理 ${error}`)
+      }
+    }
     if (isStale())
       return
     markLoadFailed('stream')
@@ -618,7 +761,8 @@ async function confirmExhaustedEnding() {
 /** 主播下播（CLOSELIVE，官方收到即切结束态）：进结束态展示复盘，不再直接关窗 */
 function closeLiveEnded() {
   debugLog('live', `①直播:收到 CLOSELIVE，直播结束（liveId=${props.liveId}）`)
-  void enterLiveEnded()
+  // 走统一入口，避免推送路径漏报 live:end
+  finishLiveEnded('push')
 }
 
 /**
@@ -633,6 +777,12 @@ async function handleLiveRestream() {
     const data = await session.fetchLiveDetail()
     if (isManuallyUnmounted.value || liveEnded.value)
       return
+    // 换流期间若已转回放态，直接进下播结束卡，不把 VOD 地址喂给直播转流链
+    if (isEndedLiveDetail(data, props.source)) {
+      debugLog('live', '①直播:换流时详情已转为回放，判定本场下播')
+      finishLiveEnded('detail')
+      return
+    }
     session.applyLiveDetail(data)
     if (data.playStreamPath === activeRtmpUrl.value) {
       debugLog('live', '①直播:换流信号但详情地址未变，跳过重建')
@@ -642,6 +792,17 @@ async function handleLiveRestream() {
     await session.restartLiveStream(data.playStreamPath)
   }
   catch (error) {
+    if (error instanceof Error && isLiveEndedMessage(error.message)) {
+      debugLog('live', `①直播:换流时详情反馈「${error.message}」，判定本场下播`)
+      finishLiveEnded('error')
+      return
+    }
+    if (error instanceof Error && isLiveRemovedMessage(error.message)) {
+      debugLog('live', `①直播:换流时详情反馈「${error.message}」，关闭直播窗口`)
+      session.stopStreamNow()
+      closeUnavailableLive()
+      return
+    }
     // 换流期间详情失败不关窗（可能是瞬时抖动）：交给断流重试链兜底
     debugLog('live', `①直播:换流重建失败，转重试链兜底 ${error}`)
     retry.schedule()
@@ -675,11 +836,28 @@ const { running: recording, onActionClick: onRecordClick } = useMediaDownload({
 
 // ── 键盘快捷键（窗口级监听：按键只到 OS 激活的播放窗） ──────────────────────
 // 按键分派与 PlaybackPlayer 共用 useMediaShortcuts（键位单源）；
-// 直播场景只接旋转族快捷键（seek/音量对直播流无意义，不传对应 action 即不响应）
+// 直播不接 ←/→（seek 对直播无意义）；F 全屏、M 静音与 ↑/↓ 音量照常生效
+// 电台模式只禁画面旋转，其余快捷键照常生效
 useMediaShortcuts({
   getMedia: () => null,
-  actions: { rotateLeft, rotateRight, resetRotation },
-  isEnabled: () => !isRadio.value,
+  actions: {
+    toggleMute,
+    toggleFullscreen,
+    rotateLeft: () => {
+      if (!isRadio.value)
+        rotateLeft()
+    },
+    rotateRight: () => {
+      if (!isRadio.value)
+        rotateRight()
+    },
+    resetRotation: () => {
+      if (!isRadio.value)
+        resetRotation()
+    },
+    volumeUp: () => adjustVolume(VOLUME_STEP),
+    volumeDown: () => adjustVolume(-VOLUME_STEP),
+  },
 })
 
 /** 挂载播放器；环境不支持 HTTP-FLV 时统一在此提示 */
@@ -697,8 +875,7 @@ function mountPlayer(path: string) {
 async function resumeLive() {
   if (isManuallyUnmounted.value)
     return
-  // 防休眠是可选能力：不 await，避免未接入的平台阻断开播
-  void acquireSleepBlocker()
+  await acquireSleepBlocker()
   elapsedTimer.resume()
   // 播放器仍在则直接续播，否则按缓存地址重建或全量拉流
   if (player.hasPlayer()) {
@@ -713,20 +890,6 @@ async function resumeLive() {
 }
 
 let playerWatchStopHandle: (() => void) | null = null
-
-// ── 加载态文案 ──────────────────────────────────────────────────
-/**
- * 首播 / 断流重连 / 起播慢三档，模板不拼字符串。
- * 判据用 retryCount 而非 isRecoveringStream：后者在 attempt 成功后即复位，
- * 覆盖不到「已重建、等 canplay」那段，用户会在画面回来前又看到「正在加载直播」。
- */
-const loadingView = computed(() => {
-  if (retry.retryCount.value > 0)
-    return { label: '正在重新连接', hint: '直播画面中断，正在恢复…' }
-  if (stallRecovering.value)
-    return { label: '加载较慢', hint: '正在重新连接直播源…' }
-  return { label: '正在加载直播', hint: '连接直播源中，请稍候' }
-})
 
 onMounted(() => {
   syncFullscreen()
@@ -770,7 +933,10 @@ onUnmounted(() => {
     <div
       ref="videoBoxRef"
       class="video-box"
-      :class="{ 'video-box-background': !isRadio }"
+      :class="{ 'video-box-background': !isRadio, 'is-cursor-hidden': cursorHidden }"
+      @pointermove="revealControls"
+      @pointerleave="onContainerLeave"
+      @pointerdown="onVideoPointerDown"
       @dblclick="onBoxDblClick"
     >
       <RadioStage
@@ -865,25 +1031,34 @@ onUnmounted(() => {
           {{ loadFailure?.action }}
         </button>
       </div>
-      <!-- 悬浮按钮整组随加载隐藏：蒙层盖住全部浮层，且流就绪前录制无从谈起 -->
-      <div v-show="!mediaLoading && !liveEnded" class="player-actions">
+      <!-- 悬浮按钮整组随加载与失败卡隐藏：蒙层盖住全部浮层，且流就绪前录制无从谈起 -->
+      <div
+        v-show="!mediaLoading && !liveEnded && !loadFailed"
+        class="player-actions"
+        :class="{ 'is-hidden': !controlsVisible, 'has-active': recording }"
+        :inert="!controlsVisible && !recording"
+        @pointerenter="onControlEnter"
+        @pointerleave="onControlLeave"
+        @focusin="onControlEnter"
+        @focusout="onActionsFocusOut"
+      >
         <RotationControls
           v-if="liveType === 1"
           :angle="rotationAngle"
+          :inert="!controlsVisible"
           @rotate-left="rotateLeft"
           @rotate-right="rotateRight"
           @reset="resetRotation"
         />
-        <el-tooltip :content="recording ? '录制中，点击结束' : '录制'" placement="bottom" :show-after="400">
-          <button
-            class="action-btn action-btn--record"
-            :class="{ 'is-active': recording }"
-            :aria-label="recording ? '结束录制' : '录制'"
-            @click="onRecordClick"
-          >
-            <MediaIcon name="videoCamera" />
-          </button>
-        </el-tooltip>
+        <button
+          class="action-btn action-btn--record"
+          :class="{ 'is-active': recording }"
+          :title="recording ? '录制中，点击结束' : '录制'"
+          :aria-label="recording ? '结束录制' : '录制'"
+          @click="onRecordClick"
+        >
+          <MediaIcon name="videoCamera" />
+        </button>
       </div>
 
       <!-- 互动榜单：口袋 LIVEUPDATE 消息驱动，锚画面左边缘、贴窗口顶 —— 悬于弹幕气泡层正上方并左对齐 -->
@@ -927,24 +1102,30 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 控制条：LIVE 状态段走 #leading 插槽；加载期间整条隐藏（连接中不显示 LIVE 状态） -->
+      <!-- 控制条：LIVE 状态段走 #leading 插槽；加载 / 失败 / 结束期间整条隐藏 -->
       <MiniControls
-        v-if="!mediaLoading && !liveEnded"
+        v-if="!mediaLoading && !liveEnded && !loadFailed"
         :playing="playing"
         :muted="muted"
+        :volume="volume"
+        :hint="shortcutHint"
+        :visible="controlsVisible"
         :is-fullscreen="isFullscreen"
         @toggle-play="togglePlay"
         @toggle-mute="toggleMute"
+        @volume-change="onVolumeSliderInput"
         @toggle-fullscreen="toggleFullscreen"
+        @control-enter="onControlEnter"
+        @control-leave="onControlLeave"
       >
         <template #leading>
-          <!-- 弹幕开关排在最左：与录播窗口的弹幕入口同位，跨两种播放器位置一致 -->
+          <!-- 弹幕开关：只切显隐，不断开互动会话 -->
           <button
             v-if="hasDanmakuRoom"
             class="player-capsule__btn danmaku-toggle"
             :class="{ 'is-on': danmakuEnabled }"
-            :title="danmakuEnabled ? '关闭弹幕' : '开启弹幕'"
-            :aria-label="danmakuEnabled ? '关闭弹幕' : '开启弹幕'"
+            :title="danmakuEnabled ? '隐藏房间消息' : '显示房间消息'"
+            :aria-label="danmakuEnabled ? '隐藏房间消息' : '显示房间消息'"
             @click="toggleDanmaku"
           >
             <MediaIcon name="chat" />
@@ -970,7 +1151,7 @@ onUnmounted(() => {
             :class="{ 'is-on': rankVisible }"
             :title="rankVisible ? '收起互动榜' : '展开互动榜'"
             :aria-label="rankVisible ? '收起互动榜' : '展开互动榜'"
-            @click="rankVisible = !rankVisible"
+            @click="toggleRankVisible"
           >
             <MediaIcon name="trophy" />
           </button>
@@ -1221,8 +1402,11 @@ onUnmounted(() => {
   color: var(--brand-secondary);
 }
 
-.danmaku-float-toggle.is-on {
+.danmaku-float-toggle {
   color: var(--brand-secondary);
+  &.is-on {
+    color: var(--brand-primary-light);
+  }
 }
 
 /* 榜单开关与面板：开关同弹幕语言；面板挂操作按钮（.player-actions 高约 36px）下方 */

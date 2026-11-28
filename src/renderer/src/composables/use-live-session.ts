@@ -224,6 +224,10 @@ export function useLiveSession(options: {
       }
       applyLiveDetail(data)
       void refreshChatroomId()
+      if (!data.playStreamPath.trim()) {
+        options.onSessionError(new Error('未获取到直播流地址'))
+        return
+      }
       await restartLiveStream(data.playStreamPath)
     }
     catch (error: any) {
@@ -271,6 +275,7 @@ export function useLiveSession(options: {
     activeRtmpUrl,
     fetchLiveDetail,
     applyLiveDetail,
+    refreshChatroomId,
     getLiveOne,
     restartLiveStream,
     stopStreamNow,

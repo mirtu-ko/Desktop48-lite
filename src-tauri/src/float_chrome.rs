@@ -9,14 +9,18 @@ pub fn hide_macos_traffic_lights(window: &tauri::WebviewWindow<tauri::Wry>) {
     use objc2_app_kit::{NSWindow, NSWindowButton};
     use tauri::Manager as _;
 
-    let Ok(raw) = window.ns_window() else {
-        return;
-    };
-    let ptr = raw as usize;
+    let label = window.label().to_string();
     let app = window.app_handle().clone();
-    let _ = app.run_on_main_thread(move || {
-        // SAFETY: 指针来自 `ns_window()`，此时已在主线程，窗口存活期间有效。
-        let ns_window: &NSWindow = unsafe { &*(ptr as *const NSWindow) };
+    let _ = window.app_handle().run_on_main_thread(move || {
+        // 在主线程按 label 重新取窗口，避免异步投递期间窗口关闭造成悬垂指针 UAF。
+        let Some(window) = app.get_webview_window(&label) else {
+            return;
+        };
+        let Ok(raw) = window.ns_window() else {
+            return;
+        };
+        // SAFETY: 指针由仍在存活的 `window.ns_window()` 在主线程现场取得。
+        let ns_window: &NSWindow = unsafe { &*(raw as *const NSWindow) };
         for button in [
             NSWindowButton::CloseButton,
             NSWindowButton::MiniaturizeButton,

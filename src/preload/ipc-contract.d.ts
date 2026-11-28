@@ -8,7 +8,6 @@
  * 返回值类型以 Rust 侧 handler 的真实返回为准，DTO 定义见同目录 `contract-types.d.ts`。
  */
 import type { AppConfig, ConfigKey, FloatTopmost } from '@common/app-config'
-import type { FeedbackInput, FeedbackMetaResponse } from '@common/feedback'
 import type { LiveDanmaku } from '@common/live-danmaku'
 import type { MemberFlag, MemberFlagKind } from '@common/member-flags'
 import type { MemberTeamPromotion } from '@common/member-team-promotion'
@@ -291,6 +290,22 @@ export interface PocketRoomQuestion {
   question: string
 }
 
+/**
+ * 小房间门禁种类：
+ * - question = 暗号题（可本地作答）；chicken-leg = 赠送鸡腿；contribution = 贡献 / 守护；
+ * - unknown = 认不出来的业务拒绝（可能只是接口抽风，别把房间说死进不去）
+ */
+export type PocketRoomGateKind = 'question' | 'chicken-leg' | 'contribution' | 'unknown'
+
+/** 小房间门禁（room/info 失败回包的定性结果）；null = 无门禁 */
+export interface PocketRoomGate {
+  kind: PocketRoomGateKind
+  /** 服务端业务码；回包没给时省略 */
+  status?: number
+  /** 服务端原文（question 类型为空串：它的原文是 JSON 信封，题面走 pocketGetRoomQuestion） */
+  message: string
+}
+
 /** 暗号提交结果（主进程对端：pocket-auth.checkRoomAnswer） */
 export interface PocketRoomAnswerResult {
   ok: boolean
@@ -484,10 +499,6 @@ interface StaticIpcInvokeMap {
   imageDataUrl: InvokeSpec<[url: string], string>
   /** 网络诊断：对核心服务域名逐一发轻量 GET，返回状态码/耗时/失败原因（对端：main/net/net-diagnose.ts） */
   netDiagnose: InvokeSpec<[], NetDiagnoseItem[]>
-  /** 反馈用环境摘要与通道可用性：版本/平台/身份档/登录态，不含账号与内容（对端：main/feedback.ts） */
-  feedbackMeta: InvokeSpec<[], FeedbackMetaResponse>
-  /** 提交问题反馈；校验失败或端点未配置时 reject，成功无返回（对端：main/feedback.ts） */
-  submitFeedback: InvokeSpec<[input: FeedbackInput], void>
   saveMemberData: InvokeSpec<[content: Partial<MemberDataContent>], { ok: true }>
   getAllMembers: InvokeSpec<[], AllMembersPayload>
   hasMembers: InvokeSpec<[], boolean>
@@ -611,6 +622,8 @@ interface StaticIpcInvokeMap {
   pocketRefreshSmallChannel: InvokeSpec<[userId: number, force?: boolean], PocketRoomChannel | null>
   /** 拉取小房间的暗号问题；null = 无门禁（room/info 未被拦），其余错误 reject */
   pocketGetRoomQuestion: InvokeSpec<[channelId: string], PocketRoomQuestion | null>
+  /** 小房间门禁定性（暗号 / 赠送鸡腿 / 贡献守护 / 未知）；null = 无门禁 */
+  pocketGetRoomGate: InvokeSpec<[channelId: string], PocketRoomGate | null>
   /**
    * 提交小房间暗号：走服务端校验端点，success 才算通过（via=server）；
    * 万能密码为开发者自用通道（via=master，不发起请求）；接口不可达时 reason=unverified。
@@ -701,8 +714,6 @@ export type IpcEventMap = {
    * 未读状态由主进程统一持有、每个窗口各存镜像，因此广播给全部窗口（见 main/ipc/send.ts）。
    */
   pocketUnreadBatch: [state: PocketUnreadBatch]
-  /** 菜单栏 / 托盘点击未读房间：主窗口切到房间页并定位该成员（对端：main/app.ts） */
-  openRoomFromTray: [userId: number]
   /** 登录凭证已因 token 失效被清除（对端：pocket-auth.ts），各窗镜像据此复位 */
   pocketAuthExpired: []
 } & TaskEventMap
