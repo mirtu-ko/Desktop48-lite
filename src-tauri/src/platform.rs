@@ -11,16 +11,32 @@ use std::process::{Child, Command};
 #[cfg(target_os = "windows")]
 use std::sync::OnceLock;
 
-/// 同步主窗口未读角标：macOS / Linux 走原生数字角标，Windows 走任务栏静态红点 Overlay Icon。
+/// 同步主窗口未读角标：macOS 走原生角标文案（超过 99 显示 `99+`），Linux 走原生数字角标，Windows 走任务栏静态红点 Overlay Icon。
 pub fn sync_window_unread_badge(window: &tauri::WebviewWindow, total: i64) {
     #[cfg(target_os = "windows")]
     {
         let icon = (total > 0).then(windows_unread_badge_icon);
         let _ = window.set_overlay_icon(icon);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window.set_badge_label(macos_unread_badge_label(total));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = window.set_badge_count((total > 0).then_some(total));
+    }
+}
+
+/// 格式化 macOS Dock 未读角标文案：<=0 清空，1..=99 显示原数字，>99 显示 `99+`。
+#[cfg(any(target_os = "macos", test))]
+fn macos_unread_badge_label(total: i64) -> Option<String> {
+    if total <= 0 {
+        None
+    } else if total > 99 {
+        Some("99+".to_string())
+    } else {
+        Some(total.to_string())
     }
 }
 
@@ -270,5 +286,15 @@ mod tests {
         let ring_x = (size as f32 * 0.5 + size as f32 * 0.26) as u32;
         let ring_idx = (((size / 2) * size + ring_x) * 4) as usize;
         assert_eq!(&rgba[ring_idx..ring_idx + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn macos_unread_badge_label_caps_above_99() {
+        assert_eq!(macos_unread_badge_label(-1), None);
+        assert_eq!(macos_unread_badge_label(0), None);
+        assert_eq!(macos_unread_badge_label(1).as_deref(), Some("1"));
+        assert_eq!(macos_unread_badge_label(99).as_deref(), Some("99"));
+        assert_eq!(macos_unread_badge_label(100).as_deref(), Some("99+"));
+        assert_eq!(macos_unread_badge_label(999).as_deref(), Some("99+"));
     }
 }

@@ -1,7 +1,7 @@
 {
   "name": "desktop48-lite",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "description": "Desktop48 lite —— Desktop48 桌面端的 Tauri 重构版",
   "license": "MIT",
