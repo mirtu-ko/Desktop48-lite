@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import type { LiveListItemView } from '@renderer/services/api-types'
 import { StarFilled, UserFilled, VideoCameraFilled } from '@element-plus/icons-vue'
-import { useMemberTeamPromotionStore } from '@renderer/stores/member-team-promotion'
 import { formatRelativeDate } from '@renderer/utils/relative-date'
 import Tools from '@renderer/utils/tools'
 import { formatViewNum } from '@renderer/utils/view-num'
@@ -31,12 +30,6 @@ const dateText = computed(() =>
 const coverFailed = ref(false)
 const coverSrc = computed(() =>
   Tools.retryImageUrl(props.item.cover?.[0] ?? '', coverFailed.value ? Number(props.imageVersion) || 0 : 0),
-)
-
-/** 展示用队伍：预备生的本地升格只在直播 / 录播卡片生效 */
-const { displayTeamOf } = useMemberTeamPromotionStore()
-const team = computed(() =>
-  displayTeamOf(props.item.userInfo.userId, props.item.member?.teamName, props.item.member?.teamColor),
 )
 
 // 直播类型角标：直播 / 录屏 / 电台
@@ -109,11 +102,11 @@ const liveBadge = computed(() => {
           {{ item.userInfo.nickname }}
         </button>
         <span
-          v-if="team.teamName"
+          v-if="item.member?.teamName"
           class="team-badge"
-          :style="Tools.colorVarStyle('--tb-color', team.teamColor)"
+          :style="Tools.colorVarStyle('--tb-color', item.member.teamColor)"
         >
-          {{ Tools.shortTeamName(team.teamName) }}
+          {{ Tools.shortTeamName(item.member.teamName) }}
         </span>
       </div>
       <p class="live-date" :title="item.date">

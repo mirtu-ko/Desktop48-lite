@@ -28,7 +28,6 @@ import { usePocketRooms } from '@renderer/composables/use-pocket-rooms'
 import { useUnreadSeenGuard } from '@renderer/composables/use-unread-seen'
 import { useMemberDirectoryStore } from '@renderer/stores/member-directory'
 import { useFollowedMembersStore } from '@renderer/stores/member-flags'
-import { useMemberTeamPromotionStore } from '@renderer/stores/member-team-promotion'
 import { markRoomRead, unreadChannelOf, unreadCountOf } from '@renderer/stores/pocket-unread'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { copyText } from '@renderer/utils/clipboard'
@@ -130,20 +129,14 @@ function openDateDialog() {
 const { findMemberByUserId } = useMemberDirectoryStore()
 const { followMember, unfollowMember } = useFollowedMembersStore()
 
-/** 房间展示队伍：整列一次派生，模板只读 displayTeam；服务端原值仍留在 room 上 */
-const { displayTeamOf } = useMemberTeamPromotionStore()
 /** 置顶名单（本地展示偏好，见 stores/room-pins）：顺序由 composable 的 sortRooms 统一决定，这里只读标记与切换 */
 const { isRoomPinned, toggleRoomPin } = useRoomPinsStore()
 const displayRooms = computed(() => rooms.value.map(room => ({
   ...room,
   pinned: isRoomPinned(room.userId),
-  displayTeam: displayTeamOf(room.userId, room.teamName, room.teamColor),
 })))
 /** 当前列表里的置顶条数：置顶过但已取消关注 / 房间关掉的成员不算，免得数与所见不一致 */
 const pinnedRoomCount = computed(() => displayRooms.value.filter(room => room.pinned).length)
-const selectedRoomTeam = computed(() => selectedRoom.value
-  ? displayTeamOf(selectedRoom.value.userId, selectedRoom.value.teamName, selectedRoom.value.teamColor)
-  : { teamName: '', teamColor: '' })
 /** 头部置顶按钮的当前态：入口与左列标记共用同一份名单 */
 const selectedRoomPinned = computed(() => !!selectedRoom.value && isRoomPinned(selectedRoom.value.userId))
 
@@ -1875,10 +1868,10 @@ onMounted(() => {
                   <el-icon class="room-follow-ico"><StarFilled /></el-icon>
                 </el-tooltip>
                 <span
-                  v-if="room.displayTeam.teamName"
+                  v-if="room.teamName"
                   class="room-team"
-                  :style="Tools.colorVarStyle('--tb-color', room.displayTeam.teamColor)"
-                >{{ Tools.shortTeamName(room.displayTeam.teamName) }}</span>
+                  :style="Tools.colorVarStyle('--tb-color', room.teamColor)"
+                >{{ Tools.shortTeamName(room.teamName) }}</span>
               </span>
             </button>
 
@@ -1937,10 +1930,10 @@ onMounted(() => {
                   {{ selectedRoom.nickname }}
                 </h3>
                 <span
-                  v-if="selectedRoomTeam.teamName"
+                  v-if="selectedRoom.teamName"
                   class="room-team"
-                  :style="Tools.colorVarStyle('--tb-color', selectedRoomTeam.teamColor)"
-                >{{ Tools.shortTeamName(selectedRoomTeam.teamName) }}</span>
+                  :style="Tools.colorVarStyle('--tb-color', selectedRoom.teamColor)"
+                >{{ Tools.shortTeamName(selectedRoom.teamName) }}</span>
                 <span v-if="selectedRoom.temporary" class="room-temp-tag">临时</span>
                 <span v-if="selectedRoom.live" class="main-live-tag">直播中</span>
               </div>

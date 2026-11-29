@@ -46,10 +46,6 @@ pub const CHANNELS: &[&str] = &[
     "addMemberFlags",
     "removeMemberFlag",
     "saveMemberData",
-    // 升格：归属由 Rust 按登录凭证推导，渲染层不接触 ownerId
-    "getMemberTeamPromotions",
-    "setMemberTeamPromotion",
-    "removeMemberTeamPromotion",
     // FFmpeg 环境与直播本地转流
     "getFfmpegStatus",
     "downloadFfmpeg",
@@ -186,6 +182,10 @@ fn channel_allowed_for_window(label: &str, channel: &str) -> bool {
         return FLOAT_WINDOW_CHANNELS.contains(&channel);
     }
     false
+}
+
+fn unread_total(snapshot: &crate::unread::PocketUnreadBatch) -> i64 {
+    snapshot.rooms.values().map(|room| room.count).sum()
 }
 
 /// 桥的后端上下文：设备身份、业务 API 客户端、HTTP 出口闸门。
@@ -417,15 +417,23 @@ impl BridgeContext {
         });
     }
 
-    /// 广播未读快照并同步系统角标（未读变化的唯一入口）。
-    pub fn publish_unread(&self) {
-        let snapshot = self.unread.snapshot();
-        let total: i64 = snapshot.rooms.values().map(|room| room.count).sum();
+    /// 同步主窗口系统未读角标（冷启动窗口显形后也需补调一次，避免 Windows 任务栏按钮尚未创建时丢失）。
+    pub fn sync_unread_badge(&self) {
+        self.apply_unread_badge(unread_total(&self.unread.snapshot()));
+    }
+
+    fn apply_unread_badge(&self, total: i64) {
         if let Some(app) = self.app.get()
             && let Some(window) = app.get_webview_window("main")
         {
-            let _ = window.set_badge_count((total > 0).then_some(total));
+            crate::platform::sync_window_unread_badge(&window, total);
         }
+    }
+
+    /// 广播未读快照并同步系统角标（未读变化的唯一入口）。
+    pub fn publish_unread(&self) {
+        let snapshot = self.unread.snapshot();
+        self.apply_unread_badge(unread_total(&snapshot));
         match to_value(&snapshot) {
             Ok(snapshot) => self.broadcast("pocketUnreadBatch", snapshot),
             Err(err) => crate::app_log::log_line(&format!(
@@ -479,26 +487,6 @@ impl BridgeContext {
             use tauri::Emitter;
             let _ = app.emit(event, payload);
         }
-    }
-
-    /// 升格归属：只认登录态里的 userId，缺失时退脱敏手机号；未登录 / 身份不全为 None。
-    /// 与 Electron `promotionOwnerId(getAuthState())` 同口径。
-    fn promotion_owner_id(&self) -> Option<String> {
-        let state = self.pocket.auth_state();
-        if !state.logged_in {
-            return None;
-        }
-        let owner = if state.user_id.trim().is_empty() {
-            state.mobile_masked.trim().to_string()
-        } else {
-            state.user_id.trim().to_string()
-        };
-        if owner.is_empty() { None } else { Some(owner) }
-    }
-
-    fn require_promotion_owner(&self) -> Result<String, String> {
-        self.promotion_owner_id()
-            .ok_or_else(|| "登录口袋账号后才能设置升格".to_string())
     }
 
     /// 系统标准用户目录 + 用户配置的目录（与 Electron `registerSystemIpc` 的放行根一致）。
@@ -636,22 +624,10 @@ impl BridgeContext {
             "netRequest" | "imageDataUrl" | "netDiagnose" => {
                 channels::net::dispatch(self, channel, args, caller).await
             }
-            // 成员库 / 配置 / 升格
-            "hasMembers"
-            | "getAllMembers"
-            | "getMemberInfo"
-            | "getMemberFlags"
-            | "getConfig"
-            | "getMemberTree"
-            | "setConfig"
-            | "setMemberFlags"
-            | "addMemberFlag"
-            | "addMemberFlags"
-            | "removeMemberFlag"
-            | "saveMemberData"
-            | "getMemberTeamPromotions"
-            | "setMemberTeamPromotion"
-            | "removeMemberTeamPromotion" => {
+            // 成员库 / 配置
+            "hasMembers" | "getAllMembers" | "getMemberInfo" | "getMemberFlags" | "getConfig"
+            | "getMemberTree" | "setConfig" | "setMemberFlags" | "addMemberFlag"
+            | "addMemberFlags" | "removeMemberFlag" | "saveMemberData" => {
                 channels::data::dispatch(self, channel, args, caller).await
             }
             // FFmpeg 环境
@@ -820,22 +796,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn promotions_require_login_and_open_path_rejects_foreign_paths() {
+    async fn open_path_rejects_foreign_paths() {
         let ctx = context();
-        // 未登录：读空、写拒绝（身份只由 Rust 推导，渲染层无法伪造 ownerId）
-        assert_eq!(
-            ctx.dispatch("getMemberTeamPromotions", &[]).await.unwrap(),
-            json!([])
-        );
-        let err = ctx
-            .dispatch(
-                "setMemberTeamPromotion",
-                &[json!({ "userId": 1, "teamName": "A队", "teamColor": "#fff" })],
-            )
-            .await
-            .unwrap_err();
-        assert!(err.contains("登录口袋账号后才能设置升格"));
-
         let err = ctx
             .dispatch("openPath", &[json!("/etc/hosts")])
             .await
@@ -975,9 +937,6 @@ mod tests {
             "floatWindowGetTopmost",
             "floatWindowSetTopmost",
             "floatWindowSetTopmostPreference",
-            "getMemberTeamPromotions",
-            "setMemberTeamPromotion",
-            "removeMemberTeamPromotion",
             "pocketGetAuthState",
             "pocketSendSms",
             "pocketLoginByCode",

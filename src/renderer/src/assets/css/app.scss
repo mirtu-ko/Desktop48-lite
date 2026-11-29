@@ -978,35 +978,6 @@ body {
   width: min(92vw, 660px);
 }
 
-/* ===== 预备生升格弹窗（房间资料卡） =====
- * 弹窗根节点是 el-dialog 的 Teleport 内容，组件 scoped 样式够不到，
- * 所以外壳（底色 / 圆角 / EP 内部盒的 padding / 蒙版）写在这里；插槽内容仍在组件内。 */
-.promote-overlay.el-overlay {
-  background: rgba(var(--overlay-scrim-rgb), 0.42);
-  backdrop-filter: blur(6px);
-}
-
-.promote-dialog.el-dialog {
-  --el-dialog-padding-primary: 20px;
-  --el-dialog-border-radius: 22px;
-  /* 队色缺省：某个队伍没下发颜色时整弹窗统一回落到品牌紫 */
-  --tc: var(--brand-primary);
-
-  width: min(400px, 92vw);
-  background: radial-gradient(120% 90% at 50% -30%, rgba(var(--brand-rgb), 0.16), transparent 62%), var(--el-bg-color);
-  box-shadow: var(--shadow-lg);
-  overflow: hidden;
-
-  .el-dialog__header {
-    padding: 0;
-    margin: 0;
-  }
-
-  .el-dialog__footer {
-    padding-top: 14px;
-  }
-}
-
 /* 卡面：左右怎么分栏由调用方定（成员卡是上立绘下操作条，专辑卡是左专辑栏右曲目） */
 .detail-card {
   --accent: var(--brand-primary);

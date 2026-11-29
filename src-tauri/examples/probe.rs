@@ -354,7 +354,7 @@ async fn run() -> Result<(), String> {
         );
     }
 
-    // 6b) 系统集成：B 站房间信息（真实网络）+ 升格归属门 + 路径白名单。
+    // 6b) 系统集成：B 站房间信息（真实网络）+ 路径白名单。
     match ctx.dispatch("bilibiliRoomInfos", &[]).await {
         Ok(infos) => {
             let list = infos.as_array().cloned().unwrap_or_default();
@@ -385,11 +385,6 @@ async fn run() -> Result<(), String> {
         }
         Err(err) => println!("bilibili: 失败 {err}"),
     }
-    let promotions = ctx.dispatch("getMemberTeamPromotions", &[]).await?;
-    println!(
-        "promotion: 当前账号 {} 条升格",
-        promotions.as_array().map(Vec::len).unwrap_or(0)
-    );
     let denied = ctx
         .dispatch("openPath", &[json!("/etc/hosts")])
         .await

@@ -248,6 +248,9 @@ pub fn run() {
                 if let Err(err) = window.show() {
                     app_log::log_line(&format!("[boot] 主窗显示失败: {err}"));
                 }
+                if let Some(context) = app.try_state::<BridgeContext>() {
+                    context.sync_unread_badge();
+                }
 
                 // 标题栏不再自己调 AppKit：交通灯位置在 tauri.conf.json 的
                 // `trafficLightPosition` 里给（Overlay 标题栏下 Tauri 用 wry 的

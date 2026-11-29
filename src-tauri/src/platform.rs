@@ -4,10 +4,63 @@
 //! 这样「这个项目到底依赖哪些系统能力」可以一个文件看完，砍平台 / 加平台也只动这里。
 //!
 //! 目前收编的几件小事：防休眠的外部工具、打开外部程序、大小写敏感、
-//! 旧 Electron 版的数据目录。
+//! 旧 Electron 版的数据目录、窗口未读角标同步。
 
 use std::path::PathBuf;
 use std::process::{Child, Command};
+#[cfg(target_os = "windows")]
+use std::sync::OnceLock;
+
+/// 同步主窗口未读角标：macOS / Linux 走原生数字角标，Windows 走任务栏静态红点 Overlay Icon。
+pub fn sync_window_unread_badge(window: &tauri::WebviewWindow, total: i64) {
+    #[cfg(target_os = "windows")]
+    {
+        let icon = (total > 0).then(windows_unread_badge_icon);
+        let _ = window.set_overlay_icon(icon);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window.set_badge_count((total > 0).then_some(total));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_unread_badge_icon() -> tauri::image::Image<'static> {
+    static RED_DOT_RGBA: OnceLock<Vec<u8>> = OnceLock::new();
+    let rgba = RED_DOT_RGBA.get_or_init(|| red_dot_badge_rgba(UNREAD_BADGE_SIZE));
+    tauri::image::Image::new(rgba.as_slice(), UNREAD_BADGE_SIZE, UNREAD_BADGE_SIZE)
+}
+
+#[cfg(any(target_os = "windows", test))]
+const UNREAD_BADGE_SIZE: u32 = 32;
+
+/// 生成抗锯齿的红底白边圆点 RGBA8 缓冲，用于 Windows 任务栏 Overlay Icon。
+#[cfg(any(target_os = "windows", test))]
+fn red_dot_badge_rgba(size: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let center = size as f32 / 2.0;
+    let outer_radius = size as f32 * 0.30;
+    let inner_radius = size as f32 * 0.22;
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let outer_alpha = (outer_radius + 0.5 - dist).clamp(0.0, 1.0);
+            if outer_alpha <= 0.0 {
+                continue;
+            }
+            let inner_mix = (inner_radius + 0.5 - dist).clamp(0.0, 1.0);
+            let idx = ((y * size + x) * 4) as usize;
+            rgba[idx] = 255;
+            rgba[idx + 1] = (255.0 + (59.0 - 255.0) * inner_mix).round() as u8;
+            rgba[idx + 2] = (255.0 + (48.0 - 255.0) * inner_mix).round() as u8;
+            rgba[idx + 3] = (outer_alpha * 255.0).round() as u8;
+        }
+    }
+    rgba
+}
 
 /// 防休眠句柄：Unix 是外部命令子进程，Windows 是持有系统状态的专用线程。
 #[cfg(target_os = "windows")]
@@ -195,5 +248,27 @@ mod tests {
         if let Some(dir) = dir {
             assert!(dir.ends_with("Desktop48"), "{dir:?}");
         }
+    }
+
+    #[test]
+    fn red_dot_badge_rgba_renders_centered_red_circle_with_white_border() {
+        let size = UNREAD_BADGE_SIZE;
+        let rgba = red_dot_badge_rgba(size);
+        assert_eq!(rgba.len(), (size * size * 4) as usize);
+
+        // 四角保持全透明
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+
+        // 圆心为不透明红色
+        let center_idx = (((size / 2) * size + (size / 2)) * 4) as usize;
+        assert_eq!(rgba[center_idx], 255);
+        assert_eq!(rgba[center_idx + 1], 59);
+        assert_eq!(rgba[center_idx + 2], 48);
+        assert_eq!(rgba[center_idx + 3], 255);
+
+        // 外环为白色描边（center + ~26% 半径处）
+        let ring_x = (size as f32 * 0.5 + size as f32 * 0.26) as u32;
+        let ring_idx = (((size / 2) * size + ring_x) * 4) as usize;
+        assert_eq!(&rgba[ring_idx..ring_idx + 4], &[255, 255, 255, 255]);
     }
 }

@@ -12,7 +12,6 @@ import type {
   MemberFlagKind,
   MemberDataContent,
   MemberInfo,
-  MemberTeamPromotion,
   MemberTreeGroup,
   NetDiagnoseItem,
   NetRequestOptions,
@@ -182,13 +181,6 @@ export interface Channels {
   removeMemberFlag: ChannelSpec<[kind: MemberFlagKind, userId: number], null>
   /** 成员同步落库：10 个分节，出现即整组覆盖 */
   saveMemberData: ChannelSpec<[content: MemberDataContent], { ok: true }>
-  // ===== 升格：归属（ownerId）只由 Rust 按登录态推导 =====
-  /** 当前账号的升格列表（未登录返回空数组） */
-  getMemberTeamPromotions: ChannelSpec<[], MemberTeamPromotion[]>
-  /** 写入 / 覆盖升格；未登录报「登录口袋账号后才能设置升格」 */
-  setMemberTeamPromotion: ChannelSpec<[promotion: MemberTeamPromotion], null>
-  /** 取消升格（只删当前账号的记录） */
-  removeMemberTeamPromotion: ChannelSpec<[userId: number], null>
   // ===== 系统集成 =====
   /** 用系统默认程序打开本地路径（白名单：标准用户目录 + 配置目录） */
   openPath: ChannelSpec<[filePath: string], null>

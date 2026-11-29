@@ -10,7 +10,6 @@
 import type { AppConfig, ConfigKey, FloatTopmost } from '@common/app-config'
 import type { LiveDanmaku } from '@common/live-danmaku'
 import type { MemberFlag, MemberFlagKind } from '@common/member-flags'
-import type { MemberTeamPromotion } from '@common/member-team-promotion'
 import type { PocketClientProfileId } from '@common/pocket-client-profile'
 import type {
   AllMemberItem,
@@ -55,8 +54,6 @@ export type { AllMemberItem, MemberDataContent, OfficialInfoItem, StarAdjunctIte
 
 // 类型随契约一起暴露（preload/index.ts 实现侧与渲染端引用）
 export type { MemberFlag, MemberFlagKind }
-// 预备生的本地升格：ownerId 只留在主进程，跨进程只传升格内容
-export type { MemberTeamPromotion }
 // 客户端身份（本项目只保留口袋48）：跨进程传递与界面展示共用，来源 common
 export type { PocketClientProfileId }
 export type MemberInfo = StarInfoItem & { teamColor: string }
@@ -510,10 +507,6 @@ interface StaticIpcInvokeMap {
   /** 批量幂等合并（口袋关注同步）：整批一次读改写 */
   addMemberFlags: InvokeSpec<[kind: MemberFlagKind, userIds: number[]], void>
   removeMemberFlag: InvokeSpec<[kind: MemberFlagKind, userId: number], void>
-  /** 预备生的本地升格（归属当前登录账号）：读取只回本人，写入由主进程补身份 */
-  getMemberTeamPromotions: InvokeSpec<[], MemberTeamPromotion[]>
-  setMemberTeamPromotion: InvokeSpec<[promotion: MemberTeamPromotion], void>
-  removeMemberTeamPromotion: InvokeSpec<[userId: number], void>
   getConfig: InvokeSpec<[key: ConfigKey], string>
   setConfig: InvokeSpec<[key: ConfigKey, value: string], void>
   openPath: InvokeSpec<[filePath: string], void>

@@ -56,8 +56,13 @@ pub(crate) async fn dispatch(
             crate::room::check_room_answer(&ctx.pocket, &question_id, &answer).await
         }
 
-        // 全量快照：渲染层启动时回取一次，之后变化走 pocketUnreadBatch
-        "pocketUnreadState" => to_value(&ctx.unread.snapshot()),
+        // 全量快照：渲染层启动时回取一次，之后变化走 pocketUnreadBatch。
+        // 顺带补同步一次系统角标：Windows 任务栏按钮在消息循环启动后才异步创建，
+        // 冷启动 `setup()` 里的同步可能早于它就绪。
+        "pocketUnreadState" => {
+            ctx.sync_unread_badge();
+            to_value(&ctx.unread.snapshot())
+        }
         // 标记已读：拉一页最新消息对齐水位并清零该成员未读
         "pocketMarkRead" => {
             let user_id: i64 = arg(args, 0)?;

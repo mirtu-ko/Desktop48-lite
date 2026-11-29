@@ -102,13 +102,6 @@ export interface MemberFlag extends MemberRecord {
   teamColor: string
 }
 
-/** 预备生升格（与 `common/member-team-promotion.ts` 同形；不含账号身份） */
-export interface MemberTeamPromotion {
-  userId: number
-  teamName: string
-  teamColor: string
-}
-
 export interface MemberTreeLeaf {
   label: string
   value: string
