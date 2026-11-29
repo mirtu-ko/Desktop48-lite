@@ -45,40 +45,75 @@ watch(() => route.path, () => nextTick(syncFromContainer))
 
 <template>
   <Transition name="back-top">
-    <!-- 按钮本体沿用右上角刷新按钮（el-button circle primary，见 FloatingRefreshDock），此处只管定位 -->
-    <el-button
+    <button
       v-if="visible"
-      circle
-      type="primary"
-      :icon="Top"
+      type="button"
       title="回到顶部"
+      aria-label="回到顶部"
       class="back-top"
       @click="scrollPageToTop"
-    />
+    >
+      <el-icon><Top /></el-icon>
+    </button>
   </Transition>
 </template>
 
 <style scoped lang="scss">
 /* 右下角常驻件自上而下排：回顶在上、下载入口在下（见 DownloadsEntry）。
- * right 取 24px 让 32px 的回顶钮与 44px 的下载入口圆心对齐 */
+ * right 与 DownloadsEntry 同为 18px、同宽 38px，垂直对齐 */
 .back-top {
   position: fixed;
-  right: 24px;
-  bottom: 80px;
+  right: 18px;
+  bottom: 74px;
   z-index: 95;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(14px);
+  color: var(--brand-ink);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition:
+    background 0.18s var(--ease-out),
+    border-color 0.18s var(--ease-out),
+    color 0.18s var(--ease-out),
+    box-shadow 0.18s var(--ease-out),
+    transform 0.16s var(--ease-out);
+
+  .el-icon {
+    font-size: 16px;
+  }
+
+  &:hover {
+    background: var(--gradient-brand);
+    border-color: transparent;
+    color: #fff;
+    box-shadow: var(--shadow-glow);
+    transform: translateY(-2px);
+  }
+
+  &:active {
+    transform: scale(0.95);
+  }
 }
 
 /* 显隐过渡：淡入 + 轻微上浮 */
 .back-top-enter-active,
 .back-top-leave-active {
   transition:
-    opacity 0.2s ease,
-    transform 0.2s ease;
+    opacity 0.18s var(--ease-out),
+    transform 0.18s var(--ease-out);
 }
 
 .back-top-enter-from,
 .back-top-leave-to {
   opacity: 0;
-  transform: translateY(8px);
+  transform: translateY(6px);
 }
 </style>

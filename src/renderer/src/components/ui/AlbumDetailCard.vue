@@ -225,18 +225,18 @@ function onVisibilityChange(value: boolean) {
   background-position: center;
   background-size: cover;
   filter: blur(46px) saturate(160%);
-  opacity: 0.5;
+  opacity: 0.48;
   pointer-events: none;
 }
 
-/* 压一层浅色渐变保证文字可读 */
+/* 压一层柔和浅渐变保证文字可读 */
 .side-scrim {
   position: absolute;
   inset: 0;
   background: linear-gradient(
     180deg,
     rgba(255, 255, 255, 0.12),
-    color-mix(in srgb, var(--el-bg-color) 78%, transparent)
+    color-mix(in srgb, var(--el-bg-color) 76%, transparent)
   );
   pointer-events: none;
 }
@@ -412,7 +412,7 @@ function onVisibilityChange(value: boolean) {
   width: 24px;
   height: 24px;
   border: none;
-  border-radius: 50%;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--el-text-color-secondary);
   cursor: pointer;
@@ -427,8 +427,8 @@ function onVisibilityChange(value: boolean) {
   }
 
   &:hover {
-    background: color-mix(in srgb, var(--brand-primary) 14%, transparent);
-    color: var(--brand-primary);
+    background: var(--brand-soft);
+    color: var(--brand-ink);
   }
 }
 
@@ -438,8 +438,7 @@ function onVisibilityChange(value: boolean) {
   flex: none;
   width: 24px;
   font-size: 12px;
-  font-style: italic;
-  font-weight: 700;
+  font-weight: 500;
   color: var(--el-text-color-placeholder);
   font-variant-numeric: tabular-nums;
   transition: color 0.2s ease;

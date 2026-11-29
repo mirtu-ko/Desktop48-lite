@@ -277,15 +277,15 @@ function jumpToYear(target: number) {
   align-items: center;
   gap: var(--podium-gap);
   padding: var(--podium-pad-top) 30px var(--podium-pad-bottom);
-  border: 1px solid color-mix(in srgb, var(--medal-gold) 34%, var(--el-border-color-lighter));
+  border: 1px solid color-mix(in srgb, var(--medal-gold) 36%, var(--el-border-color-lighter));
   border-radius: var(--radius-card);
-  /* 加冕舞台：左上庆典红聚光 + 右下金色余晖，把头图从平面衬出纵深 */
+  /* 加冕舞台：庆典红与香槟金舞台聚光 */
   background:
-    radial-gradient(460px 200px at 0% 0%, color-mix(in srgb, var(--color-elections) 14%, transparent), transparent 72%),
-    radial-gradient(320px 190px at 100% 100%, color-mix(in srgb, var(--medal-gold) 10%, transparent), transparent 70%),
+    radial-gradient(460px 210px at 0% 0%, color-mix(in srgb, var(--color-elections) 15%, transparent), transparent 72%),
+    radial-gradient(340px 200px at 100% 100%, color-mix(in srgb, var(--medal-gold) 12%, transparent), transparent 70%),
     var(--el-bg-color);
   box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--medal-gold) 22%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--medal-gold) 28%, transparent),
     var(--shadow-sm);
   text-align: center;
 }
@@ -355,7 +355,7 @@ function jumpToYear(target: number) {
   border-radius: var(--radius-pill);
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--medal) 38%, transparent),
+    color-mix(in srgb, var(--medal) 42%, transparent),
     color-mix(in srgb, var(--medal) 16%, transparent)
   );
 }
@@ -365,7 +365,7 @@ function jumpToYear(target: number) {
   height: var(--champion-base-h);
 }
 
-/* 加冕徽章：金字金底的药丸，和头图的金环呼应 */
+/* 加冕徽章：金字金底胶囊 */
 .spot-tag {
   display: inline-flex;
   align-items: center;
@@ -373,15 +373,14 @@ function jumpToYear(target: number) {
   padding: fluid(2px, 3px) fluid(9px, 11px);
   border-radius: var(--radius-pill);
   font-size: fluid(11px, 12px);
-  font-weight: 700;
-  letter-spacing: 0.5px;
-  color: color-mix(in srgb, var(--medal-gold) 42%, #000);
+  font-weight: 600;
+  color: color-mix(in srgb, var(--medal-gold) 45%, #1f1b2e);
   background: linear-gradient(
     160deg,
-    color-mix(in srgb, var(--medal-gold) 22%, transparent),
-    color-mix(in srgb, var(--medal-gold) 11%, transparent)
+    color-mix(in srgb, var(--medal-gold) 24%, transparent),
+    color-mix(in srgb, var(--medal-gold) 12%, transparent)
   );
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--medal-gold) 32%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--medal-gold) 34%, transparent);
 
   .media-icon {
     color: var(--medal-gold);
@@ -404,30 +403,18 @@ function jumpToYear(target: number) {
   z-index: 2;
   transform: translateX(-50%);
   color: var(--medal-gold);
-  filter: drop-shadow(0 2px 4px color-mix(in srgb, var(--medal-gold) 50%, transparent));
-  animation: spot-crown-bob 2.6s ease-in-out infinite;
+  filter: drop-shadow(0 2px 6px color-mix(in srgb, var(--medal-gold) 55%, transparent));
 }
 
-@keyframes spot-crown-bob {
-  0%,
-  100% {
-    transform: translateX(-50%) translateY(0);
-  }
-
-  50% {
-    transform: translateX(-50%) translateY(-3px);
-  }
-}
-
-/* 金色光环：只给冠军，头像背后的柔光晕，撑出「聚光灯下」的加冕氛围 */
+/* 冠军聚光金环 */
 .is-champion .spot-halo {
   position: absolute;
   inset: 12px -22px -14px;
   border-radius: 50%;
   background: radial-gradient(
     closest-side,
-    color-mix(in srgb, var(--medal-gold) 26%, transparent),
-    color-mix(in srgb, var(--medal-gold) 9%, transparent) 58%,
+    color-mix(in srgb, var(--medal-gold) 28%, transparent),
+    color-mix(in srgb, var(--medal-gold) 10%, transparent) 58%,
     transparent 78%
   );
   filter: blur(2px);
@@ -442,7 +429,6 @@ function jumpToYear(target: number) {
   border-radius: 50%;
   overflow: hidden;
   background: var(--el-fill-color-light);
-  /* 亚军 / 季军：名次色金属戒圈 + 下垂柔光 */
   box-shadow:
     0 0 0 3px var(--medal),
     0 0 0 4.5px color-mix(in srgb, var(--medal) 28%, transparent),
@@ -452,11 +438,10 @@ function jumpToYear(target: number) {
 .is-champion .spot-avatar {
   width: var(--podium-avatar);
   height: var(--podium-avatar);
-  /* 金色加冕双环：内实外虚，像一层金属戒圈 */
   box-shadow:
     0 0 0 3.5px var(--medal-gold),
-    0 0 0 6px color-mix(in srgb, var(--medal-gold) 24%, transparent),
-    0 10px 26px -10px color-mix(in srgb, var(--medal-gold) 65%, transparent);
+    0 0 0 6px color-mix(in srgb, var(--medal-gold) 26%, transparent),
+    0 10px 26px -10px color-mix(in srgb, var(--medal-gold) 68%, transparent);
 }
 
 /* 亚军 / 季军的名次徽章：走共享 .rank-badge 的金银铜款，按领奖台比例放大一号 */
@@ -485,8 +470,7 @@ function jumpToYear(target: number) {
 .is-champion .spot-name {
   max-width: fluid(180px, 200px);
   font-size: fluid(19px, 22px);
-  font-weight: 700;
-  letter-spacing: 1px;
+  font-weight: 600;
 }
 
 .spot-sub {
@@ -504,12 +488,7 @@ function jumpToYear(target: number) {
 
 .spot-votes {
   color: var(--el-text-color-secondary);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .spot-crown {
-    animation: none;
-  }
+  font-variant-numeric: tabular-nums;
 }
 
 /* ===== 并列榜单切换：总选排名（庆典红）× 新人榜（品牌紫） ===== */
@@ -517,7 +496,7 @@ function jumpToYear(target: number) {
   display: flex;
   justify-content: center;
   gap: 10px;
-  margin: fluid(16px, 26px) 0 fluid(12px, 18px);
+  margin: fluid(16px, 24px) 0 fluid(12px, 16px);
 }
 
 .list-tab {
@@ -527,7 +506,7 @@ function jumpToYear(target: number) {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: fluid(6px, 7px) fluid(13px, 16px);
+  padding: fluid(6px, 7px) fluid(14px, 17px);
   border: 1px solid var(--el-border-color-lighter);
   border-radius: var(--radius-pill);
   font-size: fluid(12px, 13px);
@@ -542,15 +521,15 @@ function jumpToYear(target: number) {
     box-shadow 0.18s ease;
 
   &:hover {
-    border-color: color-mix(in srgb, var(--tab-accent) 40%, var(--el-border-color));
-    color: color-mix(in srgb, var(--tab-accent) 78%, #000);
+    border-color: color-mix(in srgb, var(--tab-accent) 42%, var(--el-border-color));
+    color: color-mix(in srgb, var(--tab-accent) 78%, #1f1b2e);
   }
 
   &.is-active {
     border-color: transparent;
     color: #fff;
-    background: linear-gradient(160deg, color-mix(in srgb, var(--tab-accent) 88%, #fff), var(--tab-accent));
-    box-shadow: 0 4px 12px -4px color-mix(in srgb, var(--tab-accent) 55%, transparent);
+    background: linear-gradient(145deg, color-mix(in srgb, var(--tab-accent) 82%, #fff), var(--tab-accent));
+    box-shadow: 0 4px 14px -4px color-mix(in srgb, var(--tab-accent) 58%, transparent);
   }
 }
 
@@ -563,8 +542,9 @@ function jumpToYear(target: number) {
   border-radius: var(--radius-pill);
   font-size: 10px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   line-height: 1.7;
-  color: color-mix(in srgb, var(--tab-accent) 78%, #000);
+  color: color-mix(in srgb, var(--tab-accent) 78%, #1f1b2e);
   background: color-mix(in srgb, var(--tab-accent) 13%, transparent);
 }
 

@@ -133,23 +133,24 @@ const liveBadge = computed(() => {
     }
   }
 
-  /* 关注卡高亮：整卡金色描边 + 轻发光 + 底部淡金底染（比角落单颗星更醒目） */
+  /* 关注卡高亮：整卡金色描边 + 轻暖光 + 淡金底染 */
   &.live-card--followed {
     --fb-color: var(--color-follow);
 
     border-color: var(--fb-color);
     box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--fb-color) 60%, transparent),
-      0 3px 14px -6px color-mix(in srgb, var(--fb-color) 55%, transparent);
+      0 0 0 1px color-mix(in srgb, var(--fb-color) 45%, transparent),
+      0 4px 16px -6px color-mix(in srgb, var(--fb-color) 48%, transparent);
 
     .card-body {
-      background: linear-gradient(180deg, transparent, color-mix(in srgb, var(--fb-color) 6%, transparent));
+      background: linear-gradient(180deg, transparent, color-mix(in srgb, var(--fb-color) 7%, transparent));
     }
 
     &:hover {
+      border-color: var(--fb-color);
       box-shadow:
         0 0 0 1px var(--fb-color),
-        0 8px 18px -8px color-mix(in srgb, var(--fb-color) 60%, transparent);
+        0 8px 20px -8px color-mix(in srgb, var(--fb-color) 56%, transparent);
     }
   }
 
@@ -175,10 +176,10 @@ const liveBadge = computed(() => {
     left: 8px;
     z-index: 1;
     padding: 2px 8px;
-    border-radius: var(--radius-xs);
-    font-size: 12px;
-    line-height: 18px;
-    letter-spacing: 1px;
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 16px;
     color: #fff;
 
     &.live-badge--live {
@@ -228,7 +229,7 @@ const liveBadge = computed(() => {
     backdrop-filter: blur(4px);
   }
 
-  /* 关注标识：封面右上角「已关注」胶囊，配合整卡金色描边/底染，扫一眼即可认出关注成员 */
+  /* 关注标识：封面右上角金色胶囊 */
   .follow-badge {
     --fb-color: var(--color-follow);
 
@@ -242,10 +243,11 @@ const liveBadge = computed(() => {
     padding: 3px 8px;
     border-radius: var(--radius-pill);
     color: #fff;
-    font-size: 12px;
+    font-size: 11px;
+    font-weight: 600;
     line-height: 1;
-    background: var(--fb-color);
-    box-shadow: 0 3px 10px -3px color-mix(in srgb, var(--fb-color) 85%, transparent);
+    background: linear-gradient(135deg, #fcd34d, var(--fb-color));
+    box-shadow: 0 3px 10px -3px color-mix(in srgb, var(--fb-color) 75%, transparent);
   }
 
   .card-body {
@@ -286,12 +288,9 @@ const liveBadge = computed(() => {
         background-color 0.2s ease,
         box-shadow 0.2s ease;
 
-      /* 可点开成员详情抽屉：悬浮成品牌紫淡染片（与 tab 悬浮同款），
-       * 与标题那套「只变字色」区分开 */
       &:hover {
-        color: var(--brand-primary-dark);
-        background: rgba(var(--brand-rgb), 0.12);
-        box-shadow: 0 0 0 1px rgba(var(--brand-rgb), 0.3);
+        color: var(--brand-ink);
+        background: var(--brand-soft);
       }
     }
   }

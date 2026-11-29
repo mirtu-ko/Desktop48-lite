@@ -304,18 +304,17 @@ function scrollToGroup(id: string) {
   gap: 2px;
   width: 152px;
   padding: 10px;
-  border: 1px solid color-mix(in srgb, var(--el-border-color) 55%, #ffffff);
+  border: 1px solid rgba(255, 255, 255, 0.85);
   border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--el-bg-color) 78%, transparent);
-  backdrop-filter: blur(16px) saturate(180%);
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(16px) saturate(165%);
   box-shadow: var(--shadow-sm);
 }
 
 .setting-nav-title {
   padding: 2px 10px 8px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.08em;
   color: var(--el-text-color-secondary);
 }
 
@@ -324,7 +323,7 @@ function scrollToGroup(id: string) {
   width: 100%;
   padding: fluid(8px, 9px) 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--el-text-color-regular);
   font-family: inherit;
@@ -332,18 +331,18 @@ function scrollToGroup(id: string) {
   text-align: left;
   cursor: pointer;
   transition:
-    color 0.18s ease,
-    background 0.18s ease;
+    color 0.16s ease,
+    background 0.16s ease;
 
   &:hover {
-    color: var(--brand-primary);
-    background: color-mix(in srgb, var(--brand-primary) 8%, transparent);
+    color: var(--brand-ink);
+    background: var(--brand-soft);
   }
 
   &.is-active {
-    color: var(--brand-primary);
+    color: var(--brand-ink);
     font-weight: 600;
-    background: color-mix(in srgb, var(--brand-primary) 12%, transparent);
+    background: var(--brand-soft);
 
     &::before {
       content: '';
@@ -352,8 +351,8 @@ function scrollToGroup(id: string) {
       bottom: 9px;
       left: 2px;
       width: 3px;
-      border-radius: 2px;
-      background: linear-gradient(180deg, var(--brand-primary-light), var(--brand-primary));
+      border-radius: var(--radius-pill);
+      background: var(--gradient-brand);
     }
   }
 }

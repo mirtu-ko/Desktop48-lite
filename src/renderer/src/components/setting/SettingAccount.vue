@@ -676,7 +676,7 @@ function focusSmsMobile() {
   overflow: hidden;
   border-radius: 50%;
 
-  background: linear-gradient(135deg, var(--brand-primary-light), var(--brand-primary));
+  background: var(--gradient-brand);
   color: #fff;
   font-size: 24px;
 
@@ -708,11 +708,11 @@ function focusSmsMobile() {
 
 .verify-level {
   padding: 1px 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   font-size: 11px;
   font-weight: 600;
   color: #fff;
-  background: linear-gradient(135deg, var(--brand-primary-light), var(--brand-primary));
+  background: var(--gradient-brand);
 }
 
 .verify-uid {
@@ -749,7 +749,7 @@ function focusSmsMobile() {
 
   .stat-value {
     font-size: 17px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--el-text-color-primary);
     font-variant-numeric: tabular-nums;
   }

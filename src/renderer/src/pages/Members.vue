@@ -543,16 +543,17 @@ useEventListener(window, 'keydown', onKeydown)
   padding: 0 10px 0 12px;
   border-radius: var(--radius-pill);
   color: var(--el-text-color-placeholder);
-  background: var(--el-bg-color);
+  background: rgba(255, 255, 255, 0.9);
   box-shadow: inset 0 0 0 1px var(--el-border-color-light);
   cursor: text;
   transition:
     box-shadow 0.2s ease,
     background-color 0.2s ease;
 
-  /* 聚焦反馈走自绘描边（全局已隐藏 outline） */
+  /* 聚焦反馈走柔和紫环 */
   &.is-focused {
     color: var(--brand-primary);
+    background: #fff;
     box-shadow:
       inset 0 0 0 1px rgba(var(--brand-rgb), 0.55),
       0 0 0 3px rgba(var(--brand-rgb), 0.12);
@@ -603,7 +604,7 @@ useEventListener(window, 'keydown', onKeydown)
   gap: 2px;
   padding: 2px;
   border-radius: var(--radius-pill);
-  background: var(--el-bg-color);
+  background: rgba(255, 255, 255, 0.9);
   box-shadow: inset 0 0 0 1px var(--el-border-color-light);
 
   &--icon .segmented__item {
@@ -626,19 +627,19 @@ useEventListener(window, 'keydown', onKeydown)
     cursor: pointer;
     transition:
       color 0.18s ease,
-      background-color 0.18s ease,
+      background 0.18s ease,
       box-shadow 0.18s ease;
 
     &:hover {
-      color: var(--brand-primary-dark);
-      background: rgba(var(--brand-rgb), 0.1);
+      color: var(--brand-ink);
+      background: var(--brand-soft);
     }
 
     &.is-active {
-      color: #fff;
+      color: var(--brand-ink);
       font-weight: 600;
-      background: var(--gradient-brand);
-      box-shadow: var(--shadow-glow);
+      background: #fff;
+      box-shadow: 0 1px 4px rgba(var(--shadow-rgb), 0.12);
     }
   }
 }
@@ -797,7 +798,7 @@ useEventListener(window, 'keydown', onKeydown)
 @keyframes member-in {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.96);
+    transform: translateY(8px);
   }
 }
 

@@ -111,9 +111,8 @@ function close() {
 
   .tb-name {
     font-size: 13px;
-    font-weight: 700;
-    letter-spacing: 0.3px;
-    color: var(--brand-primary-dark);
+    font-weight: 600;
+    color: var(--el-text-color-primary);
     white-space: nowrap;
   }
 }

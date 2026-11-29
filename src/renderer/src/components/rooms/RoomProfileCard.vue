@@ -276,13 +276,12 @@ function enterLive() {
   line-height: 1.4;
 }
 
-/* 队伍徽标：以队色渐变的小药丸（与全局 .icon-tile 配色同式），替换此前未生效的 .room-team */
+/* 队伍徽标：以队色渐变的小胶囊 */
 .profile-team {
   padding: 1px 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.02em;
   line-height: 16px;
   color: #fff;
   background: linear-gradient(135deg, color-mix(in srgb, var(--tb-color) 72%, #fff), var(--tb-color));
@@ -332,8 +331,7 @@ function enterLive() {
   gap: 6px;
   min-width: 0;
   font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  font-weight: 500;
   color: var(--el-text-color-secondary);
   cursor: default;
 }
@@ -353,16 +351,17 @@ function enterLive() {
   height: 24px;
   padding: 0 12px;
   border: none;
+  border-radius: var(--radius-pill);
   font-size: 12px;
   font-weight: 600;
 
   &.is-add {
     color: #fff;
-    background: linear-gradient(135deg, var(--brand-primary-light), var(--brand-primary));
-    box-shadow: 0 4px 10px -4px color-mix(in srgb, var(--brand-primary) 55%, transparent);
+    background: var(--gradient-brand);
+    box-shadow: var(--shadow-glow);
 
     &:hover {
-      filter: brightness(1.06);
+      background: var(--gradient-brand-hover);
     }
   }
 
@@ -460,7 +459,7 @@ function enterLive() {
   width: 100%;
   height: 100%;
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
   color: #fff;
   background: linear-gradient(135deg, color-mix(in srgb, var(--color-lives) 70%, #fff), var(--color-lives));
 }

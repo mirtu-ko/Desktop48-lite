@@ -192,29 +192,18 @@ const subSegments = computed(() => segments(sub.value, props.keyword || ''))
     padding: 0 1px;
     border-radius: var(--radius-xs);
     font-size: 11px;
-    font-weight: 800;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
     line-height: 1.3;
     text-align: center;
     color: #fff;
-    text-shadow: 0 0 2px color-mix(in srgb, var(--avatar-accent, var(--color-follow)) 70%, transparent);
   }
 }
 
-/* 总选前三名：皇冠改鎏金并做呼吸光，与队色皇冠拉开层级 */
+/* 总选前三名：皇冠改鎏金，略带温暖光泽 */
 .member-card.is-top-rank .rank-crown .media-icon {
-  color: #f0a020;
-  animation: crown-shine 2.4s ease-in-out infinite;
-}
-
-@keyframes crown-shine {
-  0%,
-  100% {
-    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.35)) drop-shadow(0 0 2px rgba(240, 160, 32, 0.5));
-  }
-
-  50% {
-    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.35)) drop-shadow(0 0 7px rgba(240, 160, 32, 0.95));
-  }
+  color: #f59e0b;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.35)) drop-shadow(0 0 4px rgba(245, 158, 11, 0.45));
 }
 
 /* 关注 / 屏蔽：头像右上角竖排。关注钮恒为第一个，位置不随屏蔽钮显隐而变 */
@@ -271,7 +260,8 @@ const subSegments = computed(() => segments(sub.value, props.keyword || ''))
   }
 
   &:hover {
-    transform: scale(1.1);
+    background: #fff;
+    color: var(--el-text-color-primary);
   }
 
   /* 已启用：图标转白压在语义色实底上 */
@@ -374,10 +364,6 @@ const subSegments = computed(() => segments(sub.value, props.keyword || ''))
 
 /* 系统「减少动态效果」下关掉卡片自身的装饰性动画（卡片皮肤与头像环的见 app.scss） */
 @media (prefers-reduced-motion: reduce) {
-  .member-card.is-top-rank .rank-crown .media-icon {
-    animation: none;
-  }
-
   .quick-actions,
   .quick-btn {
     transition: none;

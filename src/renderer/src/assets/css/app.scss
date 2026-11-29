@@ -5,64 +5,57 @@
 
 @use 'fluid' as *;
 
-/* ============ 精致浅色主题 ============ */
+/* ============ 偶像舞台亮色主题（紫罗兰 × 舞台玫粉） ============ */
 :root {
-  /* 品牌色：轻盈紫罗兰，整体更柔和、不厚重 */
-  --brand-primary: #6d5ae0;
-  --brand-primary-light: #a89df6;
-  --brand-primary-dark: #4f3fc4;
-  --brand-secondary: #ff8fb8;
-  /* 需要带透明度的品牌紫时用 rgba(var(--brand-rgb), α)，不要重复写三元组 */
-  --brand-rgb: 109, 90, 224;
-  /* 品牌渐变：主按钮与各处激活态共用，避免逐处手写同一串渐变 */
-  --gradient-brand: linear-gradient(135deg, var(--brand-primary), var(--brand-primary-light));
-  /* 品牌渐变的 hover 变体：两端向「更亮 / 更偏紫」方向各挪一档 */
-  --gradient-brand-hover: linear-gradient(135deg, var(--brand-primary-light), var(--brand-secondary));
+  /* 品牌强调色：清透鸢尾紫主调 × 舞台玫粉副调；--brand-ink 用于浅底文字以保证对比度 */
+  --brand-primary: #7467c7;
+  --brand-primary-light: #9489da;
+  --brand-primary-dark: #6255b5;
+  --brand-ink: #564aa6;
+  --brand-secondary: #ec4899;
+  --gradient-brand: linear-gradient(135deg, #8a7ed6, var(--brand-primary));
+  --gradient-brand-hover: linear-gradient(135deg, #7d70cf, var(--brand-primary-dark));
+  --brand-rgb: 116, 103, 199;
+  --brand-soft: rgba(var(--brand-rgb), 0.11);
 
-  /* ===== 阴影体系：统一为偏紫的柔和多层阴影，替代零散的黑灰投影 ===== */
-  /* 阴影色 = 品牌深紫（与 --brand-primary-dark 同值，改一个另一个要跟着改） */
-  --shadow-rgb: 79, 63, 196;
-  --shadow-xs: 0 1px 2px rgba(var(--shadow-rgb), 0.05);
-  --shadow-sm: 0 1px 2px rgba(var(--shadow-rgb), 0.05), 0 4px 12px -2px rgba(var(--shadow-rgb), 0.1);
-  --shadow-md: 0 4px 12px -2px rgba(var(--shadow-rgb), 0.12), 0 14px 30px -8px rgba(var(--shadow-rgb), 0.2);
-  --shadow-lg: 0 12px 28px -8px rgba(var(--shadow-rgb), 0.18), 0 30px 60px -12px rgba(var(--shadow-rgb), 0.3);
-  /* 品牌主色光晕：渐变按钮 / 激活态使用 */
-  --shadow-glow: 0 6px 18px -6px rgba(var(--brand-rgb), 0.55);
-  /* 蒙版底色：各弹层按需要的透明度取用，不在选择器里重复写三元组 */
-  --overlay-scrim-rgb: 20, 18, 32;
+  /* 顺滑自然缓动曲线 */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 
-  /* ===== 圆角体系：xs 用于标签 / 徽章等小元素，sm 以上用于面板与卡片 ===== */
-  --radius-xs: 4px;
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  /* lg 跟随高度轴收一点下限，保证矮窗下仍比 md 大一档、与卡片圆角仍有层级差 */
-  --radius-lg: #{fluid(14px, 16px)};
-  /* 全屏详情卡片的卡面圆角（比 lg 再大一档，卡感来自圆角与留白） */
-  --radius-card: #{fluid(16px, 20px)};
+  /* ===== 阴影体系：轻盈通透阴影 ===== */
+  --shadow-rgb: 55, 42, 108;
+  --shadow-xs: 0 1px 3px rgba(var(--shadow-rgb), 0.05);
+  --shadow-sm: 0 2px 6px rgba(var(--shadow-rgb), 0.05), 0 6px 16px -4px rgba(var(--shadow-rgb), 0.07);
+  --shadow-md: 0 6px 20px rgba(var(--shadow-rgb), 0.09);
+  --shadow-lg: 0 14px 38px rgba(var(--shadow-rgb), 0.14);
+  --shadow-glow: 0 3px 10px -4px rgba(var(--brand-rgb), 0.3);
+  --overlay-scrim-rgb: 20, 16, 36;
+
+  /* ===== 圆角体系 ===== */
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: #{fluid(16px, 18px)};
+  --radius-card: 18px;
   --radius-pill: 999px;
 
-  /* ===== 窗口外壳 =====
-   * 窗影、圆角都交给系统（窗口不透明，`shadow: true`）：macOS 只在窗口矩形上算命中区域，
-   * 自绘投影需要的内边距会变成窗口的一部分，拖拽 / 缩放就落在阴影边缘上。
-   * 这里只剩边缘高光：浅底上用它托住卡面，深色播放窗改用 rgba(255,255,255,.08)。 */
-  --window-rim: rgba(255, 255, 255, 0.72);
+  /* ===== 窗口外壳 ===== */
+  --window-rim: rgba(255, 255, 255, 0.82);
 
-  /* ===== 语义主题色 =====
-   * 语义主题色的唯一来源；模板和脚本只传变量引用，不保存色值。*/
-  --color-lives: #ff5e7e; // 直播 / 录制：玫红
-  --color-rooms: #14b8a6; // 房间（关注成员聊天室）：青
-  --color-shows: #f59e0b; // 公演：琥珀
-  --color-albums: #d946ef; // 专辑：品红
-  --color-members: #3b82f6; // 成员：蓝
-  --color-elections: #d92b3f; // 总选：庆典红（冠军 / 名次分区的强调色）
-  --color-downloads: #10b981; // 下载：绿
-  --color-setting: #6d5ae0; // 设置：品牌紫
-  --color-follow: #ffc53d; // 关注 / 已关注：鎏金（与 Element Plus warning 状态色语义解耦）
+  /* ===== 语义主题色（鲜明、青春、辨识度高） ===== */
+  --color-lives: #f43f5e; // 直播 / 录制：草莓红粉
+  --color-rooms: #06b6d4; // 房间：澄澈青
+  --color-shows: #a855f7; // 公演：舞台紫
+  --color-albums: #7467c7; // 专辑：清透鸢尾紫
+  --color-members: #ec4899; // 成员：樱花粉
+  --color-elections: #ef4444; // 总选：庆典红
+  --color-downloads: #10b981; // 下载：薄荷绿
+  --color-setting: #7467c7; // 设置：清透鸢尾紫
+  --color-follow: #e5a00d; // 关注 / 已关注：暖鎏金
 
-  /* ===== 总选奖牌色：名次卡前三名与冠军皇冠共用，TS 侧只传 var() 引用 ===== */
-  --medal-gold: #f7b500;
-  --medal-silver: #bfc8d4;
-  --medal-bronze: #d6924d;
+  /* ===== 总选奖牌色 ===== */
+  --medal-gold: #f5b400;
+  --medal-silver: #94a3b8;
+  --medal-bronze: #d97736;
 
   /* ===== z-index 分层表：全项目堆叠层级一览，新增层先在此登记 =====
    * 1-9    组件内微层：卡片徽章/标签、播放器内 loading 与占位（局部堆叠，互不越界）
@@ -82,8 +75,8 @@
    * 否则曲线斜率不一致，栏底到内容顶的间距会随窗口高漂移。 */
   --tabbar-offset-top: #{fluid(50px, 64px)}; // 左上角 FloatingTabBar 顶距 + 栏高 + 间隙
   /* 页首浮动控件（左上 tab 栏 / 右上工具条 / 回放页整行）的顶距：四处共用一个值 */
-  --float-top: #{fluid(8px, 12px)};
-  --dock-reserve: #{fluid(80px, 96px)}; // 底部悬浮 AppDock 预留的滚动留白（Dock 高 + 底距，含后仰板投影）
+  --float-top: #{fluid(10px, 12px)};
+  --dock-reserve: #{fluid(70px, 84px)}; // 底部悬浮 AppDock 预留的滚动留白（胶囊 Dock 高 + 底距）
   /* 列表页内容区统一内边距：上留浮动 tab 栏、左右统一值、下留卡片悬停上浮与阴影 */
   --page-pad: var(--tabbar-offset-top) var(--space-page-x) 8px;
 
@@ -130,33 +123,19 @@
   --dock-icon: #{fluid(32px, 40px)}; // Dock 图标磁贴边长
   --dock-gap: #{fluid(5px, 8px)}; // Dock 项间距
 
-  /* ===== 浅色玻璃表层 token：底部 Dock / 左上 tab 栏 / 右上工具条 / 左下播放条共用 =====
-   * 观感由四层叠出来：光带给体积、底色定通透、边给厚度、落影让它浮起来。
-   * 右下角回顶钮不走玻璃，它直接复用刷新按钮的 el-button circle primary */
-  --glass-fill: color-mix(in srgb, var(--el-bg-color) 54%, transparent);
-  --glass-sheen: linear-gradient(
-    170deg,
-    rgba(255, 255, 255, 0.66) 0%,
-    rgba(255, 255, 255, 0.18) 44%,
-    rgba(255, 255, 255, 0) 72%,
-    rgba(255, 255, 255, 0.14) 100%
-  );
-  --glass-blur: blur(26px) saturate(200%) brightness(1.06);
-  /* 顶边锐高光 + 底边折射线 + 一圈内环（不用 1px 均匀描边：真玻璃的边是上亮下暗的） */
-  --glass-lip:
-    inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 0 -1px 0 rgba(255, 255, 255, 0.52),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.34);
-  /* 最外 1px 冷灰压边（浅底上白边看不见，靠它兜住「有边」）+ 接触影 + --shadow-lg */
-  --glass-edge-rgb: 120, 118, 160;
+  /* ===== 浅色磨砂玻璃表层 token ===== */
+  --glass-fill: rgba(255, 255, 255, 0.8);
+  --glass-blur: blur(18px) saturate(165%);
+  --glass-edge-rgb: 116, 103, 199;
   --glass-shadow:
-    0 0 0 1px rgba(var(--glass-edge-rgb), 0.07), 0 2px 6px -1px rgba(var(--shadow-rgb), 0.1), var(--shadow-lg);
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 0 0 1px rgba(var(--glass-edge-rgb), 0.1),
+    var(--shadow-md);
 
-  /* ===== 播放器深色玻璃 token：.action-btn / .player-capsule 体系共用 =====
-   * 一律不带 backdrop-filter：这些元素都悬在视频上，每帧模糊在 DWM 合成退化
-   * （多屏/高刷致 MPO 关闭）时成本翻倍，改用加深的实色底压画面 */
-  --player-glass-bg: rgba(15, 17, 26, 0.68);
+  /* ===== 播放器深色控件 token ===== */
+  --player-glass-bg: rgba(18, 16, 28, 0.82);
   --player-glass-ring: rgba(255, 255, 255, 0.16);
-  --player-glass-hover: rgba(255, 255, 255, 0.12);
+  --player-glass-hover: rgba(255, 255, 255, 0.14);
 }
 
 /* ===== 紧凑档：html[data-density='compact'] 由 main.ts 按 src/common/density.ts 的断点写入 =====
@@ -196,23 +175,31 @@
  * 同特异性下由加载顺序决定胜负；组件样式改为按需后顺序不再可控，提一级抛开顺序依赖。*/
 html:root {
   --el-color-primary: var(--brand-primary);
-  --el-color-primary-light-3: #8f82ee;
-  --el-color-primary-light-5: #b6abf6;
-  --el-color-primary-light-7: #ddd6fb;
-  --el-color-primary-light-8: #eae6fd;
-  --el-color-primary-light-9: #f3f0fe;
-  --el-color-primary-dark-2: #5946c7;
+  --el-color-primary-light-3: #9e95d8;
+  --el-color-primary-light-5: #bab3e3;
+  --el-color-primary-light-7: #d5d1ee;
+  --el-color-primary-light-8: #e3e1f4;
+  --el-color-primary-light-9: #f1f0f9;
+  --el-color-primary-dark-2: #5d529f;
 
-  --el-border-radius-base: 10px;
-  --el-border-radius-small: 8px;
-  --el-border-radius-round: 20px;
+  --el-border-radius-base: 8px;
+  --el-border-radius-small: 6px;
+  --el-border-radius-round: 16px;
 
-  /* 页面底色与边框：带一点紫调的冷灰，边缘与层级更清晰 */
-  --el-bg-color-page: #eef0f8;
-  --el-border-color: #c9cbe0;
-  --el-border-color-light: #dcddeb;
-  --el-border-color-lighter: #e7e7f2;
-  --el-border-color-extra-light: #f1f2fa;
+  /* 浅珠光薰衣草底阶 */
+  --el-bg-color-page: #f6f4fc;
+  --el-bg-color: #ffffff;
+  --el-text-color-primary: #1f1b2e;
+  --el-text-color-regular: #433d57;
+  --el-text-color-secondary: #68617c;
+  --el-text-color-placeholder: #8e87a3;
+  --el-fill-color: #ece9f6;
+  --el-fill-color-light: #f3f1fa;
+  --el-fill-color-lighter: #f8f6fd;
+  --el-border-color: #e3dff0;
+  --el-border-color-light: #ece9f5;
+  --el-border-color-lighter: rgba(116, 103, 199, 0.1);
+  --el-border-color-extra-light: rgba(116, 103, 199, 0.06);
   --el-card-border-radius: 14px;
 }
 
@@ -243,12 +230,14 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* 键盘焦点框：桌面端以鼠标交互为主，隐藏方向键/Tab 触发的默认选中态。
- * !important 用于压过 Element Plus 组件级 :focus-visible（如 .el-button）；
- * 输入框等组件的聚焦反馈走自绘 box-shadow 边框，不受影响 */
-:focus,
+/* 键盘焦点环：鼠标点击不显，键盘 Tab 聚焦清晰可见 */
+:focus:not(:focus-visible) {
+  outline: none;
+}
+
 :focus-visible {
-  outline: none !important;
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
 }
 
 /* 分区标题：画布是渐变，横线用底色遮不住会露出色块，这里只留标题文字 */
@@ -258,9 +247,8 @@ body {
 
 .el-divider__text {
   padding: 0;
-  font-weight: 600;
+  font-weight: 500;
   font-size: 13px;
-  letter-spacing: 0.5px;
   color: var(--el-text-color-secondary);
   background-color: transparent;
 }
@@ -270,14 +258,108 @@ body {
   left: 0;
 }
 
-/* 品牌渐变主按钮：全局唯一样式出处 */
-.el-button--primary {
+/* 轻盈品牌主按钮：清透紫罗兰微渐层 + 轻内高光，避免厚重色块压迫画面 */
+.el-button.el-button--primary:not(.is-plain):not(.is-link):not(.is-text) {
   background: var(--gradient-brand);
-  border: none;
-  box-shadow: var(--shadow-glow);
+  border-color: transparent;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 2px 6px -2px rgba(var(--brand-rgb), 0.24);
+  transition:
+    background 0.16s var(--ease-out),
+    box-shadow 0.16s var(--ease-out),
+    transform 0.12s var(--ease-out);
 
-  &:hover {
+  &:not(.is-disabled):hover,
+  &:not(.is-disabled):focus-visible {
     background: var(--gradient-brand-hover);
+    border-color: transparent;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.22),
+      0 4px 10px -3px rgba(var(--brand-rgb), 0.32);
+  }
+
+  &:not(.is-disabled):active {
+    transform: scale(0.97);
+  }
+
+  &.is-disabled,
+  &.is-disabled:hover {
+    background: color-mix(in srgb, var(--brand-primary) 42%, #fff);
+    box-shadow: none;
+  }
+}
+
+/* 单选分段控件（el-radio-group + el-radio-button，设置页「播放窗置顶」等处使用） */
+.el-radio-group:has(.el-radio-button) {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--el-fill-color-light);
+  box-shadow: inset 0 0 0 1px var(--el-border-color-lighter);
+
+  .el-radio-button:first-child .el-radio-button__inner,
+  .el-radio-button:last-child .el-radio-button__inner,
+  .el-radio-button .el-radio-button__inner {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 26px;
+    padding: 0 13px;
+    border: none;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    box-shadow: none;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--el-text-color-regular);
+    transition:
+      color 0.16s var(--ease-out),
+      background-color 0.16s var(--ease-out),
+      box-shadow 0.16s var(--ease-out);
+  }
+
+  .el-radio-button:not(.is-active):not(.is-disabled):hover .el-radio-button__inner {
+    color: var(--brand-ink);
+    background: rgba(255, 255, 255, 0.72);
+  }
+
+  .el-radio-button .el-radio-button__original-radio:checked + .el-radio-button__inner,
+  .el-radio-button.is-active .el-radio-button__inner {
+    color: var(--brand-ink);
+    font-weight: 600;
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(var(--shadow-rgb), 0.12);
+  }
+
+  .el-radio-button .el-radio-button__original-radio:focus-visible + .el-radio-button__inner {
+    outline: 2px solid var(--brand-primary);
+    outline-offset: 1px;
+  }
+
+  .el-radio-button.is-active:not(.is-disabled):hover .el-radio-button__inner {
+    color: var(--brand-ink);
+    background: #fff;
+  }
+}
+
+/* 普通圆点单选框组 */
+.el-radio {
+  --el-radio-font-size: 13px;
+  margin-right: 16px;
+
+  .el-radio__inner {
+    border-color: var(--el-border-color);
+    transition:
+      border-color 0.15s var(--ease-out),
+      background-color 0.15s var(--ease-out);
+  }
+
+  &.is-checked .el-radio__label {
+    color: var(--brand-ink);
+    font-weight: 500;
   }
 }
 
@@ -339,46 +421,39 @@ body {
   color: var(--el-text-color-placeholder);
 }
 
-/* ===== 列表分区标题（公演 / 成员 / 总选页共用） =====
- * 结构：主题色小药丸 + 标题文字 + 右侧渐隐细线；
- * 主题色由 --st-accent 注入，默认品牌紫；
- * 在自带描边/底色的容器（队伍头部条、详情卡片）里，
- * 尾线与容器描边重复，由使用方隐藏 ::after */
+/* ===== 列表分区标题（公演 / 成员 / 总选页共用） ===== */
 .section-title {
   --st-accent: var(--brand-primary);
 
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: fluid(12px, 20px) 2px fluid(8px, 12px);
-  font-size: 15px;
+  margin: fluid(12px, 20px) 0 fluid(8px, 12px);
+  font-size: 14px;
   font-weight: 600;
-  letter-spacing: 0.3px;
   color: var(--el-text-color-primary);
 
   &::before {
     content: '';
     flex: none;
     width: 3px;
-    height: fluid(12px, 14px);
+    height: fluid(13px, 15px);
     border-radius: var(--radius-pill);
-    background: linear-gradient(180deg, color-mix(in srgb, var(--st-accent) 60%, white), var(--st-accent));
-    box-shadow: 0 0 8px color-mix(in srgb, var(--st-accent) 35%, transparent);
+    background: linear-gradient(180deg, color-mix(in srgb, var(--st-accent) 70%, #fff), var(--st-accent));
   }
 
   &::after {
     content: '';
     flex: 1;
     height: 1px;
-    margin-left: 4px;
-    border-radius: var(--radius-pill);
-    background: linear-gradient(90deg, color-mix(in srgb, var(--st-accent) 35%, transparent), transparent 75%);
+    margin-left: 8px;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--st-accent) 26%, transparent), transparent);
   }
 }
 
-/* 标题变体：直播氛围暖粉（公演页“即将开始”） */
+/* 标题变体：直播（公演页“即将开始”） */
 .section-title--live {
-  --st-accent: #ff6f91;
+  --st-accent: var(--color-lives);
 }
 
 /* 标题变体：弱化灰（历史公演 / 成员页暂休退团） */
@@ -386,74 +461,52 @@ body {
   --st-accent: var(--el-text-color-secondary);
 }
 
-/* 标题变体：总选庆典红（星光 / 高飞 / 梦想 / 未来组） */
+/* 标题变体：总选庆典红 */
 .section-title--elections {
   --st-accent: var(--color-elections);
 }
 
-/* 分区计数徽章：成员页人数 / 总选页名次段（TOP16 等）共用，色随所在标题的 --st-accent */
+/* 分区计数徽章：淡染色圆角标签 */
 .section-count {
   flex: none;
-  padding: 1px 9px;
+  padding: 1px 8px;
   border-radius: var(--radius-pill);
   font-size: 11px;
   font-weight: 600;
-  line-height: 1.7;
-  color: color-mix(in srgb, var(--st-accent) 62%, #24223a);
-  background: color-mix(in srgb, var(--st-accent) 16%, var(--el-bg-color));
+  line-height: 1.5;
+  color: color-mix(in srgb, var(--st-accent) 74%, #1f1b2e);
+  background: color-mix(in srgb, var(--st-accent) 12%, transparent);
   font-variant-numeric: tabular-nums;
 }
 
-/* 玻璃浮层面板：左右上角 tab 栏 / 工具条、左下播放条等共用的表层。
- * 配方全部来自 :root 的 --glass-* token（见上），这里只是把它们组装起来，
- * 因此不要再往这里写死颜色 —— 要调观感去改 token */
+/* 浮层面板：干净磨砂玻璃 */
 .frosted-surface {
-  background: var(--glass-sheen), var(--glass-fill);
+  background: var(--glass-fill);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-shadow), var(--glass-lip);
+  box-shadow: var(--glass-shadow);
 }
 
-/* 深玻璃变体：独立播放窗（FloatWindowApp 的标题栏）用。背后是视频画面，底色要更实才压得住，
- * 光带同步收敛，否则大片高光会糊住画面。只覆写 token，不重写上面那三条声明 */
+/* 深玻璃变体：独立播放窗使用 */
 .frosted-surface--deep {
-  --glass-fill: color-mix(in srgb, var(--el-bg-color) 88%, transparent);
-  --glass-sheen: linear-gradient(
-    170deg,
-    rgba(255, 255, 255, 0.44) 0%,
-    rgba(255, 255, 255, 0.08) 42%,
-    rgba(255, 255, 255, 0) 68%
-  );
+  --glass-fill: rgba(24, 21, 36, 0.9);
 }
 
-/* 磨砂玻璃卡片（设置页等内容卡片统一外观） */
+/* 设置页等内容卡片：微透白卡 + 高光细边 */
 .glass-card {
-  border: 1px solid color-mix(in srgb, var(--el-border-color) 55%, #ffffff);
-  background: color-mix(in srgb, var(--el-bg-color) 88%, transparent);
-  backdrop-filter: blur(16px) saturate(180%);
-  box-shadow: var(--shadow-sm);
-  transition:
-    transform 0.2s ease,
-    box-shadow 0.2s ease;
-
-  &:hover {
-    transform: translateY(-2px);
-    box-shadow: var(--shadow-md);
-  }
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  background: rgba(255, 255, 255, 0.88);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    var(--shadow-sm);
 }
 
-/* ===== 应用标题栏配方：主窗 AppTitleBar 与独立播放窗 .fw-bar 共用 =====
- * 只定义「皮肤」（底色渐变 + 底边 + 落影 + 按钮外观）；
- * 分区布局（justify-content / gap / padding）由各窗自持 —— 主窗是「品牌靠左 + 按钮靠右」，
- * 视频窗是「标签 / 头像 / 标题 + 按钮」的连续流，二者无法共用一套排布。 */
+/* ===== 应用标题栏配方 ===== */
 .app-title-bar {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  background:
-    radial-gradient(320px 90px at 12% -70%, rgba(var(--brand-rgb), 0.14), transparent 70%),
-    linear-gradient(90deg, #f1eefd, #eceefa);
-  border-bottom: 1px solid var(--el-border-color-lighter);
-  box-shadow: 0 1px 2px rgba(var(--shadow-rgb), 0.04);
+  background: linear-gradient(90deg, #f6f3fe, #f0edfc);
+  border-bottom: 1px solid rgba(var(--brand-rgb), 0.12);
   color: var(--el-text-color-primary);
   -webkit-app-region: drag;
   user-select: none;
@@ -466,13 +519,9 @@ body {
   gap: 0;
   height: 100%;
   flex-shrink: 0;
-  /* 按钮区不参与拖拽，否则点不中 */
   -webkit-app-region: no-drag;
 }
 
-/* 按钮宽 / 图标边长由各窗注入：主窗不定义即用默认值（44 / 15），
-   独立播放窗在 .fw-bar 里按窗口宽度收窄（窄窗三个按钮会吃掉四成屏宽）；
-   高度始终撑满整条栏，栏高本身由 .fw-bar 按宽度收 */
 .app-title-bar-btn {
   width: var(--bar-btn-w, 44px);
   height: 100%;
@@ -484,47 +533,41 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  /* 图标不传 size 即 1em，由字号决定边长 */
   font-size: var(--bar-icon-size, 15px);
   cursor: pointer;
   transition:
-    background-color 0.15s ease,
-    color 0.15s ease;
+    background-color 0.15s var(--ease-out),
+    color 0.15s var(--ease-out);
 
   svg {
     display: block;
   }
 
   &:hover,
-  &:focus {
-    background: rgba(var(--brand-rgb), 0.1);
-    color: var(--brand-primary);
+  &:focus-visible {
+    background: rgba(23, 23, 23, 0.06);
+    color: var(--el-text-color-primary);
   }
 }
 
-/* 关闭键 hover 改走红色，与普通按钮的品牌紫区分破坏性操作 */
 .app-title-bar-btn--close:hover,
-.app-title-bar-btn--close:focus {
-  background: linear-gradient(135deg, #e5484d, #e03d52);
+.app-title-bar-btn--close:focus-visible {
+  background: #dc2626;
   color: #fff;
-  box-shadow: 0 2px 8px -2px rgba(224, 61, 82, 0.5);
 }
 
-/* ===== 实底列表卡片皮肤（直播 / 回放 / 公演 / 成员列表卡共用） =====
- * 与 .glass-card（磨砂半透明）语义不同，二者并存；
- * hover 上浮仅在 .clickable 时启用，非可点击卡片保持静止 */
+/* ===== 实底列表卡片皮肤（直播 / 回放 / 公演 / 成员列表卡共用） ===== */
 .lift-card {
   overflow: hidden;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: var(--radius-md);
   background: var(--el-bg-color);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-xs);
   transition:
-    transform 0.2s ease-in-out,
-    box-shadow 0.2s ease-in-out,
-    border-color 0.2s ease-in-out;
+    transform 0.16s var(--ease-out),
+    box-shadow 0.16s var(--ease-out),
+    border-color 0.16s var(--ease-out);
 
-  /* 默认态（不带 .clickable）：无法交互，视觉保持原样 */
   &,
   &.is-disabled {
     cursor: default;
@@ -535,12 +578,12 @@ body {
 
     &:hover {
       transform: translateY(-3px);
-      border-color: color-mix(in srgb, var(--brand-primary) 45%, var(--el-border-color-lighter));
+      border-color: color-mix(in srgb, var(--brand-primary) 26%, transparent);
       box-shadow: var(--shadow-md);
     }
 
     &:active {
-      transform: translateY(-1px);
+      transform: translateY(0);
     }
 
     &:focus-visible {
@@ -597,89 +640,56 @@ body {
 }
 
 /* ===== 圆环头像卡：成员卡（MemberCard）与总选名次卡（ElectionRankCard）共用 =====
- * 无实底卡片皮肤：透明底，悬浮时才浮出「强调色柔光卡」；头像带主题色渐变环与
- * 顶部高光，悬浮时头像放大并亮起旋转流光环。强调色由卡片根节点内联注入
- * --avatar-accent（成员页是队色，总选页前三名是奖牌色）；头像尺寸走
- * --avatar-size（默认 92px，总选页网格注入 112px）。 */
+ * 队色立体圆环 + 悬停微放与柔和彩色光晕，保留偶像卡片的精致感。 */
 
 .card-item {
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 10px 7px 8px;
+  padding: 12px 8px 10px;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
   background: transparent;
   transition:
-    background-color 0.22s ease,
-    border-color 0.22s ease,
-    box-shadow 0.22s ease,
-    transform 0.22s ease;
+    background-color 0.18s var(--ease-out),
+    border-color 0.18s var(--ease-out),
+    box-shadow 0.18s var(--ease-out),
+    transform 0.18s var(--ease-out);
 
   &:hover {
-    transform: translateY(-3px);
-    border-color: color-mix(in srgb, var(--avatar-accent, var(--brand-primary)) 45%, transparent);
-    background: var(--el-bg-color);
-    box-shadow:
-      0 6px 16px -6px color-mix(in srgb, var(--avatar-accent, var(--brand-primary)) 45%, transparent),
-      var(--shadow-sm);
+    border-color: color-mix(in srgb, var(--avatar-accent, var(--brand-primary)) 22%, transparent);
+    background: rgba(255, 255, 255, 0.86);
+    box-shadow: var(--shadow-sm);
+    transform: translateY(-2px);
   }
 }
 
-/* 头像槽：不参与伸缩；缩放作用在内层 .avatar-wrap 上 */
+/* 头像槽：不参与伸缩 */
 .avatar-slot {
   position: relative;
   flex: none;
 }
 
-/* 头像圆形容器：渐变光环 + 顶部高光 */
+/* 头像圆形容器：队色光环 + 温和悬浮放大 */
 .avatar-wrap {
   position: relative;
   width: var(--avatar-size, 92px);
   aspect-ratio: 1;
   border-radius: 50%;
   padding: 3px;
-  background: radial-gradient(circle at 30% 20%, #fff, rgba(255, 255, 255, 0));
-  transition: transform 0.25s ease;
-  transform-origin: center;
+  border: 2px solid color-mix(in srgb, var(--avatar-accent, var(--el-border-color)) 78%, transparent);
+  background: var(--el-bg-color);
+  box-shadow: 0 4px 14px -6px color-mix(in srgb, var(--avatar-accent, var(--brand-primary)) 45%, transparent);
+  transition:
+    border-color 0.18s var(--ease-out),
+    box-shadow 0.18s var(--ease-out),
+    transform 0.2s var(--ease-out);
 
   .card-item:hover & {
-    transform: scale(1.08);
-  }
-
-  &::before {
-    /* 主题色渐变光环（跟随卡片强调色；无强调色时回退为蓝紫渐变） */
-    content: '';
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    padding: 2px;
-    background: linear-gradient(
-      135deg,
-      var(--avatar-accent, #4f6ef7),
-      var(--avatar-accent, #a94ff7) 60%,
-      var(--avatar-accent, #50c8ff)
-    );
-    -webkit-mask:
-      linear-gradient(#000 0 0) content-box,
-      linear-gradient(#000 0 0);
-    mask:
-      linear-gradient(#000 0 0) content-box,
-      linear-gradient(#000 0 0);
-    -webkit-mask-composite: xor;
-    mask-composite: exclude;
-    opacity: 0.85;
-  }
-
-  &::after {
-    /* 顶部高光：营造玻璃质感 */
-    content: '';
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    background: linear-gradient(160deg, rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0) 45%);
-    pointer-events: none;
+    border-color: var(--avatar-accent, var(--brand-primary));
+    box-shadow: 0 8px 20px -6px color-mix(in srgb, var(--avatar-accent, var(--brand-primary)) 58%, transparent);
+    transform: scale(1.03);
   }
 
   /* 圆形头像本身 */
@@ -694,138 +704,87 @@ body {
   }
 }
 
-/* 悬浮流光环：锥形渐变沿环转动，只靠 opacity 淡入淡出，避免动 background（不可过渡） */
+/* 保留占位类避免旧选择器报错，不再渲染流光动画 */
 .avatar-flow {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  border-radius: inherit;
-  padding: 2px;
-  background: conic-gradient(
-    from 0deg,
-    transparent 0%,
-    var(--avatar-accent, #4f6ef7) 16%,
-    transparent 38%,
-    var(--avatar-accent, #a94ff7) 62%,
-    transparent 86%
-  );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.25s ease;
-
-  .card-item:hover & {
-    opacity: 1;
-    animation: spin 2.4s linear infinite;
-  }
+  display: none;
 }
 
 /* 名次徽章：吊在头像右下角（总选名次卡与领奖台共用）。默认中性色，
- * 加 is-medal 并注入 --medal 后转金银铜渐变 */
+ * 加 is-medal 并注入 --medal 后转实色金银铜 */
 .rank-badge {
   position: absolute;
-  right: -3px;
-  bottom: 1px;
+  right: -2px;
+  bottom: 0;
   z-index: 2;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 24px;
-  height: 24px;
-  padding: 0 7px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border: 2px solid var(--el-bg-color);
   border-radius: var(--radius-pill);
-  font-size: 13px;
-  font-weight: 800;
+  font-size: 12px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: var(--el-text-color-regular);
-  background: var(--el-bg-color);
-  box-shadow:
-    0 0 0 2px var(--el-bg-color),
-    0 2px 6px -2px rgb(0 0 0 / 0.25);
+  color: var(--el-text-color-primary);
+  background: var(--el-fill-color-light);
 
   &.is-medal {
-    color: color-mix(in srgb, var(--medal) 25%, #000);
-    background: linear-gradient(160deg, color-mix(in srgb, var(--medal) 78%, #fff), var(--medal));
-    box-shadow:
-      0 0 0 2px var(--el-bg-color),
-      0 2px 6px -1px color-mix(in srgb, var(--medal) 55%, transparent);
+    color: #fff;
+    background: var(--medal);
   }
 }
 
-/* 头像加载失败兜底：姓氏占位，色随注入的 --gc / --gc-ink（字号由各组件按头像大小覆盖） */
+/* 头像加载失败兜底：姓氏占位，色随注入的 --gc / --gc-ink */
 .avatar-fallback {
   display: flex;
   align-items: center;
   justify-content: center;
   width: 100%;
   height: 100%;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--gc-ink, var(--el-text-color-secondary));
-  background: color-mix(in srgb, var(--gc, var(--brand-primary)) 14%, transparent);
+  background: color-mix(in srgb, var(--gc, var(--brand-primary)) 12%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .card-item,
-  .avatar-wrap,
-  .avatar-flow {
+  .avatar-wrap {
     transition: none;
-  }
-
-  .card-item:hover {
-    transform: none;
-  }
-
-  .avatar-flow {
-    animation: none;
   }
 }
 
-/* ===== 药丸徽章底座：.album-tag / .team-badge 共用的外观骨架 =====
- * 两类徽章同一套视觉语言（药丸形 + 11px 白字），仅底色配方与 display 不同，
- * 骨架在此只写一份；display 由各自补充（album-tag 默认 inline，team-badge 居中 inline-flex） */
+/* ===== 标签徽章底座：.album-tag / .team-badge 共用的外观骨架 ===== */
 .album-tag,
 .team-badge {
   flex: none;
   padding: 1px 8px;
   border-radius: var(--radius-pill);
   font-size: 11px;
-  line-height: 1.6;
+  font-weight: 500;
+  line-height: 1.5;
   color: #fff;
 }
 
-/* 专辑类型徽章：专辑网格卡片与专辑详情卡片共用。EP 玫粉 / 专辑 品牌紫 / 单曲 青绿，
- * 未知 tag 走中性灰兜底（语义色见本文件的 --color-* 变量） */
+/* 专辑类型徽章：渐变小徽章 */
 .album-tag {
-  background: linear-gradient(135deg, #909399, color-mix(in srgb, #909399 70%, #fff));
-  box-shadow: 0 3px 8px -3px rgba(144, 147, 153, 0.55);
+  background: linear-gradient(135deg, #94a3b8, #64748b);
 
   &.album-tag--ep {
-    background: linear-gradient(135deg, var(--color-lives), #ff8fb0);
-    box-shadow: 0 3px 8px -3px color-mix(in srgb, var(--color-lives) 55%, transparent);
+    background: linear-gradient(135deg, #fb7185, var(--color-lives));
   }
 
   &.album-tag--zj {
     background: var(--gradient-brand);
-    box-shadow: 0 3px 8px -3px color-mix(in srgb, var(--brand-primary) 55%, transparent);
   }
 
   &.album-tag--sg {
-    /* 亮端由语义色白化派生 */
-    background: linear-gradient(135deg, var(--color-downloads), color-mix(in srgb, var(--color-downloads) 70%, #fff));
-    box-shadow: 0 3px 8px -3px color-mix(in srgb, var(--color-downloads) 55%, transparent);
+    background: linear-gradient(135deg, #34d399, var(--color-downloads));
   }
 }
 
-/* 未读数字角标：红色胶囊 + 白字，单位数占 16px 方块、两位数自动撑宽。
- * 只描述外观与排版，落点由使用处决定（房间列表贴头像角、频道页签跟在文字后）。
- * 房间列表与频道页签共用，避免同页出现两种规格的未读标记 */
+/* 未读数字角标：红色胶囊 + 白字，等宽数字 */
 .unread-badge {
   display: inline-flex;
   align-items: center;
@@ -835,7 +794,7 @@ body {
   padding: 0 4px;
   border-radius: var(--radius-pill);
   font-size: 10px;
-  font-weight: 700;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
   color: #fff;
@@ -874,27 +833,16 @@ body {
   }
 }
 
-/* 黑胶唱片：同心圆纹 + 品牌色环境反光 + 玻璃高光。尺寸与落点由调用方给 */
+/* 黑胶唱片：同心圆纹，克制哑光 */
 .vinyl {
   position: absolute;
   z-index: 0;
   border-radius: 50%;
-  background:
-    radial-gradient(circle at 50% 50%, rgba(var(--brand-rgb), 0.18) 0 26%, transparent 27%),
-    repeating-radial-gradient(circle at 50% 50%, #191920 0 2px, #23232c 2px 3px);
+  background: repeating-radial-gradient(circle at 50% 50%, #18181b 0 2px, #242428 2px 3px);
   box-shadow:
-    0 8px 16px -6px rgba(var(--shadow-rgb), 0.4),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-  transition: transform 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
-
-  /* 玻璃高光 */
-  &::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    border-radius: 50%;
-    background: linear-gradient(135deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0) 45%);
-  }
+    0 6px 14px -4px rgba(0, 0, 0, 0.28),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  transition: transform 0.24s var(--ease-out);
 }
 
 /* 唱片中心盘标：用封面图充当，默认自旋（@keyframes spin 见本文件）。
@@ -978,7 +926,7 @@ body {
   width: min(92vw, 660px);
 }
 
-/* 卡面：左右怎么分栏由调用方定（成员卡是上立绘下操作条，专辑卡是左专辑栏右曲目） */
+/* 卡面：左右怎么分栏由调用方定 */
 .detail-card {
   --accent: var(--brand-primary);
 
@@ -986,14 +934,13 @@ body {
   display: flex;
   height: 100%;
   overflow: hidden;
+  border: 1px solid var(--el-border-color-lighter);
   border-radius: var(--radius-card);
   background: var(--el-bg-color);
-  box-shadow:
-    0 28px 70px -18px color-mix(in srgb, var(--accent) 42%, transparent),
-    var(--shadow-lg);
+  box-shadow: var(--shadow-lg);
 }
 
-/* 关闭钮：浮在卡面右上角，悬停转 90° 并转成危险色 */
+/* 关闭钮：浮在卡面右上角，无旋转 */
 .detail-close {
   position: absolute;
   top: fluid(10px, 12px);
@@ -1002,24 +949,21 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: fluid(26px, 28px);
-  height: fluid(26px, 28px);
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: none;
-  border-radius: 50%;
+  border-radius: var(--radius-sm);
   color: var(--detail-close-ink, #fff);
-  background: var(--detail-close-bg, rgba(20, 18, 32, 0.42));
-  backdrop-filter: blur(6px);
+  background: var(--detail-close-bg, rgba(17, 18, 20, 0.56));
   cursor: pointer;
   transition:
-    background-color 0.2s ease,
-    color 0.2s ease,
-    transform 0.25s ease;
+    background-color 0.15s var(--ease-out),
+    color 0.15s var(--ease-out);
 
   &:hover {
     background: var(--el-color-danger);
     color: #fff;
-    transform: rotate(90deg);
   }
 }
 
@@ -1115,8 +1059,8 @@ body {
 /* 左栏标题与计数行；限行等差异由各卡覆写（scoped 规则特异度更高） */
 .detail-side-title {
   margin: 0;
-  font-size: 19px;
-  font-weight: 700;
+  font-size: 18px;
+  font-weight: 600;
   color: var(--el-text-color-primary);
 }
 
@@ -1198,46 +1142,22 @@ body {
   white-space: nowrap;
 }
 
-/* ===== 确认弹窗共用（ElMessageBox） =====
- * 全项目的 ElMessageBox 二次确认都走这一套：蒙版直接复用 .detail-card-overlay，
- * 圆角 / 投影 / 标题药丸沿用卡片与 .section-title 的配方。用法：
- *   ElMessageBox.confirm(message, title, {
- *     customClass: 'app-confirm',
- *     modalClass: 'detail-card-overlay',
- *   })
- * 主题色由 --confirm-accent 注入，缺省品牌紫：图标徽章、标题药丸、顶部氛围光都跟着它走 */
+/* ===== 确认弹窗共用（ElMessageBox） ===== */
 .el-message-box.app-confirm {
   --confirm-accent: var(--brand-primary);
 
   max-width: 420px;
   padding: 0;
+  border: 1px solid var(--el-border-color-lighter);
   border-radius: var(--radius-card);
-  box-shadow:
-    0 28px 64px -20px color-mix(in srgb, var(--confirm-accent) 40%, transparent),
-    var(--shadow-lg);
+  box-shadow: var(--shadow-lg);
   overflow: hidden;
 
-  /* 顶部氛围光：卡面不靠描边分层，靠这层主题色光晕拉开层次 */
-  &::before {
-    content: '';
-    position: absolute;
-    inset: 0 0 auto;
-    height: 96px;
-    background: radial-gradient(
-      120% 100% at 15% 0%,
-      color-mix(in srgb, var(--confirm-accent) 14%, transparent),
-      transparent 72%
-    );
-    pointer-events: none;
-  }
-
-  /* 右侧留出关闭钮的位置 */
   .el-message-box__header {
     position: relative;
-    padding: 22px 48px 0 24px;
+    padding: 20px 48px 0 24px;
   }
 
-  /* 标题前的主题色药丸：与 .section-title 同一造型 */
   .el-message-box__title {
     display: flex;
     align-items: center;
@@ -1250,41 +1170,36 @@ body {
     &::before {
       content: '';
       flex: none;
-      width: 3px;
+      width: 2px;
       height: 14px;
-      border-radius: var(--radius-pill);
-      background: linear-gradient(180deg, color-mix(in srgb, var(--confirm-accent) 60%, #fff), var(--confirm-accent));
-      box-shadow: 0 0 8px color-mix(in srgb, var(--confirm-accent) 35%, transparent);
+      border-radius: 1px;
+      background: var(--confirm-accent);
     }
   }
 
-  /* 关闭钮：圆形，悬停转 90° 并转危险色（与详情卡片的关闭钮同一手感） */
   .el-message-box__headerbtn {
-    top: 18px;
-    right: 18px;
+    top: 16px;
+    right: 16px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 26px;
-    height: 26px;
+    width: 28px;
+    height: 28px;
     padding: 0;
-    border-radius: 50%;
+    border-radius: var(--radius-sm);
     font-size: 14px;
-    transition:
-      background-color 0.2s ease,
-      transform 0.25s ease;
+    transition: background-color 0.15s var(--ease-out);
 
     .el-message-box__close {
       color: var(--el-text-color-secondary);
-      transition: color 0.2s ease;
+      transition: color 0.15s var(--ease-out);
     }
 
     &:hover {
-      background: var(--el-fill-color);
-      transform: rotate(90deg);
+      background: var(--el-fill-color-light);
 
       .el-message-box__close {
-        color: var(--el-color-danger);
+        color: var(--el-text-color-primary);
       }
     }
   }
@@ -1388,30 +1303,32 @@ body {
   }
 }
 
-/* ===== 主题色渐变图标磁贴（设置行 / 下载中心等共用） =====
- * 深色底白字款：颜色由 --tile-color 注入，尺寸/圆角/图标字号按需覆写 */
+/* ===== 图标磁贴（设置行 / 下载中心等共用） ===== */
 .icon-tile {
   flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 13px;
-  color: #fff;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--tile-color) 72%, #fff), var(--tile-color));
-  box-shadow: 0 6px 16px -6px color-mix(in srgb, var(--tile-color) 65%, transparent);
+  border-radius: var(--radius-sm);
+  color: var(--tile-color, var(--brand-primary));
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--tile-color, var(--brand-primary)) 16%, #fff),
+    color-mix(in srgb, var(--tile-color, var(--brand-primary)) 8%, #fff)
+  );
+  border: 1px solid color-mix(in srgb, var(--tile-color, var(--brand-primary)) 22%, transparent);
+  box-shadow: 0 3px 10px -4px color-mix(in srgb, var(--tile-color, var(--brand-primary)) 36%, transparent);
 }
 
-/* ===== 队伍徽章（直播/回放卡片、成员卡片、成员详情、公演卡片共用） =====
- * 药丸骨架与 .album-tag 共用上面的底座，底色配方自持；
- * 队伍主题色由 --tb-color 注入，缺省时中性灰 */
+/* ===== 队伍徽章（直播/回放卡片、成员卡片、成员详情、公演卡片共用） ===== */
 .team-badge {
-  --tb-color: #909399;
+  --tb-color: #71717a;
 
   display: inline-flex;
   justify-content: center;
   align-items: center;
-  background: linear-gradient(135deg, var(--tb-color), color-mix(in srgb, var(--tb-color) 65%, #fff));
-  box-shadow: 0 3px 8px -3px color-mix(in srgb, var(--tb-color) 55%, transparent);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--tb-color) 74%, #fff), var(--tb-color));
+  box-shadow: 0 2px 6px -2px color-mix(in srgb, var(--tb-color) 50%, transparent);
 }
 
 /* ===== 通用工具类 ===== */
@@ -1656,8 +1573,8 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--brand-secondary);
-  font-weight: 600;
+  color: var(--brand-primary-light);
+  font-weight: 500;
 }
 
 /* 正文可压缩可换行：名字拿不下的宽度由正文让出，长弹幕靠换行而非截断姓名收场 */
@@ -1666,13 +1583,9 @@ body {
   overflow-wrap: break-word;
 }
 
-/* 悬浮圆形操作按钮（录制 / 下载）：与 RotationControls 胶囊同一套视觉语言。
- * 底色两层：背景色是固定深色底、背景图是白纱叠加层（同 .rotate-btn）——
- * 直接换底色会让半透明白压到视频画面上泛白。
- * is-active = 任务进行中：--ab-active-bg 实底色、--ab-pulse 呼吸光圈 */
+/* 悬浮圆形操作按钮（录制 / 下载）：与 RotationControls 胶囊同一套视觉语言 */
 .action-btn {
-  --ab-active-bg: rgba(255, 255, 255, 0.18);
-  --ab-pulse: rgba(255, 255, 255, 0.45);
+  --ab-active-bg: var(--brand-primary);
   --ab-tint: transparent;
 
   width: var(--fp-btn);
@@ -1684,7 +1597,6 @@ body {
   justify-content: center;
   border: none;
   border-radius: 50%;
-  /* 图标是 1em：定字号即定图标边长 */
   font-size: var(--fp-icon);
   font-family: inherit;
   font-variant-numeric: tabular-nums;
@@ -1694,79 +1606,44 @@ body {
   box-shadow: inset 0 0 0 1px var(--player-glass-ring);
   cursor: pointer;
   transition:
-    --ab-tint 0.2s ease,
-    color 0.2s ease,
-    transform 0.1s ease;
+    --ab-tint 0.15s var(--ease-out),
+    background-color 0.15s var(--ease-out),
+    color 0.15s var(--ease-out),
+    transform 0.12s var(--ease-out);
 
-  /* 与 .rotate-btn:hover 同值：12% 白叠加在同一个深色底上 */
   &:hover {
     --ab-tint: var(--player-glass-hover);
   }
 
   &:active {
-    transform: scale(0.92);
+    transform: scale(0.95);
   }
 
-  /* 任务进行中：常亮实色底 + 呼吸光圈，切回播放器也能一眼看出状态。
-     只换 background-color，白纱层保留；图标随光圈同周期闪烁 */
+  /* 任务进行中：实色高亮 + 外环，去除无意义闪烁 */
   &.is-active {
     color: #fff;
     background-color: var(--ab-active-bg);
-    animation: action-pulse 1.4s ease-in-out infinite;
-
-    /* 图标呼吸闪烁：与 action-pulse 同为 1.4s ease-in-out，同步启停 */
-    .media-icon {
-      animation: icon-blink 1.4s ease-in-out infinite;
-    }
-  }
-}
-
-@keyframes action-pulse {
-  0%,
-  100% {
-    box-shadow:
-      inset 0 0 0 1px rgba(255, 255, 255, 0.16),
-      0 0 0 0 var(--ab-pulse);
-  }
-
-  50% {
-    box-shadow:
-      inset 0 0 0 1px rgba(255, 255, 255, 0.16),
-      0 0 0 7px transparent;
-  }
-}
-
-/* 进行中图标的同步闪烁：50% 处最淡，与光圈扩散到最大的时刻一致 */
-@keyframes icon-blink {
-  0%,
-  100% {
-    opacity: 1;
-  }
-
-  50% {
-    opacity: 0.4;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
   }
 }
 
 .action-btn--record {
-  --ab-active-bg: #ff5c7a;
-  --ab-pulse: rgba(255, 92, 122, 0.55);
+  --ab-active-bg: var(--color-lives);
 
-  color: #ff8fa3;
+  color: #fda4af;
 
   &:hover {
-    color: #ff5c7a;
+    color: #fff;
   }
 }
 
 .action-btn--download {
-  --ab-active-bg: #34c07c;
-  --ab-pulse: rgba(52, 192, 124, 0.45);
+  --ab-active-bg: var(--color-downloads);
 
-  color: #7dd8a4;
+  color: #86efac;
 
   &:hover {
-    color: #34c07c;
+    color: #fff;
   }
 }
 
@@ -1835,12 +1712,10 @@ body {
   min-width: 360px;
   max-width: min(440px, calc(100vw - 40px));
   padding: 14px 16px;
-  border: 1px solid color-mix(in srgb, var(--brand-primary) 28%, var(--el-border-color-lighter));
+  border: 1px solid var(--el-border-color-lighter);
   border-left: 3px solid var(--brand-primary);
-  border-radius: 12px;
-  box-shadow:
-    var(--shadow-lg),
-    0 10px 26px -14px rgba(var(--brand-rgb), 0.5);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
   align-items: flex-start;
 
   .el-message__icon.el-message-icon--info {

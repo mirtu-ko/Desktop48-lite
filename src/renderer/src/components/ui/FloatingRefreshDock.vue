@@ -34,7 +34,6 @@ const displayLoading = useMinVisibleLoading(() => props.loading)
     <slot />
     <el-button
       circle
-      type="primary"
       :icon="Refresh"
       :loading="displayLoading"
       :title="title"
@@ -48,19 +47,18 @@ const displayLoading = useMinVisibleLoading(() => props.loading)
 
 .floating-dock {
   position: absolute;
-  right: 8px;
+  right: 12px;
   top: var(--float-top);
   z-index: 6;
   display: flex;
   align-items: center;
-  gap: fluid(8px, 12px);
+  gap: fluid(6px, 10px);
   max-width: calc(100% - 40px);
-  padding: fluid(3px, 4px);
+  padding: 4px;
   border-radius: var(--radius-pill);
   overflow-x: auto;
 
-  /* 并排组成页首工具行时不再自行定位；宽度随内容，贴哪一侧交给外层工具行决定
-   * （回放页把它与关注条一起推向右端，两者是同一件事的两个入口） */
+  /* 并排组成页首工具行时不再自行定位；宽度随内容，贴哪一侧交给外层工具行决定 */
   &.is-flow {
     position: static;
     flex: none;
@@ -68,10 +66,21 @@ const displayLoading = useMinVisibleLoading(() => props.loading)
   }
 }
 
-/* 圆钮 32 → 28 与同排 tab 栏（41 → 33）、关注条同步连续收，
- * 三者的「内距 + 内容」都是同一条曲线，工具行才不会在某个高度被最高项撑住 */
+/* 刷新圆钮在顶部磨砂胶囊内保持轻盈浅紫底 + 深紫图标，悬停亮起品牌渐变，避免右上角与左上角抢主视觉 */
 .floating-dock :deep(.el-button.is-circle) {
   width: fluid(28px, 32px);
   height: fluid(28px, 32px);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  border-color: transparent;
+  box-shadow: none;
+
+  &:not(.is-disabled):hover,
+  &:not(.is-disabled):focus-visible {
+    background: var(--gradient-brand);
+    border-color: transparent;
+    color: #fff;
+    box-shadow: 0 2px 8px -2px rgba(var(--brand-rgb), 0.34);
+  }
 }
 </style>

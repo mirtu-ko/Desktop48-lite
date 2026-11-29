@@ -1224,8 +1224,7 @@ onUnmounted(() => {
 
 .live-end__title {
   font-size: fp(16px, 20px);
-  font-weight: 700;
-  letter-spacing: 1px;
+  font-weight: 600;
 }
 
 .live-end__name {
@@ -1246,8 +1245,8 @@ onUnmounted(() => {
 }
 
 .live-end__stat {
-  padding: fp(3px, 5px) fp(10px, 16px);
-  border-radius: var(--radius-pill);
+  padding: fp(3px, 5px) fp(10px, 14px);
+  border-radius: var(--radius-xs);
   background: rgba(255, 255, 255, 0.1);
   font-size: var(--le-text);
   font-variant-numeric: tabular-nums;
@@ -1306,21 +1305,23 @@ onUnmounted(() => {
   color: #f7ba2a;
 }
 
-/* 关闭：品牌渐变胶囊；纯动作按钮，无状态语义 */
+/* 关闭：品牌渐变胶囊 */
 .live-end__close {
   margin-top: 4px;
-  padding: fp(5px, 8px) fp(17px, 26px);
+  padding: fp(6px, 9px) fp(18px, 26px);
   border: none;
   border-radius: var(--radius-pill);
   font-family: inherit;
   font-size: var(--le-text);
+  font-weight: 500;
   color: #fff;
-  background: linear-gradient(135deg, var(--brand-primary-light), var(--brand-primary));
+  background: var(--gradient-brand);
+  box-shadow: var(--shadow-glow);
   cursor: pointer;
 }
 
 .live-end__close:hover {
-  filter: brightness(1.12);
+  background: var(--gradient-brand-hover);
 }
 
 /* 加载失败卡复用结束卡外壳，只补一行原因说明 */
@@ -1397,15 +1398,15 @@ onUnmounted(() => {
   text-overflow: ellipsis;
 }
 
-/* 弹幕开关：开启时图标转品牌色（按钮尺寸 / hover 白纱见全局 .player-capsule__btn） */
+/* 弹幕开关：开启时图标转舞台玫粉 */
 .danmaku-toggle.is-on {
   color: var(--brand-secondary);
 }
 
 .danmaku-float-toggle {
-  color: var(--brand-secondary);
+  color: rgba(255, 255, 255, 0.72);
   &.is-on {
-    color: var(--brand-primary-light);
+    color: var(--brand-secondary);
   }
 }
 
@@ -1470,7 +1471,7 @@ onUnmounted(() => {
 }
 
 .rank-panel__index.is-top {
-  font-weight: 700;
+  font-weight: 600;
   color: #f7ba2a;
   opacity: 1;
 }
@@ -1510,19 +1511,19 @@ onUnmounted(() => {
   gap: var(--fp-gap);
 }
 
-/* 等级徽标：小胶囊；min-width 定宽让各行徽标纵向对齐 */
+/* 等级徽标 */
 .rank-panel__level {
   flex: none;
   min-width: 3.2em;
-  padding: 0 4px;
+  padding: 0 5px;
   box-sizing: border-box;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   font-size: var(--fp-font-sm);
   font-weight: 600;
   line-height: 1.5;
   text-align: center;
   color: #fff;
-  background: linear-gradient(135deg, var(--brand-primary-light), var(--brand-primary));
+  background: var(--gradient-brand);
 }
 
 /* 贡献值：金色数字列，定宽右对齐 + tabular-nums */
@@ -1543,13 +1544,12 @@ onUnmounted(() => {
   width: fp(7px, 10px);
   height: fp(7px, 10px);
   border-radius: 50%;
-  background: #f56c6c;
-  animation: live-pulse 1.2s ease-in-out infinite;
+  background: var(--color-lives);
+  animation: live-pulse 1.6s ease-in-out infinite;
 }
 
 .live-label {
   font-weight: 600;
-  letter-spacing: 0.5px;
 }
 
 .live-elapsed {
@@ -1561,11 +1561,12 @@ onUnmounted(() => {
   0%,
   100% {
     opacity: 1;
-    box-shadow: 0 0 0 0 rgba(245, 108, 108, 0.5);
+    box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.5);
   }
+
   50% {
-    opacity: 0.6;
-    box-shadow: 0 0 0 4px rgba(245, 108, 108, 0);
+    opacity: 0.72;
+    box-shadow: 0 0 0 4px rgba(244, 63, 94, 0);
   }
 }
 </style>

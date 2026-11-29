@@ -81,7 +81,7 @@ const summary = computed(() => {
         </span>
       </button>
 
-      <!-- 贺卡入口就在条幅里：仅今天有寿星时出现，固定为鎏金流光态 -->
+      <!-- 贺卡入口就在条幅里：仅今天有寿星时出现 -->
       <button
         v-if="todayList.length"
         class="bday__card"
@@ -89,7 +89,6 @@ const summary = computed(() => {
         title="打开今日寿星的生日贺卡"
         @click="emit('card')"
       >
-        <span class="bday__card-sweep" />
         <MediaIcon name="cake" :size="15" />
         <span>生日贺卡</span>
         <el-icon :size="12">
@@ -155,7 +154,7 @@ const summary = computed(() => {
 .bday.is-today {
   --bday-accent: var(--color-follow);
 
-  /* 今天有人生日：整条点亮，左上聚光 + 金色描边 */
+  /* 今天有人生日：温暖金粉柔光 */
   background:
     radial-gradient(420px 90px at 0% 0%, color-mix(in srgb, var(--color-follow) 22%, transparent), transparent 72%),
     color-mix(in srgb, var(--color-follow) 8%, var(--el-bg-color));
@@ -184,7 +183,7 @@ const summary = computed(() => {
   cursor: pointer;
 
   &:hover .bday__toggle {
-    color: var(--brand-primary-dark);
+    color: var(--brand-ink);
   }
 }
 
@@ -197,23 +196,8 @@ const summary = computed(() => {
   height: 34px;
   border-radius: 50%;
   color: #fff;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--bday-accent) 70%, #fff), var(--bday-accent));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--bday-accent) 68%, #fff), var(--bday-accent));
   box-shadow: 0 4px 12px -4px color-mix(in srgb, var(--bday-accent) 60%, transparent);
-}
-
-.bday.is-today .bday__cake {
-  animation: bday-bob 2.4s ease-in-out infinite;
-}
-
-@keyframes bday-bob {
-  0%,
-  100% {
-    transform: translateY(0) rotate(-4deg);
-  }
-
-  50% {
-    transform: translateY(-2px) rotate(4deg);
-  }
 }
 
 .bday__text {
@@ -254,56 +238,32 @@ const summary = computed(() => {
   }
 }
 
-/* 贺卡入口：只在今天有寿星时出现，固定为鎏金流光态 */
+/* 贺卡入口：只在今天有寿星时出现，香槟金粉渐层贺卡按钮 */
 .bday__card {
   position: relative;
   flex: none;
   display: inline-flex;
   gap: 6px;
   align-items: center;
-  padding: 7px 12px;
-  border: 1px solid transparent;
+  padding: 7px 13px;
+  border: 1px solid color-mix(in srgb, var(--color-follow) 36%, transparent);
   border-radius: var(--radius-pill);
-  overflow: hidden;
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   color: #3d2450;
   background: linear-gradient(120deg, #fff1c9, #ffc53d 62%, #ff9ec4);
-  box-shadow: 0 6px 18px -8px rgba(255, 180, 60, 0.9);
+  box-shadow: 0 3px 10px -4px color-mix(in srgb, var(--color-follow) 46%, transparent);
   cursor: pointer;
   transition:
-    transform 0.18s ease,
-    box-shadow 0.18s ease;
+    transform 0.18s var(--ease-out),
+    box-shadow 0.18s var(--ease-out);
 
   &:hover {
     transform: translateY(-1px);
     background: linear-gradient(120deg, #fff8e4, #ffd166 62%, #ffb1cd);
-    box-shadow: 0 6px 20px -8px rgba(255, 180, 60, 0.95);
-  }
-}
-
-.bday__card-sweep {
-  position: absolute;
-  top: -60%;
-  left: -45%;
-  width: 34%;
-  height: 220%;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
-  transform: rotate(18deg);
-  animation: bday-card-sweep 3.8s ease-in-out infinite;
-  pointer-events: none;
-}
-
-@keyframes bday-card-sweep {
-  0%,
-  55% {
-    left: -45%;
-  }
-
-  100% {
-    left: 135%;
+    box-shadow: 0 5px 14px -4px color-mix(in srgb, var(--color-follow) 55%, transparent);
   }
 }
 
@@ -368,7 +328,7 @@ const summary = computed(() => {
     background: color-mix(in srgb, var(--color-follow) 10%, var(--el-bg-color));
     box-shadow:
       inset 0 0 0 1px color-mix(in srgb, var(--color-follow) 52%, transparent),
-      0 0 12px -4px color-mix(in srgb, var(--color-follow) 65%, transparent);
+      0 0 12px -4px color-mix(in srgb, var(--color-follow) 60%, transparent);
   }
 
   /* 本月已过完：弱化，但仍留在墙上（这也是本月寿星） */
@@ -424,27 +384,22 @@ const summary = computed(() => {
 
 .bday-item__date {
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--el-text-color-regular);
   font-variant-numeric: tabular-nums;
 }
 
 .bday-item__countdown {
-  padding: 0 6px;
-  border-radius: var(--radius-pill);
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.7;
-  color: color-mix(in srgb, var(--bday-accent) 72%, #1c1a2e);
-  background: color-mix(in srgb, var(--bday-accent) 14%, transparent);
+  color: color-mix(in srgb, var(--bday-accent) 72%, #171717);
+  background: color-mix(in srgb, var(--bday-accent) 12%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .bday.is-today .bday__cake,
-  .bday__card-sweep {
-    animation: none;
-  }
-
   .bday__wall-wrap,
   .bday__arrow,
   .bday__card,
@@ -452,7 +407,6 @@ const summary = computed(() => {
     transition: none;
   }
 
-  .bday__card:hover,
   .bday-item:hover {
     transform: none;
   }

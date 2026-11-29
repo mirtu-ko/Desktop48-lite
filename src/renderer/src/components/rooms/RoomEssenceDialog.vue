@@ -198,7 +198,7 @@ const essenceImageMetas = computed(() =>
   box-shadow: 0 0 0 1px var(--el-border-color-extra-light);
 }
 
-/* 头像兜底：房间主题青渐变圆（与 Rooms 页头像兜底同配方，仅此一处使用故直接内联） */
+/* 头像兜底：房间主题青渐变圆 */
 .essence-avatar--fallback {
   display: flex;
   align-items: center;
@@ -236,13 +236,13 @@ const essenceImageMetas = computed(() =>
 .essence-owner {
   flex: none;
   height: 18px;
-  padding: 0 6px;
-  border-radius: var(--radius-pill);
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 18px;
   color: color-mix(in srgb, var(--color-rooms) 72%, #000);
-  background: color-mix(in srgb, var(--color-rooms) 14%, transparent);
+  background: color-mix(in srgb, var(--color-rooms) 12%, transparent);
 }
 
 .essence-time {

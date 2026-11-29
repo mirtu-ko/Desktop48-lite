@@ -93,26 +93,24 @@ withDefaults(defineProps<{
   inset: 0;
   border: 3px solid rgba(255, 255, 255, 0.14);
   border-top-color: var(--brand-primary);
-  box-shadow: 0 0 18px color-mix(in srgb, var(--brand-primary) 35%, transparent);
+  box-shadow: 0 0 16px rgba(var(--brand-rgb), 0.36);
   /* 旋转动画见全局 @keyframes spin */
-  animation: spin 1.1s linear infinite;
+  animation: spin 1s linear infinite;
 }
 
 .ring--inner {
   inset: 11px;
   border: 3px solid rgba(255, 255, 255, 0.12);
-  border-bottom-color: var(--brand-primary-light);
-  animation: spin 0.8s linear infinite reverse;
+  border-bottom-color: var(--brand-secondary);
+  animation: spin 0.78s linear infinite reverse;
 }
 
 .loading-text {
   display: flex;
   align-items: baseline;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 500;
-  letter-spacing: 1px;
-  color: rgba(255, 255, 255, 0.94);
-  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+  color: rgba(255, 255, 255, 0.92);
 }
 
 .loading-text__dots {
@@ -122,34 +120,12 @@ withDefaults(defineProps<{
 }
 
 .loading-text__dots span {
-  animation: player-loading-dot-bounce 1.2s ease-in-out infinite;
   color: var(--brand-primary-light);
-  font-weight: 700;
-}
-
-.loading-text__dots span:nth-child(2) {
-  animation-delay: 0.18s;
-}
-
-.loading-text__dots span:nth-child(3) {
-  animation-delay: 0.36s;
+  font-weight: 600;
 }
 
 .loading-hint {
   font-size: 12px;
-  letter-spacing: 0.5px;
   color: rgba(255, 255, 255, 0.55);
-}
-
-@keyframes player-loading-dot-bounce {
-  0%,
-  100% {
-    opacity: 0.2;
-    transform: translateY(0);
-  }
-  50% {
-    opacity: 1;
-    transform: translateY(-3px);
-  }
 }
 </style>

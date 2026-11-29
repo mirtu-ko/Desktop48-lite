@@ -79,7 +79,7 @@ async function onClear(): Promise<void> {
           :key="member.userId"
           closable
           :color="Tools.toHex(member.teamColor)"
-          effect="dark"
+          :style="{ '--tag-ink': Tools.readableInk(Tools.toHex(member.teamColor)) }"
           @close="emit('unblock', member.userId)"
         >
           {{ member.realName }}
@@ -99,15 +99,15 @@ async function onClear(): Promise<void> {
   gap: 6px;
 
   :deep(.el-tag) {
-    color: #fff !important;
-    border-color: rgba(255, 255, 255, 0.45) !important;
+    color: var(--tag-ink, #fff);
+    border-color: color-mix(in srgb, currentColor 22%, transparent);
 
     .el-tag__close {
-      color: #fff;
+      color: currentColor;
 
       &:hover {
-        color: #fff;
-        background: rgba(255, 255, 255, 0.3);
+        color: currentColor;
+        background: color-mix(in srgb, currentColor 18%, transparent);
       }
     }
   }

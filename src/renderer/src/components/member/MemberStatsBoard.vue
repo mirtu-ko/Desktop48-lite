@@ -336,7 +336,7 @@ function pickScope(key: string) {
   gap: 2px;
   padding: 2px;
   border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--el-text-color-primary) 8%, var(--el-bg-color));
+  background: color-mix(in srgb, var(--el-text-color-primary) 7%, var(--el-bg-color));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--el-text-color-primary) 6%, transparent);
 }
 
@@ -355,23 +355,20 @@ function pickScope(key: string) {
     background-color 0.18s ease,
     box-shadow 0.18s ease;
 
-  /* 悬浮时抬起成白片，与选中态的实心紫再区分一层 */
   &:hover {
-    color: var(--brand-primary-dark);
+    color: var(--brand-ink);
     background: var(--el-bg-color);
   }
 
   &.is-active {
-    color: #fff;
+    color: var(--brand-ink);
     font-weight: 600;
-    background: var(--gradient-brand);
-    box-shadow:
-      inset 0 0 0 1px rgba(255, 255, 255, 0.3),
-      var(--shadow-glow);
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(var(--shadow-rgb), 0.12);
   }
 }
 
-/* 范围药丸：选中用团体色实心填充；文字色按底色亮度计算。 */
+/* 范围药丸：选中用团体色实心填充 + 柔和同色光晕 */
 .scope-pill {
   --scope-accent: var(--brand-primary);
   --scope-ink: #fff;
@@ -386,8 +383,8 @@ function pickScope(key: string) {
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
-  color: color-mix(in srgb, var(--scope-accent) 52%, #24223a);
-  background: color-mix(in srgb, var(--scope-accent) 7%, var(--el-bg-color));
+  color: color-mix(in srgb, var(--scope-accent) 55%, #1f1b2e);
+  background: color-mix(in srgb, var(--scope-accent) 8%, var(--el-bg-color));
   cursor: pointer;
   transition:
     color 0.18s ease,
@@ -404,10 +401,9 @@ function pickScope(key: string) {
     border-color: var(--scope-accent);
     color: var(--scope-ink);
     background: var(--scope-accent);
-    /* 同色描边 + 外发光：把实心药丸从一排淡底药丸里「抬」出来 */
     box-shadow:
-      0 0 0 2px color-mix(in srgb, var(--scope-accent) 28%, transparent),
-      0 4px 12px -4px color-mix(in srgb, var(--scope-accent) 75%, transparent);
+      0 0 0 2px color-mix(in srgb, var(--scope-accent) 26%, transparent),
+      0 4px 12px -4px color-mix(in srgb, var(--scope-accent) 68%, transparent);
   }
 }
 
@@ -458,8 +454,8 @@ function pickScope(key: string) {
   align-items: center;
   gap: 10px;
   margin: 0;
-  font-size: 19px;
-  font-weight: 700;
+  font-size: 18px;
+  font-weight: 600;
   color: var(--el-text-color-primary);
 }
 
@@ -469,8 +465,8 @@ function pickScope(key: string) {
   font-size: 11px;
   font-weight: 600;
   line-height: 1.7;
-  color: color-mix(in srgb, var(--color-members) 62%, #24223a);
-  background: color-mix(in srgb, var(--color-members) 15%, var(--el-bg-color));
+  color: color-mix(in srgb, var(--color-members) 72%, #1f1b2e);
+  background: color-mix(in srgb, var(--color-members) 14%, var(--el-bg-color));
   font-variant-numeric: tabular-nums;
 }
 
@@ -491,7 +487,7 @@ function pickScope(key: string) {
   gap: 8px;
   margin: 0 0 10px;
   font-size: 15px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--el-text-color-primary);
 
   &::before {
@@ -514,7 +510,7 @@ function pickScope(key: string) {
   font-variant-numeric: tabular-nums;
 }
 
-/* ===== 概览磁贴 ===== */
+/* ===== 概览磁贴：淡彩底染 + 主题色数字，明快有活力 ===== */
 .ov-grid {
   display: grid;
   gap: 10px;
@@ -527,8 +523,8 @@ function pickScope(key: string) {
 
   padding: 12px 14px;
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--tile-accent) 7%, var(--el-bg-color));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tile-accent) 16%, transparent);
+  background: color-mix(in srgb, var(--tile-accent) 8%, var(--el-bg-color));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tile-accent) 18%, transparent);
 }
 
 .ov-tile__value {
@@ -537,9 +533,9 @@ function pickScope(key: string) {
   gap: 3px;
   margin: 0;
   font-size: 24px;
-  font-weight: 800;
+  font-weight: 600;
   line-height: 1.1;
-  color: color-mix(in srgb, var(--tile-accent) 72%, #1c1a2e);
+  color: color-mix(in srgb, var(--tile-accent) 75%, #1f1b2e);
   font-variant-numeric: tabular-nums;
 }
 
@@ -591,9 +587,8 @@ function pickScope(key: string) {
     flex: none;
     width: 3px;
     height: 13px;
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-xs);
     background: var(--sec-accent);
-    box-shadow: 0 0 8px color-mix(in srgb, var(--sec-accent) 45%, transparent);
   }
 }
 
@@ -642,14 +637,13 @@ function pickScope(key: string) {
   flex: none;
   width: 18px;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   text-align: center;
   color: var(--el-text-color-placeholder);
   font-variant-numeric: tabular-nums;
 
   &.is-top {
     color: var(--color-follow);
-    text-shadow: 0 0 8px color-mix(in srgb, var(--color-follow) 50%, transparent);
   }
 }
 
@@ -683,7 +677,7 @@ function pickScope(key: string) {
 .height-row__value {
   flex: none;
   font-size: 13px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--el-text-color-regular);
   font-variant-numeric: tabular-nums;
 

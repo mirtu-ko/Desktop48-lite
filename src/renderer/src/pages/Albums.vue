@@ -254,11 +254,11 @@ onMounted(fetchAlbums)
   align-items: center;
   gap: 5px;
   height: fluid(28px, 32px);
-  padding: 0 12px;
-  border: 1px solid color-mix(in srgb, var(--brand-primary) 26%, transparent);
+  padding: 0 13px;
+  border: 1px solid color-mix(in srgb, var(--brand-primary) 28%, transparent);
   border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--brand-primary) 10%, var(--el-bg-color));
-  color: var(--brand-primary);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -266,17 +266,17 @@ onMounted(fetchAlbums)
   white-space: nowrap;
   cursor: pointer;
   transition:
-    background-color 0.2s ease,
-    border-color 0.2s ease,
-    color 0.2s ease,
-    box-shadow 0.2s ease,
-    transform 0.12s ease;
+    background 0.2s var(--ease-out),
+    border-color 0.2s var(--ease-out),
+    color 0.2s var(--ease-out),
+    box-shadow 0.2s var(--ease-out),
+    transform 0.14s var(--ease-out);
 
   &:hover:not(:disabled) {
     border-color: transparent;
     background: var(--gradient-brand);
     color: #fff;
-    box-shadow: var(--shadow-glow);
+    box-shadow: 0 3px 10px -3px rgba(var(--brand-rgb), 0.3);
   }
 
   &:active:not(:disabled) {
@@ -375,44 +375,45 @@ onMounted(fetchAlbums)
   flex-direction: column;
   gap: 6px;
   opacity: 0;
-  transform: translateY(-50%) translateX(8px);
+  transform: translateY(-50%) translateX(6px);
   transition:
-    opacity 0.2s ease,
-    transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+    opacity 0.18s ease,
+    transform 0.2s var(--ease-out);
 }
 
 .quick-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  border: 1px solid color-mix(in srgb, var(--el-border-color-lighter) 80%, transparent);
+  width: 28px;
+  height: 28px;
+  border: 1px solid rgba(255, 255, 255, 0.85);
   border-radius: 50%;
-  background: color-mix(in srgb, var(--el-bg-color) 85%, transparent);
+  background: rgba(255, 255, 255, 0.88);
   backdrop-filter: blur(8px);
   color: var(--el-text-color-regular);
   cursor: pointer;
   box-shadow: var(--shadow-sm);
   transition:
-    color 0.2s ease,
-    border-color 0.2s ease,
-    box-shadow 0.2s ease,
-    background 0.2s ease;
+    color 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.18s ease,
+    background 0.18s ease;
 
   .el-icon {
-    font-size: 15px;
+    font-size: 14px;
   }
 
   &:hover {
-    color: var(--brand-primary);
-    border-color: color-mix(in srgb, var(--brand-primary) 45%, transparent);
+    color: var(--brand-ink);
+    border-color: color-mix(in srgb, var(--brand-primary) 42%, transparent);
+    background: #fff;
     box-shadow: var(--shadow-glow);
   }
 
   /* 播放：品牌渐变实心圆 */
   &.quick-btn--play {
-    border: none;
+    border-color: transparent;
     background: var(--gradient-brand);
     color: #fff;
     box-shadow: var(--shadow-glow);
@@ -430,8 +431,8 @@ onMounted(fetchAlbums)
 
     &:hover {
       color: var(--el-text-color-regular);
-      border-color: color-mix(in srgb, var(--el-border-color-lighter) 80%, transparent);
-      box-shadow: var(--shadow-sm);
+      border-color: var(--el-border-color-light);
+      box-shadow: var(--shadow-xs);
     }
   }
 }

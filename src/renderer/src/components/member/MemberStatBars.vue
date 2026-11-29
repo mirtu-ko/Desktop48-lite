@@ -205,11 +205,11 @@ function percentOf(count: number): string {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: linear-gradient(90deg, color-mix(in srgb, var(--bar-accent) 55%, transparent), var(--bar-accent));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--bar-accent) 58%, transparent), var(--bar-accent));
   transform-origin: left center;
   /* 错峰生长：--i 由行内注入，封顶 12 免得长列表等太久 */
-  animation: bar-grow 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
-  animation-delay: calc(var(--i, 0) * 26ms);
+  animation: bar-grow 0.5s var(--ease-out) both;
+  animation-delay: calc(var(--i, 0) * 24ms);
 }
 
 @keyframes bar-grow {
@@ -224,7 +224,7 @@ function percentOf(count: number): string {
 
 .stat-bars__count {
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   text-align: right;
   color: var(--el-text-color-primary);
   font-variant-numeric: tabular-nums;

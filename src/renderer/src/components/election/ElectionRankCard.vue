@@ -166,7 +166,7 @@ const cardStyle = computed(() => {
   gap: 2px 5px;
 }
 
-/* 团体药丸：同色淡底 + 压深文字，任意团色都保持可读（不用 .team-badge 的白字实底） */
+/* 团体药丸：同色淡底 + 压深文字，任意团色都保持可读 */
 .group-chip {
   flex: none;
   padding: 0 7px;
@@ -181,6 +181,7 @@ const cardStyle = computed(() => {
 .rank-votes {
   font-size: 10px;
   line-height: 1.7;
+  font-variant-numeric: tabular-nums;
   color: var(--el-text-color-secondary);
   white-space: nowrap;
 }

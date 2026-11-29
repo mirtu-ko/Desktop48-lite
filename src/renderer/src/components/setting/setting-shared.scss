@@ -28,7 +28,6 @@
     margin: 0 0 -6px 4px;
     font-size: 12px;
     font-weight: 600;
-    letter-spacing: 0.04em;
     color: var(--el-text-color-secondary);
 
     &::before {
@@ -36,8 +35,8 @@
       flex: none;
       width: 3px;
       height: 12px;
-      border-radius: 2px;
-      background: linear-gradient(180deg, var(--brand-primary-light), var(--brand-primary));
+      border-radius: var(--radius-pill);
+      background: var(--gradient-brand);
     }
   }
 
@@ -84,23 +83,21 @@
     .row-version {
       margin-left: 6px;
       padding: 1px 7px;
-      border-radius: 999px;
+      border-radius: var(--radius-pill);
       font-size: 11px;
       font-weight: 500;
       font-variant-numeric: tabular-nums;
-      letter-spacing: 0.02em;
       color: var(--el-text-color-secondary);
-      background: color-mix(in srgb, var(--el-text-color-secondary) 12%, transparent);
+      background: var(--el-fill-color);
     }
 
-    /* 新版本徽标：标题右侧的告警色小药丸，进入设置页即可察觉有更新 */
+    /* 新版本徽标：标题右侧的告警色小胶囊 */
     .row-update-badge {
       margin-left: 6px;
       padding: 1px 7px;
-      border-radius: 999px;
+      border-radius: var(--radius-pill);
       font-size: 10px;
       font-weight: 600;
-      letter-spacing: 0.02em;
       color: #fff;
       background: var(--el-color-warning);
     }

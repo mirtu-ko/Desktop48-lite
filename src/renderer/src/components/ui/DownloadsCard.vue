@@ -136,7 +136,6 @@ function onVisibilityChange(value: boolean) {
                 v-if="task.status !== 'finished'"
                 type="primary"
                 size="small"
-                round
                 class="task-tag"
               >
                 <el-icon class="is-loading">
@@ -148,7 +147,6 @@ function onVisibilityChange(value: boolean) {
                 v-else
                 type="success"
                 size="small"
-                round
                 class="task-tag"
               >
                 <el-icon><Check /></el-icon>
@@ -160,7 +158,6 @@ function onVisibilityChange(value: boolean) {
                   v-if="task.status !== 'finished'"
                   type="danger"
                   size="small"
-                  round
                   @click="stopTaskByLiveId(activeGroup.kind, task.liveId)"
                 >
                   结束
@@ -169,14 +166,12 @@ function onVisibilityChange(value: boolean) {
                   <el-button
                     type="primary"
                     size="small"
-                    round
                     @click="openSaveDirectory(task)"
                   >
                     打开文件夹
                   </el-button>
                   <el-button
                     size="small"
-                    round
                     @click="removeTask(task, activeGroup.kind)"
                   >
                     移除
@@ -219,18 +214,18 @@ function onVisibilityChange(value: boolean) {
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(120% 70% at 0% 0%, color-mix(in srgb, var(--accent) 20%, transparent), transparent 70%),
+    radial-gradient(120% 70% at 0% 0%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 70%),
     linear-gradient(160deg, color-mix(in srgb, var(--accent) 8%, var(--el-bg-color)), var(--el-bg-color));
   pointer-events: none;
 }
 
 .hero-icon {
-  width: 84px;
-  height: 84px;
-  border-radius: 24px;
+  width: 76px;
+  height: 76px;
+  border-radius: 20px;
 
   .el-icon {
-    font-size: 38px;
+    font-size: 36px;
   }
 }
 
@@ -290,12 +285,13 @@ function onVisibilityChange(value: boolean) {
     justify-content: center;
     min-width: 20px;
     height: 20px;
-    padding: 0 7px;
-    border-radius: var(--radius-pill);
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
     font-size: 11px;
-    font-weight: 600;
-    background: color-mix(in srgb, var(--kind-color) 14%, transparent);
-    color: color-mix(in srgb, var(--kind-color) 62%, #24223a);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    background: color-mix(in srgb, var(--kind-color) 12%, transparent);
+    color: color-mix(in srgb, var(--kind-color) 65%, #171717);
   }
 }
 
@@ -352,33 +348,28 @@ function onVisibilityChange(value: boolean) {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 40px;
-    height: 40px;
-    border-radius: 12px;
-    background: linear-gradient(
-      135deg,
-      color-mix(in srgb, var(--accent) 18%, #fff),
-      color-mix(in srgb, var(--accent) 8%, #fff)
-    );
+    width: 38px;
+    height: 38px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--accent) 10%, var(--el-bg-color));
     border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
     color: var(--accent);
 
     .el-icon {
-      font-size: 19px;
+      font-size: 18px;
     }
 
-    /* 运行中：磁贴右上角呼吸圆点 */
+    /* 运行中：右上角状态圆点 */
     &.is-running::after {
       content: '';
       position: absolute;
-      top: -3px;
-      right: -3px;
-      width: 10px;
-      height: 10px;
+      top: -2px;
+      right: -2px;
+      width: 8px;
+      height: 8px;
       border-radius: 50%;
       background: var(--accent);
       border: 2px solid var(--el-bg-color);
-      animation: task-pulse 1.6s ease-in-out infinite;
     }
   }
 
@@ -418,17 +409,7 @@ function onVisibilityChange(value: boolean) {
   .task-actions {
     flex-shrink: 0;
     display: flex;
-  }
-}
-
-@keyframes task-pulse {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
-  }
-
-  50% {
-    box-shadow: 0 0 0 5px transparent;
+    gap: 6px;
   }
 }
 

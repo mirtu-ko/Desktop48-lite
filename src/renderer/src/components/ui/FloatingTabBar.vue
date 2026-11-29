@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Tools from '@renderer/utils/tools'
 import { computed, nextTick, ref, watch } from 'vue'
 
 export interface FloatingTabItem {
@@ -14,7 +15,7 @@ const props = withDefaults(defineProps<{
   active: string
   /**
    * 是否脱离文档流自行定位（默认 true = 左上角浮层）。
-   * 置 false 时改为「普通流内的胶囊」，用于与其它浮层并排组成一整条页首工具行。
+   * 置 false 时改为「普通流内的栏」，用于与其它浮层并排组成一整条页首工具行。
    */
   floating?: boolean
 }>(), {
@@ -23,7 +24,7 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{ change: [key: string], refresh: [] }>()
 
-/** 激活 tab 的主题渐变：有主题色用之，否则回退品牌渐变 */
+/** 激活 tab 的实色底与高对比文字色：去掉渐变与发光 */
 const activeColor = computed(
   () => props.tabs.find(tab => tab.key === props.active)?.color || '',
 )
@@ -34,11 +35,14 @@ function tabStyle(key: string) {
   if (!activeColor.value) {
     return {
       background: 'var(--gradient-brand)',
+      color: '#fff',
+      boxShadow: '0 2px 8px -2px rgba(var(--brand-rgb), 0.36)',
     }
   }
   return {
-    background: `linear-gradient(135deg, ${activeColor.value}, ${activeColor.value})`,
-    boxShadow: `0 4px 12px -4px color-mix(in srgb, ${activeColor.value} 80%, transparent)`,
+    background: `linear-gradient(135deg, color-mix(in srgb, ${activeColor.value} 78%, #fff), ${activeColor.value})`,
+    color: Tools.readableInk(activeColor.value),
+    boxShadow: `0 2px 8px -2px color-mix(in srgb, ${activeColor.value} 46%, transparent)`,
   }
 }
 
@@ -154,12 +158,12 @@ function dblClick(tab: FloatingTabItem) {
 .float-tab-bar {
   position: absolute;
   top: var(--float-top);
-  left: 6px;
+  left: 12px;
   z-index: 6;
   display: flex;
   align-items: center;
-  gap: fluid(3px, 4px);
-  padding: fluid(3px, 4px);
+  gap: 3px;
+  padding: 4px;
   border-radius: var(--radius-pill);
   max-width: 75%;
   overflow-x: auto;
@@ -184,7 +188,6 @@ function dblClick(tab: FloatingTabItem) {
 
     &:hover {
       background: transparent;
-      box-shadow: none;
     }
   }
 }
@@ -192,31 +195,27 @@ function dblClick(tab: FloatingTabItem) {
 .float-tab {
   display: inline-flex;
   align-items: center;
-  gap: fluid(5px, 6px);
+  gap: 6px;
   flex: none;
-  padding: fluid(7px, 9px) fluid(15px, 24px);
+  height: fluid(28px, 32px);
+  padding: 0 fluid(12px, 16px);
   border: none;
   border-radius: var(--radius-pill);
-  font-size: fluid(13px, 15px);
+  font-size: fluid(12.5px, 13.5px);
   font-weight: 500;
   line-height: 1;
-  color: var(--el-text-color-primary);
+  color: var(--el-text-color-secondary);
   background: transparent;
   cursor: pointer;
   user-select: none;
   transition:
-    background 0.2s ease,
-    color 0.2s ease,
-    box-shadow 0.2s ease;
+    background-color 0.16s var(--ease-out),
+    color 0.16s var(--ease-out),
+    box-shadow 0.16s var(--ease-out);
 
-  /* 悬浮片：品牌紫淡染 + 同色环。条压在白底上已接近全白、亮度没有余量，
-   * 暗底与亮底只能靠色相取可见度；淡染 20% 是上限，再深会压掉深底上的文字对比 */
   &:hover {
-    background: rgba(var(--brand-rgb), 0.2);
-    box-shadow:
-      0 0 0 1px rgba(var(--brand-rgb), 0.1),
-      0 0 8px rgba(var(--brand-rgb), 0.2);
-    color: var(--brand-primary-dark);
+    background: var(--brand-soft);
+    color: var(--brand-ink);
   }
 
   .tab-icon {
@@ -226,8 +225,6 @@ function dblClick(tab: FloatingTabItem) {
   &.is-active {
     color: #fff;
     font-weight: 600;
-    /* 激活态背景由内联主题渐变提供，见 tabStyle */
-    box-shadow: var(--shadow-glow);
   }
 }
 

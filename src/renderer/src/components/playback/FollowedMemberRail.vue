@@ -352,8 +352,8 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
   height: 100%;
   font-size: 12px;
   font-weight: 600;
-  color: color-mix(in srgb, var(--chip-color, var(--brand-primary)) 68%, #2b2440);
-  background: color-mix(in srgb, var(--chip-color, var(--brand-primary)) 14%, var(--el-bg-color));
+  color: color-mix(in srgb, var(--chip-color, var(--brand-primary)) 68%, #171717);
+  background: color-mix(in srgb, var(--chip-color, var(--brand-primary)) 12%, var(--el-bg-color));
 }
 
 /* 选中角标：压在头像右下角，金色小圆 + 白叉，落在头像块留白内不占额外宽度 */
@@ -372,32 +372,31 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
   box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--el-bg-color) 92%, transparent);
 }
 
-/* 折叠入口：与头像块同高的一半左右，虚线环表示「还有一批」 */
+/* 折叠入口：圆角胶囊与工具条统一 */
 .follow-toggle {
   flex: none;
   display: inline-flex;
   align-items: center;
   gap: 3px;
   height: 26px;
-  padding: 0 8px;
-  border: none;
+  padding: 0 9px;
+  border: 1px solid var(--el-border-color);
   border-radius: var(--radius-pill);
   font-family: inherit;
   font-size: 11px;
   line-height: 1;
   color: var(--el-text-color-secondary);
   background: transparent;
-  box-shadow: inset 0 0 0 1px var(--el-border-color);
   cursor: pointer;
   transition:
     color 0.16s ease,
     background-color 0.16s ease,
-    box-shadow 0.16s ease;
+    border-color 0.16s ease;
 
   &:hover {
     color: var(--el-text-color-primary);
     background: var(--el-fill-color-light);
-    box-shadow: inset 0 0 0 1px var(--el-border-color-dark);
+    border-color: var(--el-border-color-dark);
   }
 
   &.is-open {

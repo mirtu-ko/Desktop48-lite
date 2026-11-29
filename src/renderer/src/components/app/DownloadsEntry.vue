@@ -19,7 +19,9 @@ const runningCount = computed(
   <button
     type="button"
     class="downloads-entry"
+    :class="{ 'is-running': runningCount > 0 }"
     title="任务中心"
+    aria-label="任务中心"
     @click="emit('open')"
   >
     <el-icon><Download /></el-icon>
@@ -34,44 +36,53 @@ const runningCount = computed(
 .downloads-entry {
   position: fixed;
   right: 18px;
-  bottom: 26px;
+  bottom: 24px;
   z-index: 96;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   padding: 0;
-  border: none;
+  border: 1px solid rgba(255, 255, 255, 0.85);
   border-radius: 50%;
-  color: #fff;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--color-downloads) 82%, #000), var(--color-downloads));
-  box-shadow:
-    0 6px 16px -6px color-mix(in srgb, var(--color-downloads) 70%, transparent),
-    var(--shadow-sm);
+  color: color-mix(in srgb, var(--color-downloads) 72%, #1f1b2e);
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-sm);
   cursor: pointer;
-  animation: entry-pop 0.4s cubic-bezier(0.34, 1.56, 0.64, 1) backwards;
   transition:
-    transform 0.2s ease,
-    box-shadow 0.2s ease;
+    background 0.18s var(--ease-out),
+    border-color 0.18s var(--ease-out),
+    color 0.18s var(--ease-out),
+    box-shadow 0.18s var(--ease-out),
+    transform 0.16s var(--ease-out);
 
   .el-icon {
-    font-size: 21px;
+    font-size: 16px;
+  }
+
+  &.is-running {
+    border-color: color-mix(in srgb, var(--color-downloads) 40%, transparent);
+    background: color-mix(in srgb, var(--color-downloads) 12%, #fff);
+    color: var(--color-downloads);
+    box-shadow: 0 6px 16px -6px color-mix(in srgb, var(--color-downloads) 50%, transparent);
   }
 
   &:hover {
-    transform: translateY(-2px) scale(1.06);
-    box-shadow:
-      0 10px 24px -8px color-mix(in srgb, var(--color-downloads) 80%, transparent),
-      var(--shadow-md);
+    background: linear-gradient(135deg, #34d399, var(--color-downloads));
+    border-color: transparent;
+    color: #fff;
+    box-shadow: 0 6px 18px -6px color-mix(in srgb, var(--color-downloads) 58%, transparent);
+    transform: translateY(-2px);
   }
 
   &:active {
-    transform: scale(0.96);
+    transform: scale(0.95);
   }
 }
 
-/* 运行中任务角标：白环把它从绿色按钮上剥离出来 */
+/* 运行中任务角标：紧凑等宽数字胶囊 */
 .entry-badge {
   position: absolute;
   top: -4px;
@@ -79,28 +90,21 @@ const runningCount = computed(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 18px;
-  height: 18px;
+  min-width: 16px;
+  height: 16px;
   padding: 0 4px;
-  border: 2px solid #fff;
+  border: 1.5px solid #fff;
   border-radius: var(--radius-pill);
   font-size: 10px;
-  font-weight: 700;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   line-height: 1;
   color: #fff;
-  background: var(--el-color-danger);
-}
-
-@keyframes entry-pop {
-  from {
-    opacity: 0;
-    transform: translateY(10px) scale(0.8);
-  }
+  background: var(--color-downloads);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .downloads-entry {
-    animation: none;
     transition: none;
   }
 }

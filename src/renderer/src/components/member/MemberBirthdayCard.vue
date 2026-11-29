@@ -553,16 +553,10 @@ async function saveImage(): Promise<void> {
       @click.self="close"
     >
       <canvas ref="canvasRef" class="bday-overlay__canvas" />
-      <div class="bday-overlay__glow" />
 
       <div ref="popRef" class="bday-pop">
-        <span class="bday-pop__spark bday-pop__spark--a" />
-        <span class="bday-pop__spark bday-pop__spark--b" />
-        <span class="bday-pop__spark bday-pop__spark--c" />
-
         <header class="bday-pop__head">
           <div class="bday-pop__heading">
-            <span class="bday-pop__eyebrow">BIRTHDAY CARD · Desktop48 lite</span>
             <h3 class="bday-pop__title">
               今日寿星 · 生日贺卡
             </h3>
@@ -676,12 +670,11 @@ async function saveImage(): Promise<void> {
 </template>
 
 <style scoped lang="scss">
-/* 贺卡是独立暖金主题：圆角 / 药丸用全局 token，其余配色集中在此便于整套调整 */
 $bday-white: #fff;
 $bday-ink: #fff3dc;
 $bday-gold: #ffd166;
 
-/* ===== 半透明蒙层：不是全屏接管，透出后面的成员页 ===== */
+/* ===== 半透明蒙层 ===== */
 .bday-overlay {
   position: fixed;
   inset: 0;
@@ -691,8 +684,9 @@ $bday-gold: #ffd166;
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: rgba(14, 9, 30, 0.66);
-  animation: bday-overlay-in 0.24s ease both;
+  background: rgba(18, 12, 36, 0.68);
+  backdrop-filter: blur(6px);
+  animation: bday-overlay-in 0.22s ease both;
 }
 
 @keyframes bday-overlay-in {
@@ -705,8 +699,7 @@ $bday-gold: #ffd166;
   }
 }
 
-.bday-overlay__canvas,
-.bday-overlay__glow {
+.bday-overlay__canvas {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -714,11 +707,7 @@ $bday-gold: #ffd166;
   pointer-events: none;
 }
 
-.bday-overlay__glow {
-  background: radial-gradient(560px 460px at 50% 46%, rgba(255, 190, 110, 0.12), transparent 72%);
-}
-
-/* ===== 弹出卡片 ===== */
+/* ===== 弹出卡片：深丝绒紫夜 + 暖香槟金 ===== */
 .bday-pop {
   position: relative;
   width: min(452px, calc(100vw - 32px));
@@ -730,14 +719,14 @@ $bday-gold: #ffd166;
   border-radius: var(--radius-card);
   /* 圆角容器用 inset 描边：overflow 裁圆角时 border 会在四角留下缺口 */
   overflow: auto;
-  background: linear-gradient(165deg, rgba(46, 27, 76, 0.96), rgba(28, 17, 50, 0.97));
+  background: linear-gradient(165deg, rgba(48, 28, 80, 0.96), rgba(28, 17, 50, 0.97));
   box-shadow:
-    0 34px 90px -28px rgba(6, 3, 18, 0.9),
-    inset 0 0 0 1px rgba(255, 214, 148, 0.32);
-  animation: bday-pop-in 0.24s ease both;
+    0 28px 72px -22px rgba(8, 4, 24, 0.88),
+    inset 0 0 0 1px rgba(255, 214, 148, 0.34);
+  animation: bday-pop-in 0.22s ease both;
 }
 
-/* 整卡只淡入，内容元素各自错峰上浮；带 key 的内容重放不会晃整张卡 */
+/* 整卡只淡入，内容元素各自错峰上浮 */
 @keyframes bday-pop-in {
   from {
     opacity: 0;
@@ -751,7 +740,7 @@ $bday-gold: #ffd166;
 @keyframes bday-content-in {
   from {
     opacity: 0;
-    transform: translateY(12px);
+    transform: translateY(8px);
   }
 
   to {
@@ -766,78 +755,37 @@ $bday-gold: #ffd166;
 .bday-dots,
 .bday-pop__actions,
 .bday-pop__tip {
-  animation: bday-content-in 0.42s cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  animation: bday-content-in 0.32s var(--ease-out) both;
 }
 
 .bday-pop__head {
-  animation-delay: 0.06s;
+  animation-delay: 0.04s;
 }
 
 .bday-pop__stage {
-  animation-delay: 0.12s;
+  animation-delay: 0.08s;
 }
 
 .bday-pop__tools {
-  animation-delay: 0.18s;
+  animation-delay: 0.12s;
 }
 
 .bday-dots {
-  animation-delay: 0.22s;
+  animation-delay: 0.15s;
 }
 
 .bday-pop__actions {
-  animation-delay: 0.26s;
+  animation-delay: 0.18s;
 }
 
 .bday-pop__tip {
-  animation-delay: 0.3s;
-}
-
-.bday-pop__spark {
-  position: absolute;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: #ffe0a0;
-  box-shadow: 0 0 12px 3px rgba(255, 208, 130, 0.6);
-  pointer-events: none;
-  animation: bday-twinkle 2.4s ease-in-out infinite;
-
-  &--a {
-    top: 20px;
-    right: 74px;
-  }
-
-  &--b {
-    bottom: 96px;
-    left: 14px;
-    animation-delay: 0.8s;
-  }
-
-  &--c {
-    bottom: 42px;
-    right: 20px;
-    animation-delay: 1.6s;
-  }
-}
-
-@keyframes bday-twinkle {
-  0%,
-  100% {
-    opacity: 0.18;
-    transform: scale(0.7);
-  }
-
-  50% {
-    opacity: 1;
-    transform: scale(1.3);
-  }
+  animation-delay: 0.21s;
 }
 
 .bday-pop__head {
   flex: none;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
@@ -845,21 +793,14 @@ $bday-gold: #ffd166;
 .bday-pop__heading {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-}
-
-.bday-pop__eyebrow {
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.2em;
-  color: rgba(255, 214, 148, 0.7);
+  gap: 2px;
 }
 
 .bday-pop__title {
   margin: 0;
   font-size: 16px;
-  font-weight: 700;
-  color: #fff4d9;
+  font-weight: 600;
+  color: $bday-ink;
 }
 
 .bday-pop__close {
@@ -867,17 +808,17 @@ $bday-gold: #ffd166;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border: 1px solid rgba($bday-white, 0.18);
-  border-radius: 50%;
-  color: $bday-white;
-  background: rgba($bday-white, 0.08);
+  width: 28px;
+  height: 28px;
+  border: 1px solid rgba($bday-white, 0.14);
+  border-radius: var(--radius-sm);
+  color: $bday-ink;
+  background: rgba($bday-white, 0.06);
   cursor: pointer;
-  transition: background-color 0.18s ease;
+  transition: background-color 0.16s ease;
 
   &:hover {
-    background: rgba($bday-white, 0.2);
+    background: rgba($bday-white, 0.16);
   }
 }
 
@@ -1039,7 +980,7 @@ $bday-gold: #ffd166;
   color: $bday-ink;
   background: rgba($bday-white, 0.08);
   cursor: pointer;
-  transition: background-color 0.18s ease;
+  transition: background-color 0.16s ease;
 
   &:hover {
     background: rgba($bday-white, 0.2);
@@ -1049,26 +990,27 @@ $bday-gold: #ffd166;
 .bday-dots {
   flex: none;
   display: flex;
-  gap: 7px;
+  gap: 6px;
   align-items: center;
   flex-wrap: wrap;
   justify-content: center;
 }
 
 .bday-dots__item {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   padding: 0;
   border: none;
   border-radius: 50%;
   background: rgba($bday-white, 0.28);
   cursor: pointer;
   transition:
-    transform 0.18s ease,
-    background-color 0.18s ease;
+    width 0.16s ease,
+    background-color 0.16s ease;
 
   &.is-active {
-    transform: scale(1.7);
+    width: 16px;
+    border-radius: var(--radius-xs);
     background: $bday-gold;
   }
 }
@@ -1086,7 +1028,7 @@ $bday-gold: #ffd166;
   display: inline-flex;
   gap: 6px;
   align-items: center;
-  padding: 8px 13px;
+  padding: 8px 14px;
   border: 1px solid rgba($bday-white, 0.2);
   border-radius: var(--radius-pill);
   font-family: inherit;
@@ -1095,12 +1037,12 @@ $bday-gold: #ffd166;
   background: rgba($bday-white, 0.09);
   cursor: pointer;
   transition:
-    transform 0.18s ease,
+    transform 0.18s var(--ease-out),
     background-color 0.18s ease,
     box-shadow 0.18s ease;
 
   &:hover:not(:disabled) {
-    transform: translateY(-2px);
+    transform: translateY(-1px);
     background: rgba($bday-white, 0.18);
   }
 
@@ -1111,10 +1053,10 @@ $bday-gold: #ffd166;
 
   &.is-primary {
     border-color: transparent;
-    font-weight: 700;
+    font-weight: 600;
     color: #3d2450;
     background: linear-gradient(135deg, #fff1c9, #ffc53d 70%, #ff9ec4);
-    box-shadow: 0 8px 20px -8px rgba(255, 197, 61, 0.9);
+    box-shadow: 0 8px 20px -8px rgba(255, 197, 61, 0.85);
 
     &:hover:not(:disabled) {
       background: linear-gradient(135deg, #fff8e4, $bday-gold 70%, #ffb1cd);
@@ -1126,8 +1068,8 @@ $bday-gold: #ffd166;
   flex: none;
   margin: 0;
   text-align: center;
-  font-size: 10px;
-  color: rgba(255, 240, 220, 0.42);
+  font-size: 11px;
+  color: rgba($bday-white, 0.45);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1140,8 +1082,7 @@ $bday-gold: #ffd166;
   .bday-pop__actions,
   .bday-pop__tip,
   .bday-card__loading,
-  .bday-card__loading-star,
-  .bday-pop__spark {
+  .bday-card__loading-star {
     animation: none;
   }
 
@@ -1152,10 +1093,6 @@ $bday-gold: #ffd166;
   .bday-actions__item,
   .bday-dots__item {
     transition: none;
-  }
-
-  .bday-actions__item:hover:not(:disabled) {
-    transform: none;
   }
 }
 </style>

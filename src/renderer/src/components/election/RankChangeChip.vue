@@ -45,7 +45,7 @@ const title = computed(() => {
   padding: 0 6px;
   border-radius: var(--radius-pill);
   font-size: 10px;
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.7;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

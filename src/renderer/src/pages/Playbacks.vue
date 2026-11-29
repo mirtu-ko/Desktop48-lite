@@ -390,8 +390,8 @@ watch(selectedFilter, () => {
 .page-toolbar {
   position: absolute;
   top: var(--float-top);
-  left: 6px;
-  right: 8px;
+  left: 12px;
+  right: 12px;
   z-index: 6;
   display: flex;
   align-items: center;
@@ -430,23 +430,23 @@ watch(selectedFilter, () => {
   --el-component-size: #{fluid(28px, 32px)};
 }
 
-/* 筛选控件：圆角化、弱化生硬边框，与胶囊标签呼应 */
+/* 筛选控件：胶囊外框与同排浮动条统一 */
 :deep(.el-select__wrapper),
 :deep(.el-cascader .el-input__wrapper) {
-  border-radius: var(--radius-lg);
-  background-color: color-mix(in srgb, var(--el-bg-color) 72%, transparent);
-  box-shadow: 0 0 0 1px var(--el-border-color) inset;
+  border-radius: var(--radius-pill);
+  background-color: color-mix(in srgb, var(--el-bg-color) 88%, transparent);
+  box-shadow: 0 0 0 1px var(--el-border-color-light) inset;
   transition:
-    box-shadow 0.2s ease,
-    background-color 0.2s ease;
+    box-shadow 0.16s ease,
+    background-color 0.16s ease;
 
   &:hover {
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--el-color-primary) 55%, transparent) inset;
+    box-shadow: 0 0 0 1px rgba(var(--brand-rgb), 0.35) inset;
   }
 
   &.is-focused,
   &.is-focus {
-    box-shadow: 0 0 0 1.5px var(--el-color-primary) inset;
+    box-shadow: 0 0 0 1px var(--el-color-primary) inset;
   }
 }
 

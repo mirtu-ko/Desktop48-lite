@@ -345,7 +345,7 @@ function onVisibilityChange(visible: boolean) {
   border-bottom: 1px solid var(--el-border-color-lighter);
   background: radial-gradient(
     360px 140px at 0% 0%,
-    color-mix(in srgb, var(--color-elections) 12%, transparent),
+    color-mix(in srgb, var(--color-elections) 13%, transparent),
     transparent 72%
   );
 }
@@ -376,7 +376,7 @@ function onVisibilityChange(visible: boolean) {
   gap: 8px;
   margin: 0;
   font-size: 20px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--el-text-color-primary);
 }
 
@@ -401,7 +401,8 @@ function onVisibilityChange(visible: boolean) {
   color: var(--el-text-color-secondary);
 
   b {
-    font-weight: 700;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
     color: var(--el-text-color-primary);
   }
 
@@ -484,7 +485,7 @@ function onVisibilityChange(visible: boolean) {
 
   text {
     font-size: 10px;
-    font-weight: 700;
+    font-weight: 600;
     fill: var(--el-text-color-primary);
   }
 
@@ -536,7 +537,8 @@ function onVisibilityChange(visible: boolean) {
 
   b {
     font-size: 14px;
-    font-weight: 700;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
     color: var(--el-text-color-primary);
   }
 
@@ -559,7 +561,7 @@ function onVisibilityChange(visible: boolean) {
 
 .row-rank {
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: color-mix(in srgb, var(--medal, var(--el-text-color-primary)) 70%, #000);
 }
@@ -571,13 +573,13 @@ function onVisibilityChange(visible: boolean) {
 }
 
 .row-newcomer {
-  padding: 0 6px;
-  border-radius: var(--radius-pill);
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.7;
-  color: color-mix(in srgb, var(--brand-primary) 75%, #000);
-  background: color-mix(in srgb, var(--brand-primary) 13%, transparent);
+  color: var(--brand-ink);
+  background: var(--brand-soft);
 }
 
 .row-votes {

@@ -509,7 +509,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped lang="scss">
-/* 左下角浮动播放条：与底部 Dock 同层的磨砂玻璃质感 */
+/* 左下角浮动播放条：与底部 Dock 同层的中性卡片表层 */
 .float-audio {
   position: fixed;
   left: 14px;
@@ -519,17 +519,14 @@ onUnmounted(() => {
 
 /* ===== 队列面板 ===== */
 .audio-panel {
-  --glass-fill: color-mix(in srgb, var(--el-bg-color) 90%, transparent);
+  --glass-fill: rgba(255, 255, 255, 0.96);
   position: absolute;
   left: 0;
-  bottom: calc(100% + 10px);
+  bottom: calc(100% + 8px);
   width: min(340px, calc(100vw - 28px));
-  border: 1px solid color-mix(in srgb, var(--brand-primary) 20%, var(--el-border-color-lighter));
-  border-radius: var(--radius-lg);
-  box-shadow:
-    0 14px 36px -10px rgba(var(--brand-rgb), 0.26),
-    var(--shadow-lg),
-    var(--glass-lip);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
   overflow: hidden;
 }
 
@@ -538,7 +535,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   padding: 10px 12px 8px;
-  border-bottom: 1px solid color-mix(in srgb, var(--el-border-color-lighter) 70%, transparent);
+  border-bottom: 1px solid var(--el-border-color-extra-light);
 
   .panel-title {
     font-size: 13px;
@@ -549,6 +546,7 @@ onUnmounted(() => {
   .panel-count {
     flex: 1;
     font-size: 12px;
+    font-variant-numeric: tabular-nums;
     color: var(--el-text-color-placeholder);
   }
 }
@@ -563,13 +561,13 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 7px 8px;
+  padding: 6px 8px;
   border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: background-color 0.15s ease;
+  transition: background-color 0.15s var(--ease-out);
 
   &:hover {
-    background: color-mix(in srgb, var(--brand-primary) 7%, transparent);
+    background: var(--el-fill-color-light);
 
     .row-remove {
       opacity: 1;
@@ -577,15 +575,14 @@ onUnmounted(() => {
   }
 
   &.is-current {
-    background: color-mix(in srgb, var(--brand-primary) 10%, transparent);
+    background: var(--brand-soft);
 
     .row-name {
-      color: var(--brand-primary);
-      font-weight: 600;
+      color: var(--brand-ink);
+      font-weight: 500;
     }
   }
 
-  /* 失效曲目：置灰不可播 */
   &.is-broken {
     opacity: 0.45;
     cursor: not-allowed;
@@ -605,19 +602,17 @@ onUnmounted(() => {
   flex: none;
   width: 32px;
   height: 32px;
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
   object-fit: cover;
-  box-shadow: var(--shadow-xs);
 }
 
-/* 破图占位：与 img 同尺寸的图标底座 */
 .row-cover-ph {
   display: flex;
   align-items: center;
   justify-content: center;
   width: 100%;
   height: 100%;
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
   background: var(--el-fill-color);
   color: var(--el-text-color-secondary);
 }
@@ -643,15 +638,15 @@ onUnmounted(() => {
   display: inline-flex;
   padding: 4px;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--el-text-color-placeholder);
   cursor: pointer;
   opacity: 0;
   transition:
-    opacity 0.15s ease,
-    color 0.15s ease,
-    background-color 0.15s ease;
+    opacity 0.15s var(--ease-out),
+    color 0.15s var(--ease-out),
+    background-color 0.15s var(--ease-out);
 
   &:hover {
     background: color-mix(in srgb, var(--el-color-danger) 10%, transparent);
@@ -666,36 +661,31 @@ onUnmounted(() => {
 }
 
 .audio-orb {
-  --glass-fill: color-mix(in srgb, var(--el-bg-color) 90%, transparent);
+  --glass-fill: rgba(255, 255, 255, 0.96);
   position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 50px;
-  height: 50px;
+  width: 48px;
+  height: 48px;
   padding: 0;
-  border: none;
+  border: 1px solid var(--el-border-color-lighter);
   border-radius: 50%;
-  box-shadow:
-    0 10px 26px -6px rgba(var(--brand-rgb), 0.34),
-    0 4px 10px -2px rgba(var(--shadow-rgb), 0.16),
-    var(--glass-lip);
+  box-shadow: var(--shadow-md);
   cursor: pointer;
-  transition:
-    transform 0.2s ease,
-    box-shadow 0.25s ease;
+  transition: transform 0.15s var(--ease-out);
 
-  /* 外圈实时进度环：品牌紫→玫瑰粉渐变 */
   &::before {
     content: '';
     position: absolute;
-    inset: 0;
+    inset: -1px;
     border-radius: 50%;
-    padding: 2.5px;
+    padding: 2px;
     background: conic-gradient(
       var(--brand-primary) 0deg,
-      var(--brand-secondary) var(--orb-progress, 0deg),
-      rgba(var(--brand-rgb), 0.16) var(--orb-progress, 0deg)
+      var(--brand-secondary) calc(var(--orb-progress, 0deg) * 0.6),
+      var(--brand-primary) var(--orb-progress, 0deg),
+      transparent var(--orb-progress, 0deg)
     );
     -webkit-mask:
       linear-gradient(#000 0 0) content-box,
@@ -708,57 +698,48 @@ onUnmounted(() => {
     pointer-events: none;
   }
 
-  &.is-playing {
-    animation: audio-orb-pulse 2.2s ease-in-out infinite;
-  }
-
   &:hover {
-    transform: translateY(-2px) scale(1.04);
+    transform: translateY(-1px);
   }
 
   &:active {
-    transform: scale(0.96);
+    transform: scale(0.97);
   }
 }
 
 /* ===== 迷你播放条 ===== */
 .audio-bar {
-  --glass-fill: color-mix(in srgb, var(--el-bg-color) 88%, transparent);
+  --glass-fill: rgba(255, 255, 255, 0.88);
   position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
-  width: 320px;
-  padding: 7px 8px 7px 10px;
-  border: 1px solid color-mix(in srgb, var(--brand-primary) 26%, var(--el-border-color-lighter));
-  border-radius: var(--radius-pill);
-  background:
-    radial-gradient(110% 160% at 0% 50%, rgba(var(--brand-rgb), 0.15), transparent 56%),
-    radial-gradient(90% 150% at 100% 50%, rgba(255, 143, 184, 0.1), transparent 52%), var(--glass-sheen),
-    var(--glass-fill);
+  width: 316px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: var(--radius-lg);
+  background: var(--glass-fill);
+  backdrop-filter: blur(18px) saturate(165%);
   box-shadow:
-    0 12px 30px -8px rgba(var(--brand-rgb), 0.3),
-    0 4px 12px -2px rgba(var(--shadow-rgb), 0.16),
-    var(--glass-lip);
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    var(--shadow-md);
   transition:
-    border-color 0.25s ease,
-    box-shadow 0.25s ease;
+    border-color 0.2s var(--ease-out),
+    box-shadow 0.2s var(--ease-out);
 
   &.is-playing {
-    border-color: color-mix(in srgb, var(--brand-primary) 44%, transparent);
+    border-color: color-mix(in srgb, var(--brand-primary) 32%, transparent);
     box-shadow:
-      0 14px 34px -8px rgba(var(--brand-rgb), 0.4),
-      0 4px 14px -2px rgba(var(--shadow-rgb), 0.18),
-      0 0 0 1px rgba(var(--brand-rgb), 0.1),
-      var(--glass-lip);
+      inset 0 1px 0 rgba(255, 255, 255, 0.9),
+      0 8px 24px -8px rgba(var(--brand-rgb), 0.26);
   }
 }
 
-/* 右上角悬浮关闭徽章：默认隐藏不占空间，hover 播放条或黑胶球时浮出 */
+/* 右上角悬浮关闭徽章 */
 .bar-close {
   position: absolute;
   top: -7px;
-  right: -5px;
+  right: -7px;
   z-index: 3;
   display: inline-flex;
   align-items: center;
@@ -770,17 +751,15 @@ onUnmounted(() => {
   border-radius: 50%;
   background: var(--el-bg-color);
   color: var(--el-text-color-secondary);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-xs);
   cursor: pointer;
   opacity: 0;
   pointer-events: none;
-  transform: scale(0.8);
   transition:
-    opacity 0.16s ease,
-    transform 0.2s ease,
-    background-color 0.16s ease,
-    border-color 0.16s ease,
-    color 0.16s ease;
+    opacity 0.15s var(--ease-out),
+    background-color 0.15s var(--ease-out),
+    border-color 0.15s var(--ease-out),
+    color 0.15s var(--ease-out);
 
   .audio-bar:hover &,
   .audio-bar:focus-within &,
@@ -788,14 +767,12 @@ onUnmounted(() => {
   .audio-orb-wrap:focus-within & {
     opacity: 1;
     pointer-events: auto;
-    transform: scale(1);
   }
 
   &:hover {
     border-color: var(--el-color-danger);
     background: var(--el-color-danger);
     color: #fff;
-    transform: scale(1.06) rotate(90deg);
   }
 }
 
@@ -804,16 +781,14 @@ onUnmounted(() => {
   right: -4px;
 }
 
-/* 顶部细进度条：支持点击与按住拖拽，悬停展示圆点与时间预览。
- * 线浮在胶囊顶边（y≈0），该高度圆弧肩部内缩约 20px，
- * 左右端收到 22px 起止，避免越过上下圆弧 */
+/* 顶部细进度条 */
 .bar-progress {
   position: absolute;
   top: -5px;
-  left: 22px;
-  right: 22px;
+  left: 12px;
+  right: 12px;
   height: 10px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-xs);
   cursor: pointer;
   touch-action: none;
 
@@ -821,7 +796,6 @@ onUnmounted(() => {
     cursor: default;
   }
 
-  /* 可点击热区，视觉上只显示 2px，悬停/拖拽时增粗到 4px */
   &::before {
     content: '';
     position: absolute;
@@ -830,10 +804,10 @@ onUnmounted(() => {
     top: 4px;
     height: 2px;
     border-radius: inherit;
-    background: color-mix(in srgb, var(--el-border-color) 60%, transparent);
+    background: var(--el-border-color);
     transition:
-      top 0.15s ease,
-      height 0.15s ease;
+      top 0.15s var(--ease-out),
+      height 0.15s var(--ease-out);
   }
 
   &:not(.is-disabled):hover::before,
@@ -848,28 +822,16 @@ onUnmounted(() => {
   height: 2px;
   margin-top: 4px;
   border-radius: inherit;
-  background: linear-gradient(90deg, var(--brand-primary), var(--brand-secondary));
-  box-shadow: 0 0 8px -1px rgba(var(--brand-rgb), 0.65);
+  background: var(--gradient-brand);
   transition:
-    height 0.15s ease,
-    margin-top 0.15s ease;
+    height 0.15s var(--ease-out),
+    margin-top 0.15s var(--ease-out);
   pointer-events: none;
-  overflow: hidden;
-
-  /* 播放中进度条柔和流光 */
-  &.is-playing::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
-    animation: audio-bar-shimmer 2.4s linear infinite;
-  }
 
   .bar-progress:not(.is-disabled):hover &,
   .bar-progress.is-dragging & {
     height: 4px;
     margin-top: 3px;
-    overflow: visible;
   }
 }
 
@@ -877,18 +839,17 @@ onUnmounted(() => {
   position: absolute;
   right: 0;
   top: 50%;
-  width: 9px;
-  height: 9px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
-  background: var(--brand-primary);
-  box-shadow:
-    0 0 0 2px #fff,
-    0 1px 4px rgba(var(--brand-rgb), 0.55);
+  background: var(--brand-secondary);
+  border: 2px solid #fff;
+  box-shadow: var(--shadow-glow);
   transform: translate(50%, -50%) scale(0);
   opacity: 0;
   transition:
-    transform 0.15s ease,
-    opacity 0.15s ease;
+    transform 0.15s var(--ease-out),
+    opacity 0.15s var(--ease-out);
 
   .bar-progress:not(.is-disabled):hover &,
   .bar-progress.is-dragging & {
@@ -901,10 +862,10 @@ onUnmounted(() => {
   position: absolute;
   bottom: calc(100% + 4px);
   padding: 2px 6px;
-  border-radius: var(--radius-pill);
-  background: rgba(15, 17, 26, 0.82);
+  border-radius: var(--radius-xs);
+  background: #171717;
   color: #fff;
-  font-size: 10px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   line-height: 1.4;
   white-space: nowrap;
@@ -912,61 +873,37 @@ onUnmounted(() => {
   pointer-events: none;
 }
 
-/* 小黑胶：纹理由类样式绘制，外圈反光与封面盘标同步旋转，播放时亮起呼吸光环 */
+/* 小黑胶：纹理真实，播放时旋转（暂停即停） */
 .bar-vinyl {
   position: relative;
   flex: none;
   width: 36px;
   height: 36px;
   border-radius: 50%;
-  background: repeating-radial-gradient(circle at 50% 50%, #191920 0 1.5px, #23232c 1.5px 2.5px);
+  background: repeating-radial-gradient(circle at 50% 50%, #18181b 0 1.5px, #27272a 1.5px 2.5px);
   box-shadow:
-    var(--shadow-sm),
+    var(--shadow-xs),
     inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   cursor: pointer;
 
-  /* 黑胶盘面高光反光：随盘标同步旋转，播放时肉眼可见整张黑胶在转 */
-  &::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    border-radius: 50%;
-    background: conic-gradient(
-      from 20deg,
-      transparent 0deg 55deg,
-      rgba(255, 255, 255, 0.22) 80deg,
-      transparent 115deg 235deg,
-      rgba(255, 255, 255, 0.14) 260deg,
-      transparent 295deg 360deg
-    );
-    animation: spin 8s linear infinite;
-    animation-play-state: paused;
-    pointer-events: none;
-  }
-
-  /* 封面盘标层：播放时旋转 */
   &::after {
     content: '';
     position: absolute;
     left: 50%;
     top: 50%;
-    width: 18px;
-    height: 18px;
-    margin: -9px 0 0 -9px;
+    width: 16px;
+    height: 16px;
+    margin: -8px 0 0 -8px;
     border-radius: 50%;
     background-image: var(--cover);
     background-size: cover;
     background-position: center;
     box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25);
-    /* 旋转动画见全局 @keyframes spin */
     animation: spin 8s linear infinite;
     animation-play-state: paused;
   }
 
   &.is-playing {
-    animation: audio-vinyl-pulse 2.2s ease-in-out infinite;
-
-    &::before,
     &::after {
       animation-play-state: running;
     }
@@ -980,13 +917,13 @@ onUnmounted(() => {
   padding: 3px 6px;
   border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: background-color 0.16s ease;
+  transition: background-color 0.15s var(--ease-out);
 
   &:hover {
-    background: color-mix(in srgb, var(--brand-primary) 8%, transparent);
+    background: var(--el-fill-color-light);
 
     .bar-name {
-      color: var(--brand-primary);
+      color: var(--brand-ink);
     }
   }
 }
@@ -1007,9 +944,9 @@ onUnmounted(() => {
   flex: 1;
   min-width: 0;
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--el-text-color-primary);
-  transition: color 0.16s ease;
+  transition: color 0.15s var(--ease-out);
 }
 
 .bar-sub-row {
@@ -1037,7 +974,7 @@ onUnmounted(() => {
 .bar-actions {
   display: flex;
   align-items: center;
-  gap: 1px;
+  gap: 2px;
   flex: none;
 }
 
@@ -1048,22 +985,22 @@ onUnmounted(() => {
   width: 26px;
   height: 26px;
   border: none;
-  border-radius: 50%;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--el-text-color-regular);
   cursor: pointer;
   transition:
-    background-color 0.2s ease,
-    color 0.2s ease,
-    transform 0.2s ease;
+    background-color 0.15s var(--ease-out),
+    color 0.15s var(--ease-out),
+    transform 0.12s var(--ease-out);
 
   &:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--brand-primary) 12%, transparent);
-    color: var(--brand-primary);
+    background: var(--el-fill-color-light);
+    color: var(--el-text-color-primary);
   }
 
   &:active:not(:disabled) {
-    transform: scale(0.92);
+    transform: scale(0.95);
   }
 
   &:disabled {
@@ -1071,35 +1008,36 @@ onUnmounted(() => {
     cursor: not-allowed;
   }
 
-  /* 主播放键：品牌渐变实心圆 */
+  /* 主播放键：品牌紫粉渐变 */
   &.ctrl-main {
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     margin: 0 2px;
+    border-radius: 50%;
     background: var(--gradient-brand);
     color: #fff;
     box-shadow: var(--shadow-glow);
 
     &:hover:not(:disabled) {
       color: #fff;
-      background: linear-gradient(135deg, var(--brand-primary-dark), var(--brand-primary));
+      background: var(--gradient-brand-hover);
     }
   }
 
   &.is-active {
-    color: var(--brand-primary);
-    background: color-mix(in srgb, var(--brand-primary) 12%, transparent);
+    color: var(--brand-ink);
+    background: var(--brand-soft);
   }
 }
 
-/* 音量：锚住喇叭钮，向上浮出浅色磨砂竖向滑块，交互与 MiniControls 一致 */
+/* 音量：锚住喇叭钮，向上浮出竖向滑块 */
 .bar-volume {
   position: relative;
   flex: none;
 }
 
 .bar-volume-panel {
-  --glass-fill: color-mix(in srgb, var(--el-bg-color) 92%, transparent);
+  --glass-fill: rgba(255, 255, 255, 0.96);
   position: absolute;
   bottom: calc(100% + 8px);
   left: 50%;
@@ -1107,12 +1045,9 @@ onUnmounted(() => {
   display: flex;
   justify-content: center;
   padding: 8px 6px;
-  border: 1px solid color-mix(in srgb, var(--brand-primary) 22%, var(--el-border-color-lighter));
-  border-radius: var(--radius-pill);
-  box-shadow:
-    0 10px 24px -8px rgba(var(--brand-rgb), 0.28),
-    var(--shadow-md),
-    var(--glass-lip);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-md);
   z-index: 4;
 }
 
@@ -1126,8 +1061,8 @@ onUnmounted(() => {
 }
 
 .bar-volume-slider {
-  --vol-track: 5px;
-  --vol-thumb: 14px;
+  --vol-track: 4px;
+  --vol-thumb: 12px;
   width: 100%;
   height: 100%;
   margin: 0;
@@ -1144,9 +1079,9 @@ onUnmounted(() => {
     border-radius: 999px;
     background: linear-gradient(
       to top,
-      var(--brand-secondary),
-      var(--brand-primary) var(--fill, 0%),
-      color-mix(in srgb, var(--el-border-color) 60%, transparent) var(--fill, 0%)
+      var(--brand-primary),
+      var(--brand-secondary) var(--fill, 0%),
+      var(--el-border-color) var(--fill, 0%)
     );
   }
 
@@ -1158,13 +1093,13 @@ onUnmounted(() => {
     border-radius: 50%;
     border: 2px solid #fff;
     background: var(--brand-primary);
-    box-shadow: 0 1px 4px rgba(var(--brand-rgb), 0.5);
-    transition: transform 0.15s ease;
+    box-shadow: var(--shadow-xs);
+    transition: transform 0.15s var(--ease-out);
   }
 
   &:hover::-webkit-slider-thumb,
   &:active::-webkit-slider-thumb {
-    transform: scale(1.12);
+    transform: scale(1.1);
   }
 }
 
@@ -1174,8 +1109,8 @@ onUnmounted(() => {
   bottom: calc(100% + 10px);
   transform: translateX(-50%);
   padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  background: rgba(15, 17, 26, 0.82);
+  border-radius: var(--radius-xs);
+  background: #171717;
   color: #fff;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -1192,8 +1127,8 @@ onUnmounted(() => {
 .vol-hint-enter-active,
 .vol-hint-leave-active {
   transition:
-    opacity 0.16s ease,
-    transform 0.16s ease;
+    opacity 0.15s var(--ease-out),
+    transform 0.15s var(--ease-out);
 }
 
 .vol-hint-enter-from,
@@ -1205,59 +1140,13 @@ onUnmounted(() => {
 /* 窄窗口收窄播放条，避免与底部居中 AppDock 重叠 */
 @media (max-width: 1120px) {
   .audio-bar {
-    width: clamp(260px, 25vw, 292px);
+    width: clamp(256px, 24vw, 288px);
     gap: 6px;
   }
 }
 
-@keyframes audio-vinyl-pulse {
-  0%,
-  100% {
-    box-shadow:
-      var(--shadow-sm),
-      0 0 0 0 rgba(var(--brand-rgb), 0.42),
-      inset 0 0 0 1px rgba(255, 255, 255, 0.12);
-  }
-
-  50% {
-    box-shadow:
-      var(--shadow-sm),
-      0 0 0 6px rgba(var(--brand-rgb), 0),
-      inset 0 0 0 1px rgba(255, 255, 255, 0.16);
-  }
-}
-
-@keyframes audio-orb-pulse {
-  0%,
-  100% {
-    box-shadow:
-      0 10px 26px -6px rgba(var(--brand-rgb), 0.34),
-      0 0 0 0 rgba(var(--brand-rgb), 0.36),
-      var(--glass-lip);
-  }
-
-  50% {
-    box-shadow:
-      0 10px 26px -6px rgba(var(--brand-rgb), 0.34),
-      0 0 0 8px rgba(var(--brand-rgb), 0),
-      var(--glass-lip);
-  }
-}
-
-@keyframes audio-bar-shimmer {
-  from {
-    transform: translateX(-100%);
-  }
-
-  to {
-    transform: translateX(100%);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .bar-vinyl.is-playing,
-  .audio-orb.is-playing,
-  .bar-progress-fill.is-playing::after {
+  .bar-vinyl::after {
     animation: none;
   }
 }
@@ -1266,13 +1155,13 @@ onUnmounted(() => {
 .panel-pop-enter-active,
 .panel-pop-leave-active {
   transition:
-    opacity 0.2s ease,
-    transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+    opacity 0.18s var(--ease-out),
+    transform 0.18s var(--ease-out);
 }
 
 .panel-pop-enter-from,
 .panel-pop-leave-to {
   opacity: 0;
-  transform: translateY(10px) scale(0.96);
+  transform: translateY(6px);
 }
 </style>

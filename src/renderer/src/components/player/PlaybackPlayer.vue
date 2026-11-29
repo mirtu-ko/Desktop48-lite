@@ -735,7 +735,7 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
-/* 弹幕模式激活态：仅换图标颜色；按钮尺寸与 hover 白纱见全局 .player-capsule__btn */
+/* 弹幕模式激活态：舞台玫粉高亮 */
 .danmaku-mode-btn.is-active {
   color: var(--brand-secondary);
 }
@@ -915,8 +915,7 @@ onUnmounted(() => {
 
 .playback-error__title {
   font-size: 18px;
-  font-weight: 700;
-  letter-spacing: 1px;
+  font-weight: 600;
 }
 
 .playback-error__name {
@@ -949,19 +948,19 @@ onUnmounted(() => {
   border-radius: var(--radius-pill);
   font-family: inherit;
   font-size: var(--fp-font);
+  font-weight: 500;
   color: #fff;
   cursor: pointer;
-  transition:
-    filter 0.15s ease,
-    background-color 0.15s ease;
-
-  &:hover {
-    filter: brightness(1.12);
-  }
+  transition: background 0.15s ease;
 }
 
 .playback-error__btn--primary {
-  background: linear-gradient(135deg, var(--brand-primary-light), var(--brand-primary));
+  background: var(--gradient-brand);
+  box-shadow: var(--shadow-glow);
+
+  &:hover {
+    background: var(--gradient-brand-hover);
+  }
 }
 
 .playback-error__btn--secondary {

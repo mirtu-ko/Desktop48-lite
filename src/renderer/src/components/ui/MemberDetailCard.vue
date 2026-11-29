@@ -615,7 +615,7 @@ function openRoom() {
 .p-name {
   margin: 0;
   font-size: 20px;
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.3;
 }
 
@@ -627,7 +627,7 @@ function openRoom() {
   flex-wrap: wrap;
 }
 
-/* 今天生日徽章：立绘底部的鎏金药丸，与「已关注」的荣誉金同一套语言 */
+/* 今天生日徽章：立绘底部香槟金胶囊 */
 .bday-pill {
   display: inline-flex;
   align-items: center;
@@ -636,10 +636,10 @@ function openRoom() {
   padding: 0 10px;
   border-radius: var(--radius-pill);
   font-size: 12px;
-  font-weight: 700;
-  color: color-mix(in srgb, var(--color-follow) 35%, #000);
-  background: linear-gradient(160deg, #ffe08a, var(--color-follow));
-  box-shadow: 0 3px 10px -3px color-mix(in srgb, var(--color-follow) 75%, transparent);
+  font-weight: 600;
+  color: #3d2c00;
+  background: linear-gradient(145deg, #fef08a, #f59e0b);
+  box-shadow: 0 3px 10px -3px rgba(245, 158, 11, 0.68);
 }
 
 .p-sub {
@@ -727,7 +727,8 @@ function openRoom() {
     min-width: 0;
     margin: 2px 0 0;
     font-size: 15px;
-    font-weight: 700;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
     color: var(--el-text-color-primary);
   }
 
@@ -839,16 +840,8 @@ function openRoom() {
   font-size: 12px;
   line-height: 1.6;
   color: var(--accent-ink);
-  background: color-mix(in srgb, var(--accent) 12%, var(--el-bg-color));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
-  transition:
-    transform 0.18s ease,
-    box-shadow 0.18s ease;
-
-  &:hover {
-    transform: translateY(-1px);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 48%, transparent);
-  }
+  background: color-mix(in srgb, var(--accent) 11%, var(--el-bg-color));
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
 }
 
 /* ===== Catchphrase：队色引用块 ===== */
@@ -878,7 +871,7 @@ function openRoom() {
     bottom: 10px;
     left: 4px;
     width: 1px;
-    background: linear-gradient(0deg, var(--accent), color-mix(in srgb, var(--accent) 8%, transparent));
+    background: linear-gradient(0deg, var(--accent), color-mix(in srgb, var(--accent) 12%, transparent));
   }
 
   li {
@@ -1009,29 +1002,15 @@ function openRoom() {
   }
 }
 
-/* 点击反馈：图标回弹 + 光圈扩散。两者基态都是「无」，动画播完自然归位 */
+/* 点击反馈：柔和心形微弹 */
 .act-icon {
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
 
-  &::after {
-    content: '';
-    position: absolute;
-    inset: -5px;
-    border-radius: 50%;
-    border: 2px solid currentColor;
-    opacity: 0;
-    pointer-events: none;
-  }
-
   &.is-pulse {
-    animation: act-pop 0.45s cubic-bezier(0.34, 1.56, 0.64, 1);
-
-    &::after {
-      animation: act-ripple 0.55s ease-out;
-    }
+    animation: act-pop 0.36s var(--ease-out);
   }
 }
 
@@ -1041,23 +1020,11 @@ function openRoom() {
   }
 
   45% {
-    transform: scale(1.45);
+    transform: scale(1.26);
   }
 
   100% {
     transform: scale(1);
-  }
-}
-
-@keyframes act-ripple {
-  0% {
-    opacity: 0.7;
-    transform: scale(0.6);
-  }
-
-  100% {
-    opacity: 0;
-    transform: scale(1.6);
   }
 }
 

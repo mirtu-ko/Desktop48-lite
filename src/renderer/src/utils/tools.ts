@@ -138,8 +138,8 @@ function colorVarStyle(name: string, color: string | undefined): Record<string, 
   return hex ? { [name]: hex } : undefined
 }
 
-/** 亮底上用的深墨（带一点品牌紫，比纯黑柔和） */
-const DARK_INK = '#2b2440'
+/** 亮底上用的深墨中性色 */
+const DARK_INK = '#171717'
 
 /**
  * 依据背景亮度挑可读的前景色：亮底给深墨，暗底给纯白。

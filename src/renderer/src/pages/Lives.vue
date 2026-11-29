@@ -556,30 +556,16 @@ onUnmounted(() => {
   max-width: max(160px, calc(100% - var(--idle-side-reserve) - var(--idle-side-reserve)));
   padding: 8px 20px;
   border-radius: var(--radius-pill);
-  animation: idle-head-in 0.32s ease-out;
+  animation: idle-head-in 0.32s var(--ease-out);
 
-  /* 直播语义色呼吸点：静态柔光底 + 雷达扩散圈，表达「正在自动检查开播」而非纯装饰 */
+  /* 直播语义色静态状态点（非开播态不做呼吸扩散动画） */
   .idle-dot {
-    position: relative;
     flex: none;
     width: 8px;
     height: 8px;
     border-radius: 50%;
     background: var(--color-lives);
-    box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-lives) 14%, transparent);
-
-    &::after {
-      content: '';
-      position: absolute;
-      inset: -4px;
-      border-radius: 50%;
-      background: color-mix(in srgb, var(--color-lives) 32%, transparent);
-      animation: idle-dot-ping 2.4s ease-out infinite;
-    }
-  }
-
-  &.is-checking .idle-dot::after {
-    animation-duration: 1.1s;
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-lives) 16%, transparent);
   }
 
   .idle-head-main {
@@ -646,25 +632,8 @@ onUnmounted(() => {
   }
 }
 
-@keyframes idle-dot-ping {
-  0% {
-    opacity: 0.5;
-    transform: scale(0.6);
-  }
-
-  100% {
-    opacity: 0;
-    transform: scale(1.9);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .idle-head {
-    animation: none;
-  }
-
-  .idle-dot::after {
-    opacity: 0;
     animation: none;
   }
 }
@@ -726,8 +695,8 @@ onUnmounted(() => {
   order: 1;
   flex: none;
   margin-left: 8px;
-  padding: 2px 8px;
-  border: none;
+  padding: 2px 10px;
+  border: 1px solid transparent;
   border-radius: var(--radius-pill);
   background: transparent;
   color: var(--st-accent);
@@ -738,7 +707,7 @@ onUnmounted(() => {
   cursor: pointer;
   transition:
     background-color 0.2s ease,
-    box-shadow 0.2s ease;
+    border-color 0.2s ease;
 
   &::after {
     content: '→';
@@ -746,8 +715,8 @@ onUnmounted(() => {
   }
 
   &:hover {
-    background: color-mix(in srgb, var(--st-accent) 14%, transparent);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--st-accent) 30%, transparent);
+    background: color-mix(in srgb, var(--st-accent) 12%, transparent);
+    border-color: color-mix(in srgb, var(--st-accent) 28%, transparent);
   }
 }
 
@@ -781,7 +750,7 @@ onUnmounted(() => {
 /* Dock 关注过滤按钮：默认低调融入计数文案，hover/激活呈关注金胶囊 */
 .dock-filter {
   padding: 1px 8px;
-  border: none;
+  border: 1px solid transparent;
   border-radius: var(--radius-pill);
   background: transparent;
   color: inherit;
@@ -790,18 +759,18 @@ onUnmounted(() => {
   transition:
     background-color 0.2s ease,
     color 0.2s ease,
-    box-shadow 0.2s ease;
+    border-color 0.2s ease;
 
   &:hover {
     background: color-mix(in srgb, var(--color-follow) 14%, transparent);
-    color: color-mix(in srgb, var(--color-follow) 72%, var(--el-text-color-primary));
+    color: color-mix(in srgb, var(--color-follow) 74%, var(--el-text-color-primary));
   }
 
   &.is-active {
     background: color-mix(in srgb, var(--color-follow) 18%, transparent);
-    color: color-mix(in srgb, var(--color-follow) 78%, var(--el-text-color-primary));
+    color: color-mix(in srgb, var(--color-follow) 82%, var(--el-text-color-primary));
     font-weight: 600;
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-follow) 40%, transparent);
+    border-color: color-mix(in srgb, var(--color-follow) 42%, transparent);
   }
 }
 </style>

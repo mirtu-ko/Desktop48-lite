@@ -22,7 +22,7 @@ function hideLogo(event: Event) {
       <summary class="setting-about-summary">
         <span
           class="row-icon icon-tile"
-          style="--tile-color: #909399"
+          style="--tile-color: var(--el-text-color-secondary)"
         >
           <el-icon><Document /></el-icon>
         </span>
@@ -195,9 +195,9 @@ function hideLogo(event: Event) {
     content: '';
     flex: none;
     width: 3px;
-    height: 13px;
-    border-radius: 2px;
-    background: linear-gradient(180deg, var(--brand-primary-light), var(--brand-primary));
+    height: 12px;
+    border-radius: var(--radius-pill);
+    background: var(--gradient-brand);
   }
 }
 
@@ -221,7 +221,6 @@ function hideLogo(event: Event) {
     margin-bottom: 10px;
     font-size: 12px;
     font-weight: 500;
-    letter-spacing: 0.04em;
     color: var(--el-text-color-secondary);
 
     &::after {
@@ -262,30 +261,30 @@ function hideLogo(event: Event) {
     }
   }
 
-  /* 主题色首字磁贴：渐变骨架见全局 .icon-tile；logo 加载失败 / 无 logo 时兜底展示 */
+  /* 主题色首字磁贴 */
   .link-logo {
     position: relative;
     display: flex;
     width: 38px;
     height: 38px;
     overflow: hidden;
-    border-radius: 10px;
+    border-radius: var(--radius-sm);
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 600;
 
-    /* 中英文短标识都居中且不换行 */
+    /* 中英文短标识都居中且不换行；压深浅色团色以保对比度 */
     .link-abbr {
       padding: 0 2px;
       line-height: 1;
       white-space: nowrap;
+      color: color-mix(in srgb, var(--tile-color, var(--brand-primary)) 65%, #1f1b2e);
     }
 
-    /* 内联品牌图标：白色剪影叠在主题色磁贴上，自带轻微投影更像官方 logo */
+    /* 内联品牌图标：继承 .icon-tile 的 --tile-color，浅底上显出各平台原色 */
     .link-glyph {
       width: 22px;
       height: 22px;
-      fill: #fff;
-      filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.28));
+      fill: currentColor;
     }
 
     img {

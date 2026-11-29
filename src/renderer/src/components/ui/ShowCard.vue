@@ -88,28 +88,30 @@ function formatTime(stime: string): string {
 }
 
 .show-info {
-  padding: 5px 10px;
+  padding: var(--card-body-pad);
 }
 
 .team-badges {
   position: absolute;
-  top: 10px;
-  right: 10px;
+  top: 8px;
+  right: 8px;
   z-index: 1;
   display: flex;
   gap: 4px;
 }
 
 .show-info h3 {
-  margin: 10px 0 4px;
-  font-size: 16px;
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.45;
   color: var(--el-text-color-primary);
 }
 
 .show-tag {
   position: absolute;
-  bottom: 10px;
-  left: 10px;
+  bottom: 8px;
+  left: 8px;
   z-index: 1;
 }
 
@@ -122,8 +124,9 @@ function formatTime(stime: string): string {
   border-radius: var(--radius-xs);
   background: rgba(0, 0, 0, 70%);
   color: #fff;
-  font-size: 14px;
+  font-size: 12px;
   line-height: 1;
+  font-variant-numeric: tabular-nums;
   backdrop-filter: blur(4px);
 }
 

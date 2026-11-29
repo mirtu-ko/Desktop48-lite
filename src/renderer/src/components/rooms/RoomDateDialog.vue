@@ -410,11 +410,11 @@ watch(
 /* 起点来源做成小标签：让「为什么只能查到这里」在日期条上一眼可见 */
 .date-reason {
   flex: none;
-  padding: 1px 6px;
-  border-radius: var(--radius-pill);
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
   font-size: 10px;
   color: color-mix(in srgb, var(--color-rooms) 72%, #000);
-  background: color-mix(in srgb, var(--color-rooms) 14%, transparent);
+  background: color-mix(in srgb, var(--color-rooms) 12%, transparent);
 }
 
 .date-count {
@@ -505,13 +505,13 @@ watch(
 .date-owner {
   flex: none;
   height: 17px;
-  padding: 0 6px;
-  border-radius: var(--radius-pill);
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 17px;
   color: color-mix(in srgb, var(--color-rooms) 72%, #000);
-  background: color-mix(in srgb, var(--color-rooms) 14%, transparent);
+  background: color-mix(in srgb, var(--color-rooms) 12%, transparent);
 }
 
 .date-time {

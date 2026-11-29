@@ -294,25 +294,10 @@ onUnmounted(() => {
   min-height: 0;
   overflow: hidden;
   background: var(--el-bg-color-page);
+  color: var(--el-text-color-primary);
 }
 
-/* 深色边缘上的高光要压到几乎不可见，否则一圈白线会显得脏 */
-.fw-root::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 60;
-  border-radius: inherit;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-  pointer-events: none;
-}
-
-/* 窗口全屏：铺满整块屏幕，不画边缘高光 */
-.fw-shell.is-fullscreen {
-  .fw-root::after {
-    display: none;
-  }
-}
+/* 窗口圆角与外框描边由系统窗口（shadow: true）原生绘制，不再叠画直角内线以免四角被裁出缺口 */
 
 /* 高度与 Rust 侧 float_bar_height() 是同一条曲线：窄窗 30px、900 及以上 36px */
 .fw-bar {
@@ -322,9 +307,29 @@ onUnmounted(() => {
   --bar-icon-size: #{fp(13px, 16px, 1)};
   gap: #{fp(6px, 9px, 1)};
   padding: 0 0 0 6px;
+  background: linear-gradient(90deg, #f6f3fe, #f0edfc);
+  backdrop-filter: none;
+  border-bottom: 1px solid rgba(var(--brand-rgb), 0.14);
+  color: #1a1629;
+
+  :deep(.app-title-bar-btn) {
+    color: #4b4560;
+
+    &:hover,
+    &:focus-visible {
+      background: rgba(var(--brand-rgb), 0.1);
+      color: var(--brand-ink);
+    }
+  }
+
+  :deep(.app-title-bar-btn--close:hover),
+  :deep(.app-title-bar-btn--close:focus-visible) {
+    background: #dc2626;
+    color: #fff;
+  }
 }
 
-/* 窗口全屏时整条标题栏收起：全屏就该只剩画面，标题栏会占掉顶部一截 */
+/* 窗口全屏时整条标题栏收起 */
 .fw-bar.is-html-fullscreen {
   display: none;
 }
@@ -338,46 +343,43 @@ onUnmounted(() => {
   height: fp(24px, 28px);
   padding: 0;
   border: none;
-  border-radius: 50%;
+  border-radius: var(--radius-xs);
   font-size: var(--bar-icon-size);
-  color: var(--el-text-color-secondary);
+  color: #5b5470;
   background: transparent;
   cursor: pointer;
   transition:
-    color 0.15s ease,
-    background-color 0.15s ease,
-    transform 0.12s ease;
+    color 0.15s var(--ease-out),
+    background-color 0.15s var(--ease-out);
 
   &:hover {
-    color: var(--brand-primary);
+    color: var(--brand-ink);
     background: rgba(var(--brand-rgb), 0.1);
-  }
-
-  &:active {
-    transform: scale(0.9);
   }
 }
 
 .fw-pin.is-on {
-  color: var(--brand-primary);
+  color: var(--brand-ink);
   background: rgba(var(--brand-rgb), 0.16);
 
   &:hover {
-    background: rgba(var(--brand-rgb), 0.22);
+    background: rgba(var(--brand-rgb), 0.24);
   }
 }
 
 .fw-kind {
   flex-shrink: 0;
-  padding: 2px fp(6px, 8px);
+  padding: 2px fp(7px, 9px);
   border-radius: var(--radius-pill);
   font-size: fp(10px, 11px);
-  line-height: 1.4;
+  font-weight: 600;
+  line-height: 1.3;
   color: #fff;
-  background: var(--gradient-brand);
+  background: var(--color-lives);
 
   &.is-playback {
-    background: linear-gradient(135deg, var(--brand-secondary), #ffb0c8);
+    color: #fff;
+    background: var(--gradient-brand);
   }
 }
 
@@ -387,15 +389,15 @@ onUnmounted(() => {
   border-radius: 50%;
   flex-shrink: 0;
   object-fit: cover;
-  border: 1px solid var(--el-border-color-lighter);
+  border: 1px solid rgba(var(--brand-rgb), 0.18);
 }
 
 .fw-title {
   flex: 1;
   min-width: 0;
-  font-size: fp(12px, 13px);
-  font-weight: 500;
-  color: var(--el-text-color-primary);
+  font-size: fp(12.5px, 13.5px);
+  font-weight: 600;
+  color: #1a1629;
 }
 
 .fw-body {
@@ -403,7 +405,7 @@ onUnmounted(() => {
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  background: #000;
+  background: #09090b;
 }
 
 .fw-toast {
@@ -415,13 +417,13 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   max-width: calc(100% - 24px);
-  padding: fp(8px, 10px) fp(16px, 20px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  padding: fp(7px, 9px) fp(14px, 18px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: var(--radius-pill);
   font-size: var(--fp-font);
   line-height: 1.4;
   color: #fff;
-  background: rgba(22, 18, 38, 0.82);
+  background: rgba(22, 18, 38, 0.86);
   box-shadow: 0 10px 26px -14px rgba(0, 0, 0, 0.8);
   backdrop-filter: blur(8px);
   pointer-events: none;

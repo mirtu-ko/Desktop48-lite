@@ -652,7 +652,7 @@ function drawAvatar(
   }
   else {
     const plate = ctx.createLinearGradient(cx - radius, cy - radius, cx + radius, cy + radius)
-    plate.addColorStop(0, '#6d5ae0')
+    plate.addColorStop(0, '#7467c7')
     plate.addColorStop(1, palette.pink)
     ctx.fillStyle = plate
     ctx.fillRect(cx - radius, cy - radius, radius * 2, radius * 2)

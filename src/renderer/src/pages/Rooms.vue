@@ -1816,15 +1816,13 @@ onMounted(() => {
               <span class="room-avatar">
                 <img v-if="room.avatar" :src="room.avatar" :alt="room.nickname" referrerpolicy="no-referrer">
                 <span v-else class="room-avatar-fallback">{{ room.nickname.slice(0, 1) }}</span>
-                <!-- 开播状态：头像外沿呼吸光环（见 .room-live-badge），不占头像角落 -->
                 <span v-if="room.live" class="room-live-badge" aria-label="直播中" />
-                <!-- 开播状态：头像下沿白色跃动光柱（见 .room-eq），压在玫红晕染上 -->
                 <span v-if="room.live" class="room-eq" aria-hidden="true">
                   <i />
                   <i />
                   <i />
                 </span>
-                <!-- 未读数字角标（主进程未读检测 → stores/pocket-unread 镜像）：右上角保持未读红点；开播呼吸光环只绕头像外周，不抢这个角 -->
+                <!-- 未读数字角标（主进程未读检测 → stores/pocket-unread 镜像）：右上角保持未读红点 -->
                 <span
                   v-if="unreadCountOf(room.userId)"
                   class="unread-badge room-unread"
@@ -2572,7 +2570,7 @@ onMounted(() => {
 
 %mini-pill {
   flex: none;
-  padding: 0 5px;
+  padding: 0 6px;
   border-radius: var(--radius-pill);
   font-size: 10px;
   font-weight: 600;
@@ -2615,7 +2613,7 @@ onMounted(() => {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tag-color, var(--el-text-color-secondary)) 30%, transparent);
 }
 
-/* 分段控件外壳：消息范围页签与频道页签共用，内部仍是 %pill-tab */
+/* 分段控件外壳：消息范围页签与频道页签共用 */
 %segmented {
   display: flex;
   flex: none;
@@ -2646,14 +2644,13 @@ onMounted(() => {
   justify-content: center;
   overflow: hidden;
 
-  /* 背景氛围光斑：弱化空页面的「空」，把视线聚到卡片 */
   &::before,
   &::after {
     content: '';
     position: absolute;
     border-radius: 50%;
     filter: blur(72px);
-    opacity: 0.45;
+    opacity: 0.42;
     pointer-events: none;
   }
 
@@ -2662,7 +2659,7 @@ onMounted(() => {
     right: 10%;
     width: 320px;
     height: 320px;
-    background: color-mix(in srgb, var(--color-rooms) 32%, transparent);
+    background: color-mix(in srgb, var(--color-rooms) 30%, transparent);
   }
 
   &::after {
@@ -2670,7 +2667,7 @@ onMounted(() => {
     left: 10%;
     width: 260px;
     height: 260px;
-    background: color-mix(in srgb, var(--el-color-primary) 24%, transparent);
+    background: color-mix(in srgb, var(--brand-secondary) 24%, transparent);
   }
 }
 
@@ -2682,10 +2679,10 @@ onMounted(() => {
   align-items: center;
   gap: 12px;
   max-width: 460px;
-  padding: 40px 44px 34px;
-  border-radius: 22px;
+  padding: 36px 40px 32px;
+  border-radius: var(--radius-card);
   text-align: center;
-  animation: gate-in 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: gate-in 0.35s var(--ease-out) both;
 }
 
 .gate-icon {
@@ -2735,14 +2732,14 @@ onMounted(() => {
 }
 
 .gate-card .el-button {
-  padding: 12px 24px;
+  padding: 10px 22px;
   height: auto;
 }
 
 @keyframes gate-in {
   from {
     opacity: 0;
-    transform: translateY(14px) scale(0.98);
+    transform: translateY(8px);
   }
 
   to {
@@ -2943,86 +2940,29 @@ onMounted(() => {
   font-size: 16px;
 }
 
-/* 开播状态：头像外沿一圈呼吸光环，不占头像角落，未读角标照旧贴右上角。
- * 只动 opacity / transform（合成器线程）：环本体呼吸，::after 外扩柔光脉冲。
- * transform / opacity 动画自身即提层，不再常驻 will-change —— 多成员同时开播时
- * 每条都预留合成层没有收益，窗口隐藏时也无法回收 */
+/* 开播状态：清晰直播描边环 + 下沿微韵律光柱 */
 .room-live-badge {
   position: absolute;
-  inset: -4px;
+  inset: -3.5px;
   border-radius: 50%;
   border: 2px solid var(--color-lives);
   pointer-events: none;
-  animation: room-live-breathe 2.4s ease-in-out infinite;
-
-  &::after {
-    content: '';
-    position: absolute;
-    inset: -2px;
-    border-radius: 50%;
-    box-shadow: 0 0 6px 2px color-mix(in srgb, var(--color-lives) 45%, transparent);
-    animation: room-live-pulse 2.4s ease-in-out infinite;
-  }
 }
 
-@keyframes room-live-breathe {
-  0%,
-  100% {
-    opacity: 0.8;
-  }
-
-  50% {
-    opacity: 1;
-  }
-}
-
-@keyframes room-live-pulse {
-  0%,
-  100% {
-    transform: scale(0.9);
-    opacity: 0.9;
-  }
-
-  50% {
-    transform: scale(1.25);
-    opacity: 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .room-live-badge {
-    animation: none;
-
-    &::after {
-      display: none;
-    }
-  }
-}
-
-/* 开播状态：头像下半部分的玫红晕染，上浅下深。
- * 只覆盖约下 50%，人像上半部保持原样；底部浓度足以托住白色光柱。
- * 静态渐变（不提层、不参与动画），随头像圆形裁切，边缘不会越界 */
 .room-item.is-live .room-avatar::after {
   content: '';
   position: absolute;
   inset: 0;
   border-radius: 50%;
-  background:
-    radial-gradient(85% 55% at 50% 96%, color-mix(in srgb, var(--color-lives) 30%, transparent) 0%, transparent 78%),
-    linear-gradient(
-      to bottom,
-      transparent 48%,
-      color-mix(in srgb, var(--color-lives) 12%, transparent) 62%,
-      color-mix(in srgb, var(--color-lives) 38%, transparent) 82%,
-      color-mix(in srgb, var(--color-lives) 66%, transparent) 100%
-    );
+  background: linear-gradient(
+    to bottom,
+    transparent 52%,
+    color-mix(in srgb, var(--color-lives) 32%, transparent) 82%,
+    color-mix(in srgb, var(--color-lives) 68%, transparent) 100%
+  );
   pointer-events: none;
 }
 
-/* 开播状态：压在晕染上的三根白色跃动光柱。
- * 柱身顶端渐隐、外圈一点柔光，读作「光」而不是硬白实体块；
- * 起伏全靠 scaleY（transform 合成，不触发重排），三条各自不同周期，
- * 不与外圈光环的 2.4s 同步，避免整体机械齐动 */
 .room-eq {
   position: absolute;
   bottom: 3px;
@@ -3030,27 +2970,19 @@ onMounted(() => {
   display: flex;
   align-items: flex-end;
   gap: 3px;
-  height: 14px;
+  height: 12px;
   transform: translateX(-50%);
   pointer-events: none;
-  /* 晕染是头像 ::after（树序更靠后），光柱需显式提层压在其上 */
   z-index: 1;
 
   i {
     display: block;
-    width: 3px;
-    /* 固定满高度，起伏全靠 scaleY */
-    height: 14px;
+    width: 2.5px;
+    height: 12px;
     border-radius: 2px;
-    background: linear-gradient(
-      to top,
-      rgba(255, 255, 255, 0.98) 0%,
-      rgba(255, 255, 255, 0.82) 60%,
-      rgba(255, 255, 255, 0) 100%
-    );
-    box-shadow: 0 0 3px 0 rgba(255, 255, 255, 0.38);
+    background: linear-gradient(to top, rgba(255, 255, 255, 0.96) 0%, rgba(255, 255, 255, 0) 100%);
     transform-origin: bottom;
-    animation: room-eq-bounce 1.1s ease-in-out infinite;
+    animation: room-eq-bounce 1.15s ease-in-out infinite;
 
     &:nth-child(1) {
       animation-duration: 1.02s;
@@ -3058,69 +2990,41 @@ onMounted(() => {
     }
 
     &:nth-child(2) {
-      animation-duration: 1.34s;
-      animation-delay: -0.67s;
+      animation-duration: 1.32s;
+      animation-delay: -0.64s;
     }
 
     &:nth-child(3) {
       animation-duration: 1.16s;
-      animation-delay: -0.39s;
+      animation-delay: -0.38s;
     }
   }
 }
 
-/* 非对称起伏 + 三根条各自不同周期 */
 @keyframes room-eq-bounce {
   0%,
   100% {
-    transform: scaleY(0.3);
+    transform: scaleY(0.32);
   }
 
-  18% {
-    transform: scaleY(0.9);
-  }
-
-  38% {
-    transform: scaleY(0.48);
-  }
-
-  62% {
+  50% {
     transform: scaleY(1);
-  }
-
-  82% {
-    transform: scaleY(0.55);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .room-eq i {
     animation: none;
-    /* 静态不等高，不动也仍是电平指示的样子 */
-    transform: scaleY(0.5);
-
-    &:nth-child(2) {
-      transform: scaleY(0.8);
-    }
-
-    &:nth-child(3) {
-      transform: scaleY(0.62);
-    }
   }
 }
 
-/* 页面不可见（窗口最小化 / 被遮挡）时暂停整页直播特效：
- * animation-play-state 在合成器线程生效，主线程零成本，恢复可见后无缝续播 */
 .rooms-page.is-paused {
-  .room-live-badge,
-  .room-live-badge::after,
   .room-eq i {
     animation-play-state: paused;
   }
 }
 
-/* 未读数字角标：贴在头像右上角；开播时头像外圈是呼吸光环（.room-live-badge），
- * 红点叠在光环一角仍清晰可读。外观走全局 .unread-badge，这里只给落点与外描边 */
+/* 未读数字角标：贴在头像右上角，外观走全局 .unread-badge，这里只给落点与外描边 */
 .room-unread {
   position: absolute;
   top: -5px;
@@ -3388,9 +3292,10 @@ onMounted(() => {
 
 .essence-bar-count {
   flex: none;
-  padding: 0 6px;
-  border-radius: var(--radius-pill);
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--el-text-color-secondary);
   background: color-mix(in srgb, var(--el-bg-color) 70%, transparent);
 }
@@ -4085,8 +3990,8 @@ onMounted(() => {
       }
 
       .msg-live-play {
-        transform: translateY(-1px) scale(1.08);
-        background: color-mix(in srgb, var(--color-lives) 82%, #000);
+        transform: translateY(-1px) scale(1.06);
+        background: color-mix(in srgb, var(--color-lives) 86%, #000);
         box-shadow: 0 8px 24px color-mix(in srgb, var(--color-lives) 42%, transparent);
       }
     }
@@ -4140,7 +4045,7 @@ onMounted(() => {
     box-shadow 0.2s ease;
 }
 
-/* 封面兜底：解析不到封面或加载失败时回退类型图标（直播色渐变块，与 LiveItem error 槽同思路） */
+/* 封面兜底：解析不到封面或加载失败时回退类型图标 */
 .msg-live-cover-ph {
   display: flex;
   align-items: center;
@@ -4148,7 +4053,7 @@ onMounted(() => {
   width: 100%;
   height: 100%;
   color: #fff;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--color-lives) 70%, #fff), var(--color-lives));
+  background: var(--color-lives);
 }
 
 /* 类型角标叠封面左上角（LiveItem 同位）；配色对齐 LiveItem（直播玫红 / 电台绿 / 录屏琥珀），回放中性灰 */
@@ -4269,18 +4174,18 @@ onMounted(() => {
 
 .msg-system-pill {
   padding: 3px 10px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-xs);
   font-size: 11px;
   color: var(--el-text-color-placeholder);
   background: var(--el-fill-color-lighter);
 }
 
-/* 日期分隔线：居中药丸（.msg-scroll 非 flex 容器，用 fit-content + auto margin 居中） */
+/* 日期分隔线 */
 .msg-date-pill {
   width: fit-content;
   padding: 2px 10px;
   margin: fluid(8px, 10px) auto fluid(3px, 4px);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-xs);
   font-size: 11px;
   color: var(--el-text-color-placeholder);
 }
@@ -4378,13 +4283,14 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 6px 12px;
+  padding: 6px 13px;
   border: none;
   border-radius: var(--radius-pill);
   font-size: 12px;
+  font-weight: 500;
   color: #fff;
-  background: var(--brand-primary, var(--el-color-primary));
-  box-shadow: var(--el-box-shadow-light);
+  background: var(--gradient-brand);
+  box-shadow: 0 3px 10px -3px rgba(var(--brand-rgb), 0.34);
   cursor: pointer;
 
   .el-icon {

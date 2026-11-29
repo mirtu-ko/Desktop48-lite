@@ -36,7 +36,7 @@ const dockItems = computed<DockItem[]>(() => [
   { index: '/albums', label: '专辑', icon: Headset, color: 'var(--color-albums)' },
   { index: '/members', label: '成员', icon: User, color: 'var(--color-members)' },
   { index: '/elections', label: '总选', icon: Trophy, color: 'var(--color-elections)' },
-  { index: '/setting', label: '设置', icon: Setting, color: 'var(--color-setting)' },
+  { index: '/setting', label: '设置', icon: Setting, color: '#64748b' },
 ])
 
 const MENU_PATHS = dockItems.value.map(item => item.index)
@@ -160,12 +160,11 @@ function onDockRevisit(path: string) {
   flex-direction: column;
   /* 圆角只由 .app-frame 裁，这里沿用其半径 */
   border-radius: inherit;
-
-  /* 整窗唯一的画布背景：柔和渐变底 + 两角淡彩光晕（与 Electron 版同配方）。 */
+  /* 偶像舞台感柔和珠光底：淡淡薰衣草紫 + 暖粉舞台柔光 */
   background:
-    radial-gradient(1100px 480px at 90% -8%, rgba(var(--brand-rgb), 0.07), transparent 60%),
-    radial-gradient(900px 420px at -8% 108%, rgba(255, 143, 184, 0.06), transparent 55%),
-    linear-gradient(180deg, #f3f3fb, var(--el-bg-color-page));
+    radial-gradient(640px 360px at 8% 0%, rgba(116, 103, 199, 0.085), transparent 72%),
+    radial-gradient(560px 340px at 92% 4%, rgba(236, 72, 153, 0.065), transparent 70%),
+    linear-gradient(180deg, #faf8fe 0%, #f4f1fb 100%);
 
   > * {
     flex: 1;
