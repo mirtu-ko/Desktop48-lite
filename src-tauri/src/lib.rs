@@ -224,14 +224,18 @@ pub fn run() {
             // 主窗口几何：按当前工作区计算尺寸并居中（对照 Electron `computeWindowBounds` + `centerWindow`）。
             // tauri.conf.json 里的尺寸只是「拿不到显示器时」的兜底值。
             if let Some(window) = app.get_webview_window("main") {
-                // Windows 借不到 macOS 那套 Overlay 标题栏（`titleBarStyle` / `hiddenTitle`
-                // / `trafficLightPosition` 都是 macOS 专有字段，在 Windows 上被忽略）：
+                // Windows / Linux 都借不到 macOS 那套 Overlay 标题栏（`titleBarStyle` / `hiddenTitle`
+                // / `trafficLightPosition` 都是 macOS 专有字段，在其它平台被忽略）：
                 // 保留系统装饰就会在渲染层自绘标题栏之上再叠一条原生标题栏，即「双层标题栏」。
+                // Windows 那条是 Win32 标题栏；Linux 那条是 GTK 的客户端装饰（GTK3 在 X11 与
+                // Wayland 下默认都自绘 CSD 标题栏）。ChromeOS 用 deb 装的就是 Linux 这条路径，
+                // 用户看到的两层 title 即「GTK CSD 标题栏 + 渲染层 AppTitleBar」。
                 // 窗口此时还没上屏（`visible: false`），去掉装饰不会闪一下；
                 // 标题栏、拖拽、最小化 / 最大化 / 关闭全部由 AppTitleBar 负责，与 macOS 观感一致。
                 // `shadow: true` 仍生效：系统会给无装饰窗口补 1px 边框，Win11 上还有圆角；
                 // tao 也为无装饰窗口保留可缩放边缘（tauri-runtime-wry 的 undecorated_resizing）。
-                #[cfg(target_os = "windows")]
+                // 这条请求与 `show()` 走同一个事件循环队列且有先后顺序，所以窗口上屏时已是无装饰态。
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 let _ = window.set_decorations(false);
 
                 let (size, (x, y)) = window_geometry::initial_main_geometry(app.handle());

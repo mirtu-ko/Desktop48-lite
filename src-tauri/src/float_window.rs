@@ -481,9 +481,10 @@ pub fn open(
         // 不加这个，窗口在后台时拖标题栏毫无反应，必须先点一下激活
         .accept_first_mouse(true)
         // 与主窗同一套自绘标题栏（`fw-bar` 复用 `app-title-bar` 配方）：Windows 上留系统装饰
-        // 会叠成双层标题栏，又不能像 macOS 那样借 Overlay 标题栏藏标题，所以只有 Windows 真正无装饰。
+        // 会叠成双层标题栏（Linux 上是 GTK 的 CSD 标题栏），又不能像 macOS 那样借 Overlay 标题栏
+        // 藏标题，所以除 macOS 外都真正无装饰。
         // macOS 保持 `true` 的理由见下面 cfg 分支里的 Titled 身份说明。
-        .decorations(!cfg!(target_os = "windows"))
+        .decorations(!cfg!(any(target_os = "windows", target_os = "linux")))
         .resizable(true);
 
     // 自定义标题栏但保留 Titled 身份：tao 的 `decorations(false)` 会把 styleMask 换成
