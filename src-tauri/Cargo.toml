@@ -1,6 +1,6 @@
 [package]
 name = "desktop48-lite"
-version = "0.2.2"
+version = "0.2.3"
 description = "Desktop48 lite —— 口袋48 桌面客户端（Tauri 2 重构版）"
 authors = ["Zack"]
 edition = "2024"
