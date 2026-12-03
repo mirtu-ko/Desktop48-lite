@@ -18,7 +18,7 @@ export function useMemberDetail() {
   const detailBlocked = computed(() => !!selectedMember.value?.userId && isBlocked(selectedMember.value.userId))
 
   /** 打开卡片：入参是列表条目上的 userId（number / string 都收，归一化在 store） */
-  async function openMemberDetail(userId: number | string | undefined | null, from: 'live' | 'playback') {
+  async function openMemberDetail(userId: number | string | undefined | null, from: 'live' | 'playback' | 'room') {
     let member: MemberDetail | null = null
     try {
       member = await findMemberByUserId(userId)

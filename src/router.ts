@@ -11,6 +11,7 @@ const Albums = () => import('@renderer/pages/Albums.vue')
 const Elections = () => import('@renderer/pages/Elections.vue')
 const Lives = () => import('@renderer/pages/Lives.vue')
 const Members = () => import('@renderer/pages/Members.vue')
+const Messages = () => import('@renderer/pages/Messages.vue')
 const Playbacks = () => import('@renderer/pages/Playbacks.vue')
 const Rooms = () => import('@renderer/pages/Rooms.vue')
 const Setting = () => import('@renderer/pages/Setting.vue')
@@ -26,6 +27,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/members', component: Members },
   { path: '/elections', component: Elections },
   { path: '/rooms', component: Rooms },
+  { path: '/rooms/messages', component: Messages },
   { path: '/setting', component: Setting },
   { path: '/', redirect: '/lives' },
 ]

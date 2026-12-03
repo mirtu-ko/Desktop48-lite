@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /**
  * lite 差异（跟版合并时必读）：
- * - 只读：无消息发送入口。composerVisible 恒为 false，模板里的输入条是死代码，
- *   上游改输入条（草稿 / 连接确认 / 断开）时整体跳过。
+ * - 发送：输入条只在「已登录 + 已选房 + 未锁小房间 + 未关房 + chat ready」时挂载；
+ *   QChat 仍按需连接（点输入框先确认，会顶掉手机端），不做进房即连。
  * - 加载 / 错误文案只渲染一处：列表有内容走底部 .main-foot，列表为空走中部空态。
  * - 关注来源变更统一走 applyRoomFollowSource，不要直接改 room.followSource。
  * - 小房间锁定层两种形态：暗号给输入框，赠送 / 贡献门槛只说明（smallGateNotice，门禁由 Rust 定性）。
@@ -18,17 +18,24 @@ import { ArrowRight, Calendar, ChatDotRound, Check, Close, Delete, DocumentCopy,
 import RoomAlbum from '@renderer/components/rooms/RoomAlbum.vue'
 import RoomDateDialog from '@renderer/components/rooms/RoomDateDialog.vue'
 import RoomEssenceDialog from '@renderer/components/rooms/RoomEssenceDialog.vue'
+import FanpaiComposer from '@renderer/components/rooms/FanpaiComposer.vue'
 import RoomMessageMenu from '@renderer/components/rooms/RoomMessageMenu.vue'
 import RoomProfileCard from '@renderer/components/rooms/RoomProfileCard.vue'
 
+import RoomsSectionSwitch from '@renderer/components/rooms/RoomsSectionSwitch.vue'
 import RoomVoiceBar from '@renderer/components/rooms/RoomVoiceBar.vue'
 import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
 import PreviewImage from '@renderer/components/ui/PreviewImage.vue'
+import { hasUnreadPocketMessages, refreshUnreadPocketMessages } from '@renderer/composables/use-pocket-messages'
 import { usePocketRooms } from '@renderer/composables/use-pocket-rooms'
 import { useUnreadSeenGuard } from '@renderer/composables/use-unread-seen'
+import LoginGate from '@renderer/components/ui/LoginGate.vue'
+import MemberDetailCard from '@renderer/components/ui/MemberDetailCard.vue'
+import { useMemberDetail } from '@renderer/composables/use-member-detail'
 import { useMemberDirectoryStore } from '@renderer/stores/member-directory'
 import { useFollowedMembersStore } from '@renderer/stores/member-flags'
 import { markRoomRead, unreadChannelOf, unreadCountOf } from '@renderer/stores/pocket-unread'
+import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { copyText } from '@renderer/utils/clipboard'
 import { debugLog } from '@renderer/utils/debug'
@@ -41,7 +48,7 @@ import { trackEvent } from '@renderer/utils/umami'
 import { useDebounceFn, useDocumentVisibility, useEventListener, useIntersectionObserver, useResizeObserver } from '@vueuse/core'
 import dayjs from 'dayjs'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, h, nextTick, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, h, nextTick, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 const {
@@ -98,6 +105,7 @@ const {
   disconnectRoomQChat,
   sendBusy,
   sendCooldownLeft,
+  isOfficialAccount,
   replyTarget,
   canReplyMessage,
   canDeleteMessage,
@@ -115,6 +123,21 @@ const docVisibility = useDocumentVisibility()
 /** 房间页可见性：合并 KeepAlive 激活态与窗口可见性，不可见时暂停左列动效与未读补标 */
 const pageVisible = computed(() => pageActive.value && docVisibility.value === 'visible')
 
+/**
+ * 「消息」红点：切到房间页 / 登录态变化 / 换号时轻量拉一次消息盒子首页。
+ * 每次只拉一页 20 条会话，只为判断有没有未读，不加载聊天内容。
+ */
+watch([pageActive, loggedIn, () => pocketAccountKey(pocketAuthState.value)], ([active, isLoggedIn], [, , prevAccount]) => {
+  if (!isLoggedIn) {
+    hasUnreadPocketMessages.value = false
+    return
+  }
+  if (prevAccount !== undefined && prevAccount !== pocketAccountKey(pocketAuthState.value))
+    hasUnreadPocketMessages.value = false
+  if (active)
+    void refreshUnreadPocketMessages()
+}, { immediate: true })
+
 /** 精华消息弹层是否打开 */
 const essenceOpen = ref(false)
 /** 按日期查看弹层是否打开 */
@@ -127,6 +150,8 @@ function openDateDialog() {
 }
 
 const { findMemberByUserId } = useMemberDirectoryStore()
+/** 成员详情卡：房间页只借它的打开/关闭与关注屏蔽态，数据仍走成员名录 */
+const { selectedMember, detailFollowed, detailBlocked, openMemberDetail, closeMemberDetail, toggleFollowMember, toggleBlockMember } = useMemberDetail()
 const { followMember, unfollowMember } = useFollowedMembersStore()
 
 /** 置顶名单（本地展示偏好，见 stores/room-pins）：顺序由 composable 的 sortRooms 统一决定，这里只读标记与切换 */
@@ -139,6 +164,18 @@ const displayRooms = computed(() => rooms.value.map(room => ({
 const pinnedRoomCount = computed(() => displayRooms.value.filter(room => room.pinned).length)
 /** 头部置顶按钮的当前态：入口与左列标记共用同一份名单 */
 const selectedRoomPinned = computed(() => !!selectedRoom.value && isRoomPinned(selectedRoom.value.userId))
+
+/** 左列头部摘要的悬浮完整版：窄列放不下四项，标题行只留房间数与直播数 */
+const sideSummaryTooltip = computed(() => {
+  const parts = [`${rooms.value.length} 个房间`]
+  if (liveCount.value)
+    parts.push(`${liveCount.value} 个正在直播`)
+  if (pinnedRoomCount.value)
+    parts.push(`${pinnedRoomCount.value} 个置顶`)
+  if (hiddenRoomCount.value)
+    parts.push(`已隐藏 ${hiddenRoomCount.value} 个未开通 / 已关闭房间`)
+  return parts.join(' · ')
+})
 
 /** 当前房间成员的入团时间；名录未同步或查不到时为空，起点回落到归档日 */
 const roomJoinTime = ref('')
@@ -214,6 +251,17 @@ function isLocallyFollowed(source: PocketRoom['followSource']): boolean {
 
 const selectedPocketFollowed = computed(() => isPocketFollowed(selectedRoom.value?.followSource))
 const selectedLocalFollowed = computed(() => isLocallyFollowed(selectedRoom.value?.followSource))
+/** 官方频道：无队伍归属、无翻牌业务（徽标文案与入口都据此分叉） */
+const selectedRoomOfficial = computed(() => isOfficialAccount(selectedUserId.value))
+/** 发翻牌弹窗开关（入口在资料卡，仅口袋已关注的非官方成员可见） */
+const fanpaiOpen = ref(false)
+/** 登录引导卡的功能提要（与消息页同一套视觉，图标各自贴合房间） */
+const roomGatePoints = [
+  { icon: StarFilled, label: '关注同步' },
+  { icon: ChatDotRound, label: '房间消息' },
+  { icon: VideoCamera, label: '直播回放' },
+]
+
 
 /**
  * 资料卡的两个关注开关：口袋关注写账号并并进本机名单，本地关注只写本机名单。
@@ -247,7 +295,7 @@ async function togglePocketFollow() {
   pocketFollowBusy.value = true
   try {
     if (willFollow) {
-      await window.mainAPI.pocketFollowMember(room.userId)
+      await window.mainAPI.pocketFollowMember(room.userId, pocketAccountKey(pocketAuthState.value))
       // 先更新口袋镜像再写本地：本地 store 的变化会触发来源 watch
       notePocketFollow(room.userId, true)
       const localOk = await followMember({ userId: room.userId, realName: room.nickname, teamColor: room.teamColor })
@@ -258,7 +306,7 @@ async function togglePocketFollow() {
       })
       return
     }
-    await window.mainAPI.pocketUnfollowMember(room.userId)
+    await window.mainAPI.pocketUnfollowMember(room.userId, pocketAccountKey(pocketAuthState.value))
     notePocketFollow(room.userId, false)
     applyRoomFollowSource(room.userId, keepLocal ? 'local' : undefined)
     ElMessage({
@@ -1113,18 +1161,32 @@ watch(messages, (list) => {
 }, { flush: 'post' })
 
 // ===== 发言输入条（确认连接后在消息区底部常驻）=====
-/** 输入草稿；发送成功即清空 */
-const draft = ref('')
+/** 草稿：按房间（成员 + 大/小房间）分开存，切房回来还在，再切到别处不会串 */
+const drafts = reactive(new Map<string, string>())
+const draftKey = computed(() => `${selectedUserId.value ?? ''}:${viewMode.value}`)
+const draft = computed({
+  get: () => drafts.get(draftKey.value) ?? '',
+  set: (value: string) => {
+    if (value)
+      drafts.set(draftKey.value, value)
+    else drafts.delete(draftKey.value)
+  },
+})
 const draftInput = ref<InputInstance | null>(null)
 
 /**
- * 输入条可见条件：**本版本不做发送消息，恒为 false**。
+ * 输入条挂载条件：已登录 + 已选房 + 小房间未锁 + 房间未关。
  *
- * 只读约定见 房间只读约定：房间页只做看（历史 / 精华 / 实时推送 / 未读），
- * 不做发消息、删消息、问答应答。保留下面的 composable 调用点是为了将来要加发送时
- * 有现成的判定口径；当前 UI 不应出现任何输入框与发送按钮。
+ * 挂载（composerMounted）与可交互（composerVisible）分开：连接未就绪时输入条仍要在，
+ * 用户点它才知道「要先连接」；只有真正能发的时候才可交互（见 composerUsable）。
  */
-const composerVisible = computed(() => false)
+const composerMounted = computed(() =>
+  loggedIn.value
+  && !!selectedRoom.value
+  && !smallLocked.value
+  && !roomClosed.value,
+)
+const composerVisible = computed(() => composerMounted.value && chatStatus.value === 'ready')
 
 /**
  * 发言阻断原因（房间级不可发言的唯一判定口）：
@@ -1669,6 +1731,45 @@ const dividerMap = computed(() => {
 })
 
 /**
+ * 同人连续消息聚合阈值：2 分钟内连发隐藏重复头像与昵称行，保持聊天流清爽
+ */
+const COMPACT_GAP_MS = 2 * 60 * 1000
+
+/**
+ * 可聚合的行下标集合：与上一条同发送者、同为成员/观众身份、不吃时间分隔与未读分隔，
+ * 且间隔在 COMPACT_GAP_MS 内。一次性算好供模板 O(1) 查表。
+ */
+const compactSet = computed(() => {
+  const set = new Set<number>()
+  const list = messages.value
+  const unreadIdx = unreadAnchor.value ? unreadIndex.value : -1
+  for (let index = 1; index < list.length; index += 1) {
+    if (dividerMap.value.has(index) || index === unreadIdx)
+      continue
+    const curr = list[index]
+    const prev = list[index - 1]
+    if (!curr || !prev || curr.kind === 'system' || prev.kind === 'system')
+      continue
+    if (curr.isMember !== prev.isMember)
+      continue
+    const sameSender = curr.userId && prev.userId
+      ? curr.userId === prev.userId
+      : (!!curr.nick && curr.nick === prev.nick)
+    if (!sameSender)
+      continue
+    const gap = curr.msgTime - prev.msgTime
+    if (curr.msgTime > 0 && prev.msgTime > 0 && gap >= 0 && gap <= COMPACT_GAP_MS)
+      set.add(index)
+  }
+  return set
+})
+
+/** 聚合消息左侧 hover 展示的精简时刻（HH:mm） */
+function compactTime(msgTime: number) {
+  return msgTime ? dayjs(msgTime).format('HH:mm') : ''
+}
+
+/**
  * 直播分享卡角标（类型语义对齐 LiveItem）：回放 > 录屏 > 电台 > 直播。
  * 在播与否优先于 liveType：分享消息本身不带可靠回放标记（yaya_msg 同款），
  * 以当前直播列表判定——liveId 不在播即回放；列表未拉到（null）时按 liveType 兜底展示。
@@ -1714,40 +1815,17 @@ onMounted(() => {
 
 <template>
   <div class="page-root rooms-page" :class="{ 'is-paused': !pageVisible }">
-    <!-- 未登录：居中登录卡片（房间依赖账号关注关系） -->
-    <div v-if="!loggedIn && !loading" class="gate">
-      <div class="gate-card frosted-surface">
-        <span class="gate-icon icon-tile" :style="{ '--tile-color': 'var(--color-rooms)' }">
-          <el-icon :size="28"><ChatDotRound /></el-icon>
-        </span>
-        <h2 class="gate-title">
-          登录后查看关注房间
-        </h2>
-        <p class="gate-sub">
-          房间列表来自口袋48账号的关注成员，登录后可查看 TA 们房间里的消息（文字 / 图片 / 语音 / 回复等）。
-        </p>
-        <div class="gate-points">
-          <span class="gate-point">
-            <el-icon><StarFilled /></el-icon>
-            关注同步
-          </span>
-          <span class="gate-point">
-            <el-icon><ChatDotRound /></el-icon>
-            房间消息
-          </span>
-          <span class="gate-point">
-            <el-icon><VideoCamera /></el-icon>
-            直播回放
-          </span>
-        </div>
-        <el-button type="primary" round @click="router.push('/setting')">
-          去设置页登录
-          <el-icon class="el-icon--right">
-            <ArrowRight />
-          </el-icon>
-        </el-button>
-      </div>
-    </div>
+    <!-- 未登录：共用登录引导卡（房间依赖账号关注关系） -->
+    <LoginGate
+      v-if="!loggedIn && !loading"
+      color="var(--color-rooms)"
+      :icon="ChatDotRound"
+      title="登录后查看关注房间"
+      description="房间列表来自口袋48账号的关注成员，登录后可查看 TA 们房间里的消息（文字 / 图片 / 语音 / 回复等）。"
+      :points="roomGatePoints"
+      action-label="去设置页登录"
+      @login="router.push('/setting')"
+    />
 
     <template v-else>
       <!-- 左栏：关注成员房间 -->
@@ -1760,15 +1838,13 @@ onMounted(() => {
             <h2 class="side-title">
               关注房间
             </h2>
-            <p class="side-sub">
-              {{ rooms.length }} 个房间<template v-if="liveCount">
-                · {{ liveCount }} 个正在直播
-              </template><template v-if="pinnedRoomCount">
-                · {{ pinnedRoomCount }} 个置顶
-              </template><template v-if="hiddenRoomCount">
-                · 已隐藏 {{ hiddenRoomCount }} 个
-              </template>
-            </p>
+            <el-tooltip :content="sideSummaryTooltip" placement="bottom-start" :show-after="200">
+              <p class="side-sub">
+                {{ rooms.length }} 个房间<template v-if="liveCount">
+                  · {{ liveCount }} 个正在直播
+                </template>
+              </p>
+            </el-tooltip>
           </div>
           <el-tooltip content="刷新列表与直播状态" placement="top">
             <el-button
@@ -1784,6 +1860,9 @@ onMounted(() => {
             </el-button>
           </el-tooltip>
         </header>
+
+        <!-- 房间 / 消息两栏切换：未读点分别在两个入口上（房间数 / 私信有无未读） -->
+        <RoomsSectionSwitch active="rooms" />
 
         <p v-if="pocketFollowError" class="side-warn">
           口袋关注获取失败，暂时仅显示本地关注
@@ -1887,6 +1966,10 @@ onMounted(() => {
               </el-icon>
             </button>
           </div>
+          <!-- 筛选说明：未开通 / 已关闭的房间不进列表，但条数要可见 -->
+          <p v-if="hiddenRoomCount" class="room-list-hidden">
+            已隐藏 {{ hiddenRoomCount }} 个未开通 / 已关闭房间
+          </p>
         </div>
 
         <div v-else-if="!loading" class="side-empty">
@@ -2072,7 +2155,7 @@ onMounted(() => {
                   </div>
                   <div
                     class="msg-row"
-                    :class="[`msg-row--${message.kind}`, { 'msg-row--member': message.isMember, 'msg-row--member-visitor': message.isMember && !isRoomOwner(message), 'msg-row--member-reply': message.isMember && message.quote && message.kind !== 'flip', 'is-arriving': arrivingIds.has(message.id) }]"
+                    :class="[`msg-row--${message.kind}`, { 'is-compact': compactSet.has(index), 'msg-row--member': message.isMember, 'msg-row--member-visitor': message.isMember && !isRoomOwner(message), 'msg-row--member-reply': message.isMember && message.quote && message.kind !== 'flip', 'is-arriving': arrivingIds.has(message.id) }]"
                     @contextmenu.prevent="openMessageMenu($event, message)"
                   >
                     <template v-if="message.kind === 'system'">
@@ -2081,8 +2164,12 @@ onMounted(() => {
                       </div>
                     </template>
                     <template v-else>
+                      <!-- 同人连续消息：隐藏重复头像，左侧占位处 hover 显示精简时刻 -->
+                      <span v-if="compactSet.has(index)" class="msg-avatar-spacer">
+                        <span class="msg-compact-time" :title="messageTime(message.msgTime)">{{ compactTime(message.msgTime) }}</span>
+                      </span>
                       <img
-                        v-if="message.avatar"
+                        v-else-if="message.avatar"
                         class="msg-avatar"
                         :src="avatarUrl(message.avatar)"
                         :alt="message.nick"
@@ -2090,7 +2177,7 @@ onMounted(() => {
                       >
                       <span v-else class="msg-avatar msg-avatar--fallback">{{ message.nick.slice(0, 1) }}</span>
                       <div class="msg-main">
-                        <div class="msg-meta">
+                        <div v-if="!compactSet.has(index)" class="msg-meta">
                           <span class="msg-nick ellipsis">{{ message.nick || '用户' }}</span>
                           <span v-if="message.isMember" class="msg-member-tag">{{ isRoomOwner(message) ? '房主' : '成员' }}</span>
                           <!-- 等级徽章：房主标签与等级互斥展示，语义对齐弹幕气泡的 Lv 徽章 -->
@@ -2500,12 +2587,34 @@ onMounted(() => {
                 :pocket-follow-busy="pocketFollowBusy"
                 :local-follow-busy="localFollowBusy"
                 :pocket-unavailable="!!pocketFollowError"
+                :official="selectedRoomOfficial"
                 @toggle-pocket-follow="togglePocketFollow"
                 @toggle-local-follow="toggleLocalFollow"
+                @open-fanpai="fanpaiOpen = true"
+                @open-detail="openMemberDetail(selectedRoom.userId, 'room')"
               />
               <RoomAlbum :messages="messages" />
             </aside>
           </div>
+
+          <!-- 发翻牌：入口在资料卡（仅口袋已关注的非官方成员），校验与提交都在主进程兜底 -->
+          <FanpaiComposer
+            v-if="selectedRoom && !selectedRoomOfficial"
+            v-model="fanpaiOpen"
+            :member-id="String(selectedRoom.userId)"
+            :member-name="selectedRoom.nickname"
+            @sent="load()"
+          />
+
+          <!-- 成员完整资料：与成员页 / 直播页共用同一张详情卡（点资料卡头像或昵称打开） -->
+          <MemberDetailCard
+            :member="selectedMember"
+            :blocked="detailBlocked"
+            :followed="detailFollowed"
+            @close="closeMemberDetail"
+            @toggle-block="toggleBlockMember"
+            @toggle-follow="toggleFollowMember"
+          />
 
           <!-- 精华消息弹层：完整列表（数据与翻页在 use-pocket-rooms，展示收在组件内） -->
           <RoomEssenceDialog
@@ -2635,125 +2744,6 @@ onMounted(() => {
   overflow: hidden;
 }
 
-/* ===== 登录引导（未登录居中卡片） ===== */
-.gate {
-  position: relative;
-  display: flex;
-  flex: 1;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-
-  &::before,
-  &::after {
-    content: '';
-    position: absolute;
-    border-radius: 50%;
-    filter: blur(72px);
-    opacity: 0.42;
-    pointer-events: none;
-  }
-
-  &::before {
-    top: -70px;
-    right: 10%;
-    width: 320px;
-    height: 320px;
-    background: color-mix(in srgb, var(--color-rooms) 30%, transparent);
-  }
-
-  &::after {
-    bottom: -50px;
-    left: 10%;
-    width: 260px;
-    height: 260px;
-    background: color-mix(in srgb, var(--brand-secondary) 24%, transparent);
-  }
-}
-
-.gate-card {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-  max-width: 460px;
-  padding: 36px 40px 32px;
-  border-radius: var(--radius-card);
-  text-align: center;
-  animation: gate-in 0.35s var(--ease-out) both;
-}
-
-.gate-icon {
-  width: 60px;
-  height: 60px;
-}
-
-.gate-title {
-  margin: 2px 0 0;
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-}
-
-.gate-sub {
-  max-width: 400px;
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.7;
-  color: var(--el-text-color-secondary);
-}
-
-/* 功能点提要：小药丸让用户一眼知道登录后能做什么 */
-.gate-points {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
-  margin: 4px 0 8px;
-}
-
-.gate-point {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 12px;
-  border-radius: var(--radius-pill);
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-  background: var(--el-fill-color-lighter);
-  box-shadow: inset 0 0 0 1px var(--el-border-color-lighter);
-
-  .el-icon {
-    font-size: 13px;
-    color: var(--color-rooms);
-  }
-}
-
-.gate-card .el-button {
-  padding: 10px 22px;
-  height: auto;
-}
-
-@keyframes gate-in {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .gate-card {
-    animation: none;
-  }
-}
-
 /* ===== 左栏：关注房间列表 ===== */
 .rooms-side {
   display: flex;
@@ -2795,6 +2785,14 @@ onMounted(() => {
   font-weight: 600;
   line-height: 1.3;
   color: var(--el-text-color-primary);
+}
+
+.room-list-hidden {
+  margin: 8px 8px 2px;
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: center;
+  color: var(--el-text-color-placeholder);
 }
 
 .side-sub {
@@ -3704,6 +3702,37 @@ onMounted(() => {
   font-size: 10px;
   font-variant-numeric: tabular-nums;
   color: var(--el-text-color-placeholder);
+}
+
+/* 聚合消息的左侧头像占位：保持气泡左对齐，hover 时淡入精简时刻 */
+.msg-avatar-spacer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: fluid(30px, 34px);
+  padding-top: 7px;
+}
+
+.msg-compact-time {
+  font-size: 10px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--el-text-color-placeholder);
+  opacity: 0;
+  user-select: none;
+  transition: opacity 0.14s ease;
+}
+
+.msg-row:hover .msg-compact-time,
+.msg-row:focus-within .msg-compact-time {
+  opacity: 1;
+}
+
+/* 同人连续消息：保留呼吸间距，同时比换人时的组间留白更紧凑 */
+.msg-row.is-compact {
+  padding-top: 4px;
+  padding-bottom: 4px;
 }
 
 /* hover 复制按钮：绝对定位压在时间戳上，不占位（否则每行的时刻都会向左缩一格）；

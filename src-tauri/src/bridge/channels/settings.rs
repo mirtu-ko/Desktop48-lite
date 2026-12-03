@@ -88,6 +88,23 @@ pub(crate) async fn dispatch(
             ctx.refresh_unread_after_login();
             to_value(&state)
         }
+        // 主号 / 小号：列表读 user/info/reload 的 bigSmallInfo，切换由服务端换发 token。
+        "pocketGetLinkedAccounts" => to_value(&ctx.pocket.linked_accounts().await?),
+        "pocketSwitchLinkedAccount" => {
+            let user_id: String = arg(args, 0)?;
+            let previous = ctx.pocket.auth_state();
+            let state = ctx.pocket.switch_linked_account(&user_id).await?;
+            // 只有「真换了账号」才清缓存：重复点同一个号时 saved_at 不变，缓存不该白失效。
+            if previous.user_id != state.user_id || previous.saved_at != state.saved_at {
+                ctx.room_cache.clear_account_cache();
+                ctx.room_qchat.reset();
+                ctx.danmaku.reset();
+                ctx.unread.clear_account_unread();
+                ctx.publish_unread();
+                ctx.broadcast("pocketAuthChanged", json!(state));
+            }
+            to_value(&state)
+        }
         "pocketGetAuthState" => to_value(&ctx.pocket.auth_state()),
         "pocketLogout" => {
             ctx.pocket.logout()?;
@@ -101,15 +118,22 @@ pub(crate) async fn dispatch(
         }
         "pocketVerifyLogin" => to_value(&ctx.pocket.verify_login().await?),
         "pocketCheckIn" => to_value(&ctx.pocket.check_in().await?),
-        "pocketGetFollowedIds" => Ok(json!(ctx.pocket.followed_ids().await?)),
+        "pocketGetFollowedIds" => {
+            let account = account_arg_at(args, 0);
+            Ok(json!(ctx.pocket.followed_ids(account.as_deref()).await?))
+        }
         "pocketFollowMember" => {
             let user_id: i64 = arg(args, 0)?;
-            ctx.pocket.follow_member(user_id).await?;
+            ctx.pocket
+                .follow_member(user_id, account_arg_at(args, 1).as_deref())
+                .await?;
             Ok(Value::Null)
         }
         "pocketUnfollowMember" => {
             let user_id: i64 = arg(args, 0)?;
-            ctx.pocket.unfollow_member(user_id).await?;
+            ctx.pocket
+                .unfollow_member(user_id, account_arg_at(args, 1).as_deref())
+                .await?;
             Ok(Value::Null)
         }
 
@@ -124,4 +148,13 @@ pub(crate) async fn dispatch(
 
         other => Err(format!("未实现的通道: {other}")),
     }
+}
+
+/// 指定下标的入参：发起时的口袋账号键（旧客户端 / 未登录调用不传）。
+fn account_arg_at(args: &[Value], index: usize) -> Option<String> {
+    args.get(index)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }

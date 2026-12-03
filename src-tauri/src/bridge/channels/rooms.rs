@@ -165,6 +165,135 @@ pub(crate) async fn dispatch(
             Ok(Value::Null)
         }
 
+        // ===== 发消息 / 删消息（写操作，仍只在 Rust 拼报文） =====
+        "pocketSendRoomMessage" => {
+            let server_id: String = arg(args, 0)?;
+            let channel_id: String = arg(args, 1)?;
+            let text: String = arg(args, 2)?;
+            let reply: Option<ReplyArgs> = arg(args, 3)?;
+            let profile = ctx.pocket.sender_profile().await;
+            let reply = reply.map(|reply| crate::room_send::ReplyTarget {
+                msg_id_client: reply.msg_id_client,
+                sender_name: reply.sender_name,
+                text: reply.text,
+                gift_info: reply.gift_info,
+            });
+            let input = crate::room_send::build_send_input(
+                &server_id,
+                &channel_id,
+                &text,
+                reply.as_ref(),
+                &profile,
+            )?;
+            let permissions =
+                crate::room::room_permissions(&ctx.room_cache, &ctx.pocket, &channel_id)
+                    .await
+                    .unwrap_or(Value::Null);
+            let cooldown = permissions
+                .get("cdTime")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let accid = ctx
+                .room_qchat
+                .accid_for(&server_id, &channel_id)
+                .unwrap_or_default();
+            let echo_body = input.body.clone();
+            let echo_attachment = input.attachment.clone();
+            let echo_ext = input.ext.clone();
+            let msg_type = input.msg_type;
+            let msg_id_client = input.msg_id_client.clone();
+            let result = ctx.room_qchat.send(input, cooldown).await?;
+            // 回显一条本地消息：界面不用等服务端推送就能看到自己发的话。
+            let message = json!({
+                "serverId": server_id,
+                "channelId": channel_id,
+                "fromAccount": accid,
+                "fromClientType": 0,
+                "fromNick": profile.nickname,
+                "time": result.time,
+                "type": msg_type,
+                "body": echo_body,
+                "attachment": echo_attachment,
+                "ext": echo_ext,
+                "msgIdClient": result.msg_id_client,
+                "msgIdServer": result.msg_id_server,
+            });
+            let msg_id_client = if result.msg_id_client.is_empty() {
+                msg_id_client
+            } else {
+                result.msg_id_client
+            };
+            Ok(json!({
+                "msgIdClient": msg_id_client,
+                "msgIdServer": result.msg_id_server,
+                "time": result.time,
+                "message": message,
+            }))
+        }
+        "pocketDeleteRoomMessage" => {
+            let channel_id: String = arg(args, 0)?;
+            let msg_id_client: String = arg(args, 1)?;
+            let msg_time: i64 = arg(args, 2)?;
+            let (accid, _) = ctx.pocket.im_credentials().await?;
+            let envelope = ctx
+                .pocket
+                .post_room(
+                    crate::room::ROOM_MSG_DELETE_URL,
+                    &json!({
+                        "accId": accid,
+                        "msgIdClient": msg_id_client,
+                        "channelId": channel_id,
+                        "msgTime": msg_time,
+                    }),
+                )
+                .await?
+                .ok_or_else(|| "请先登录口袋48账号".to_string())?;
+            if !envelope.is_ok() {
+                return Err(envelope.message_or("删除房间消息失败"));
+            }
+            Ok(Value::Null)
+        }
+
+        // ===== 私信（消息盒） =====
+        "pocketGetConversations" => {
+            let last_time: i64 = arg(args, 0).unwrap_or(0);
+            crate::pocket_message::conversations(&ctx.pocket, last_time).await
+        }
+        "pocketGetConversationMessages" => {
+            let target_user_id: String = arg(args, 0)?;
+            let last_time: i64 = arg(args, 1).unwrap_or(0);
+            crate::pocket_message::history(&ctx.pocket, &target_user_id, last_time).await
+        }
+
+        // ===== 翻牌（提问） =====
+        "pocketGetFanpaiCosts" => {
+            let member_id: String = arg(args, 0)?;
+            to_value(&crate::pocket_fanpai::costs(&ctx.pocket, &member_id).await?)
+        }
+        "pocketSubmitFanpaiQuestion" => {
+            let input: crate::pocket_fanpai::FanpaiQuestionInput = arg(args, 0)?;
+            crate::pocket_fanpai::submit(&ctx.pocket, &input).await
+        }
+        "pocketGetSpeakPermission" => {
+            let fresh: bool = arg(args, 0).unwrap_or(false);
+            let fanpai: bool = arg(args, 1).unwrap_or(false);
+            to_value(&crate::pocket_fanpai::speak_permission_of(&ctx.pocket, fresh, fanpai).await?)
+        }
+
         other => Err(format!("未实现的通道: {other}")),
     }
+}
+
+/// `pocketSendRoomMessage` 的回复摘要（camelCase；不回复时为 null）。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplyArgs {
+    #[serde(default)]
+    msg_id_client: String,
+    #[serde(default)]
+    sender_name: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    gift_info: Option<Value>,
 }

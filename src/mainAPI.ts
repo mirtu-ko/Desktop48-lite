@@ -22,6 +22,7 @@ const EVENT_CHANNELS = new Set<string>([
   'pocketRoomBatch',
   'pocketUnreadBatch',
   'pocketAuthExpired',
+  'pocketAuthChanged',
   'downloadTaskProgress',
   'downloadTaskEnd',
   'downloadTaskError',

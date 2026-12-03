@@ -121,6 +121,15 @@ pub const CHANNELS: &[&str] = &[
     "roomAlbumDownload",
     "pocketRoomQChatEnter",
     "pocketRoomQChatLeave",
+    "pocketGetLinkedAccounts",
+    "pocketSwitchLinkedAccount",
+    "pocketSendRoomMessage",
+    "pocketDeleteRoomMessage",
+    "pocketGetConversations",
+    "pocketGetConversationMessages",
+    "pocketGetFanpaiCosts",
+    "pocketSubmitFanpaiQuestion",
+    "pocketGetSpeakPermission",
 ];
 
 /// 独立播放窗（label = `live:<id>` / `playback:<id>`）允许调用的通道。
@@ -352,7 +361,7 @@ impl BridgeContext {
     /// 一轮未读检测：关注 = 口袋关注 ∪ 本地关注 − 屏蔽（与渲染层房间页同口径）。
     pub async fn unread_tick(&self) -> Result<bool, String> {
         // 区分「无关注」与「拉取失败」，避免后者误触发差集清理清空缓存和水位。
-        let (pocket_ids, followed_loaded) = match self.pocket.followed_ids().await {
+        let (pocket_ids, followed_loaded) = match self.pocket.followed_ids(None).await {
             Ok(ids) => (ids, true),
             Err(err) => {
                 crate::app_log::log_line(&format!(
@@ -482,7 +491,7 @@ impl BridgeContext {
     }
 
     /// 广播事件到全部窗口（主窗与独立播放窗共用同一份状态）。
-    fn broadcast(&self, event: &str, payload: Value) {
+    pub(crate) fn broadcast(&self, event: &str, payload: Value) {
         if let Some(app) = self.app.get() {
             use tauri::Emitter;
             let _ = app.emit(event, payload);
@@ -656,7 +665,14 @@ impl BridgeContext {
             | "pocketGetRoomEssenceMessages"
             | "pocketGetRoomLastMessages"
             | "pocketRoomQChatEnter"
-            | "pocketRoomQChatLeave" => {
+            | "pocketRoomQChatLeave"
+            | "pocketSendRoomMessage"
+            | "pocketDeleteRoomMessage"
+            | "pocketGetConversations"
+            | "pocketGetConversationMessages"
+            | "pocketGetFanpaiCosts"
+            | "pocketSubmitFanpaiQuestion"
+            | "pocketGetSpeakPermission" => {
                 channels::rooms::dispatch(self, channel, args, caller).await
             }
             // 独立播放窗
@@ -692,6 +708,8 @@ impl BridgeContext {
             | "pocketLoginByCode"
             | "pocketLoginByToken"
             | "pocketGetAuthState"
+            | "pocketGetLinkedAccounts"
+            | "pocketSwitchLinkedAccount"
             | "pocketLogout"
             | "pocketVerifyLogin"
             | "pocketCheckIn"

@@ -15,6 +15,8 @@ use crate::pocket::PocketAccount;
 
 const ORIGIN: &str = "https://pocketapi.48.cn";
 const SERVER_JUMP_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/server/jump";
+/// 删除自己发出的房间消息（走 HTTP，不走 QChat）。
+pub const ROOM_MSG_DELETE_URL: &str = "https://pocketapi.48.cn/im/api/v1/team/msg/delete";
 const ROOM_INFO_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/team/room/info";
 const ROOM_ANSWER_VERIFY_URL: &str =
     "https://pocketapi.48.cn/im/api/v1/team/channel/question/answer/verify";

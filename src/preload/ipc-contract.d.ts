@@ -212,6 +212,89 @@ export interface PocketAuthState {
   savedAt: number
 }
 
+/**
+ * 已绑定的大号 / 小号。`userId` 一律字符串：服务端 ID 可能超出 JS 安全整数。
+ * 主号恒排第一且 `isPrimary=true`；当前账号若不在服务端列表里会补上一行。
+ */
+export interface PocketLinkedAccount {
+  userId: string
+  nickname: string
+  avatar: string
+  isPrimary: boolean
+}
+
+export interface PocketAccountList {
+  /** 当前生效的账号 userId；未登录为空串 */
+  activeUserId: string
+  accounts: PocketLinkedAccount[]
+}
+
+/** 私信会话（消息盒列表项）：preview 已把语音 / 视频替换成占位文案 */
+export interface PocketConversation {
+  id: string
+  targetUserId: string
+  name: string
+  avatar: string
+  preview: string
+  /** 毫秒时间戳（服务端给什么就用什么，渲染层只做展示） */
+  timestamp: number
+  unreadCount: number
+}
+
+/** 单条私信：正文 / 图片 / 语音 / 视频四选一，其余降级成占位文案 */
+export interface PocketDirectMessage {
+  id: string
+  senderId: string
+  senderName: string
+  /** true = 官方账号（club），气泡样式与成员不同 */
+  senderIsClub: boolean
+  text: string
+  image: string
+  audio?: { url: string, duration: number }
+  video?: { url: string, poster?: string }
+  timestamp: number
+}
+
+/** 消息分页回包：lastTime=0 表示已是尾页（界面据此收掉「加载更多」） */
+export interface PocketMessagePage<T> {
+  items: T[]
+  lastTime: number
+}
+
+/** 翻牌价格档（answerType：1 文字 / 2 语音 / 3 视频） */
+export interface PocketFanpaiCost {
+  answerType: number
+  baseCost: number
+  normalCost: number
+  privateCost: number
+  anonymityCost: number
+  status: number
+}
+
+/** 发言门禁结论：!allowed 时 message 可直接展示，reason 用于界面分支 */
+export interface PocketSpeakPermission {
+  allowed: boolean
+  reason: string
+  message: string
+  commentStatus: number
+  verified: boolean
+}
+
+/** 翻牌提交入参（costs 可省略，主进程会自己拉价格表） */
+export interface PocketFanpaiQuestion {
+  memberId: string
+  content: string
+  answerType: number
+  /** 公开范围：1 公开 / 2 私密 / 3 匿名 */
+  type: number
+  cost: number
+  costs?: PocketFanpaiCost[]
+}
+
+export interface PocketFanpaiResult {
+  totalMoney: number
+  cost: number
+}
 /** 发送验证码结果：needCaptcha=true 时携带反爬问答题 */
 export interface PocketSmsResult {
   needCaptcha: boolean
@@ -565,6 +648,27 @@ interface StaticIpcInvokeMap {
   pocketGetAuthState: InvokeSpec<[], PocketAuthState>
   /** 退出登录：删除本地凭证 */
   pocketLogout: InvokeSpec<[], void>
+  /** 已绑定的大号 / 小号列表（读 user/info/reload 的 bigSmallInfo）；未登录 reject */
+  pocketGetLinkedAccounts: InvokeSpec<[], PocketAccountList>
+  /**
+   * 切换大号 / 小号：服务端换发 token 并落盘；成功后广播 `pocketAuthChanged`，
+   * 房间缓存 / QChat / 弹幕 / 未读一并按新账号复位。切换中重复调用 reject「正在切换账号」。
+   */
+  pocketSwitchLinkedAccount: InvokeSpec<[userId: string], PocketAuthState>
+
+  // ===== 私信（消息盒） =====
+  /** 会话列表首屏 / 下一页；lastTime 省略 = 第一页 */
+  pocketGetConversations: InvokeSpec<[lastTime?: number], PocketMessagePage<PocketConversation>>
+  /** 单会话历史（倒序下发，渲染层自己倒过来）；lastTime 省略 = 最新一页 */
+  pocketGetConversationMessages: InvokeSpec<[targetUserId: string, lastTime?: number], PocketMessagePage<PocketDirectMessage>>
+
+  // ===== 翻牌（提问） =====
+  /** 该成员的翻牌价格表；成员不支持翻牌时返回空数组 */
+  pocketGetFanpaiCosts: InvokeSpec<[memberId: string], PocketFanpaiCost[]>
+  /** 提交翻牌提问；校验顺序与文案对齐 Android（内容 / 字数 / 价格 / 余额 / 实名 / 防重） */
+  pocketSubmitFanpaiQuestion: InvokeSpec<[input: PocketFanpaiQuestion], PocketFanpaiResult>
+  /** 当前账号能否发言 / 能否翻牌；fresh=true 跳过 30s 缓存 */
+  pocketGetSpeakPermission: InvokeSpec<[fresh?: boolean, fanpai?: boolean], PocketSpeakPermission>
   /** 取直播的聊天室 id（需登录，无 token 的详情接口拿不到）；未登录返回空串，过期 reject */
   pocketGetChatroomId: InvokeSpec<[liveId: string], string>
   /**
@@ -578,11 +682,11 @@ interface StaticIpcInvokeMap {
   /** 每日签到；重复签到 / 网络异常等失败以 reject 报错 */
   pocketCheckIn: InvokeSpec<[], PocketCheckInResult>
   /** 拉取账号关注成员 ID 列表（只给 ID，详情由本地成员树解析）；未登录空数组，过期 reject */
-  pocketGetFollowedIds: InvokeSpec<[], number[]>
+  pocketGetFollowedIds: InvokeSpec<[account: string], number[]>
   /** 关注成员（桌面端 toggle 双写）；失败 reject，调用方静默降级 */
-  pocketFollowMember: InvokeSpec<[userId: number], void>
+  pocketFollowMember: InvokeSpec<[userId: number, account: string], void>
   /** 取消关注成员（桌面端 toggle 双写）；失败 reject，调用方静默降级 */
-  pocketUnfollowMember: InvokeSpec<[userId: number], void>
+  pocketUnfollowMember: InvokeSpec<[userId: number, account: string], void>
   /** 解析成员的房间频道（口袋 App「房间」留言流用，非直播间弹幕）；未登录返回空频道，过期 reject */
   pocketGetRoomChannel: InvokeSpec<[userId: number], PocketRoomChannel>
   /**
@@ -709,6 +813,8 @@ export type IpcEventMap = {
   pocketUnreadBatch: [state: PocketUnreadBatch]
   /** 登录凭证已因 token 失效被清除（对端：pocket-auth.ts），各窗镜像据此复位 */
   pocketAuthExpired: []
+  /** 换号成功（大号 ⇄ 小号）：新登录态广播全窗，渲染层据 savedAt 变更加载各账号维度数据 */
+  pocketAuthChanged: [state: PocketAuthState]
 } & TaskEventMap
 
 export type IpcEventChannel = keyof IpcEventMap

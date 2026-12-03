@@ -143,6 +143,83 @@ export interface MemberDataContent {
   allmembers?: Array<Record<string, unknown>>
 }
 
+/** 已绑定的大号 / 小号（userId 为字符串：口袋 ID 可能超出 JS 安全整数） */
+export interface PocketLinkedAccount {
+  userId: string
+  nickname: string
+  avatar: string
+  isPrimary: boolean
+}
+
+export interface PocketAccountList {
+  activeUserId: string
+  accounts: PocketLinkedAccount[]
+}
+
+/** 私信会话（消息盒列表项） */
+export interface PocketConversation {
+  id: string
+  targetUserId: string
+  name: string
+  avatar: string
+  preview: string
+  timestamp: number
+  unreadCount: number
+}
+
+/** 单条私信（正文 / 图片 / 语音 / 视频四选一） */
+export interface PocketDirectMessage {
+  id: string
+  senderId: string
+  senderName: string
+  senderIsClub: boolean
+  text: string
+  image: string
+  audio?: { url: string, duration: number }
+  video?: { url: string, poster?: string }
+  timestamp: number
+}
+
+/** 消息分页回包；lastTime=0 表示尾页 */
+export interface PocketMessagePage<T> {
+  items: T[]
+  lastTime: number
+}
+
+/** 翻牌价格档（answerType：1 文字 / 2 语音 / 3 视频） */
+export interface PocketFanpaiCost {
+  answerType: number
+  baseCost: number
+  normalCost: number
+  privateCost: number
+  anonymityCost: number
+  status: number
+}
+
+/** 发言门禁结论 */
+export interface PocketSpeakPermission {
+  allowed: boolean
+  reason: string
+  message: string
+  commentStatus: number
+  verified: boolean
+}
+
+/** 翻牌提交入参 */
+export interface PocketFanpaiQuestion {
+  memberId: string
+  content: string
+  answerType: number
+  /** 公开范围：1 公开 / 2 私密 / 3 匿名 */
+  type: number
+  cost: number
+  costs?: PocketFanpaiCost[]
+}
+
+export interface PocketFanpaiResult {
+  totalMoney: number
+  cost: number
+}
 /** 登录态（不含 token 本体）；与 Electron `PocketAuthState` 同形。 */
 export interface PocketAuthState {
   loggedIn: boolean

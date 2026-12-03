@@ -4,11 +4,11 @@ import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
 import { claimVoiceSlot, releaseVoiceSlot } from '@renderer/utils/voice-solo'
 import { onDeactivated, onUnmounted, ref, watch } from 'vue'
 
-const props = defineProps<{ src: string }>()
+const props = defineProps<{ src: string, /** 已知时长（私信里服务端随消息下发）；音频元数据到达前先用它显示 */ initialDuration?: number }>()
 
 const playing = ref(false)
 const current = ref(0)
-const duration = ref(0)
+const duration = ref(props.initialDuration ?? 0)
 /** 加载失败：回退占位文案 */
 const failed = ref(false)
 
@@ -45,7 +45,7 @@ watch(() => props.src, () => {
   pause()
   audio.src = props.src
   current.value = 0
-  duration.value = 0
+  duration.value = props.initialDuration ?? 0
   failed.value = false
 }, { immediate: true })
 

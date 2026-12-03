@@ -31,6 +31,8 @@ const CHANNEL_RECHECK_TTL_MS: i64 = 60 * 60 * 1000;
 const CHANNEL_RECHECK_PER_TICK: usize = 2;
 /// 频道连续探测失败达这个次数即作废重解析（成员换房 / 关房后旧频道会一直失败）
 const CHANNEL_FAIL_LIMIT: u32 = 3;
+/// 「暂无权限」/ 门禁拒绝的频道：冷却期内跳过探测（频道活着但当前账号进不去）
+const ACCESS_DENIED_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 /// 小房间主动发现的间隔：同一成员 server 两次「拉频道列表 + 试暗号」之间的最小间隔
 const SMALL_DISCOVER_TTL_MS: i64 = 5 * 60 * 1000;
 /// 官方系统账号：不计入未读（与 Electron `OFFICIAL_POCKET_USER_ID` 同值）。
@@ -140,6 +142,9 @@ pub struct UnreadTracker {
     small_discover_at: Mutex<HashMap<String, Instant>>,
     /// 频道已读世代号：`mark_read` 递增，使在途探测回包作废（防止刚标完已读又复活）
     mark_epoch: Mutex<HashMap<String, u64>>,
+    /// 暂无权限 / 门禁拒绝的频道冷却截止时刻（仅本进程内）：频道活着但当前账号进不去，
+    /// 冷却期内跳过探测，避免每轮都去打必失败的接口
+    access_denied_until: Mutex<HashMap<String, Instant>>,
     ticking: Mutex<bool>,
 }
 
@@ -157,6 +162,7 @@ impl UnreadTracker {
             probe_at: Mutex::new(HashMap::new()),
             small_discover_at: Mutex::new(HashMap::new()),
             mark_epoch: Mutex::new(HashMap::new()),
+            access_denied_until: Mutex::new(HashMap::new()),
             ticking: Mutex::new(false),
         }
     }
@@ -459,6 +465,36 @@ impl UnreadTracker {
             stored.channel_id
         ));
         true
+    }
+
+    /// 暂无权限 / 门禁拒绝的频道在冷却期内跳过探测（频道本身活着，只是当前账号进不去）。
+    fn access_denied(&self, channel_id: &str) -> bool {
+        let Ok(mut map) = self.access_denied_until.lock() else {
+            return false;
+        };
+        match map.get(channel_id) {
+            Some(until) if *until > Instant::now() => true,
+            Some(_) => {
+                map.remove(channel_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn note_access_denied(&self, channel_id: &str) {
+        if let Ok(mut map) = self.access_denied_until.lock() {
+            map.insert(
+                channel_id.to_string(),
+                Instant::now() + ACCESS_DENIED_COOLDOWN,
+            );
+        }
+    }
+
+    fn clear_access_denied(&self, channel_id: &str) {
+        if let Ok(mut map) = self.access_denied_until.lock() {
+            map.remove(channel_id);
+        }
     }
 
     /// 探测失败累计：大房间连续失败达上限即作废（旧频道不再终身复用）。
@@ -869,6 +905,9 @@ impl UnreadTracker {
         if let Ok(mut map) = self.mark_epoch.lock() {
             map.clear();
         }
+        if let Ok(mut map) = self.access_denied_until.lock() {
+            map.clear();
+        }
         let changed = {
             let mut guard = self.lock();
             let had = !guard.unread_channels.is_empty()
@@ -1273,6 +1312,8 @@ impl UnreadTracker {
 
         // 5) 计数：每轮最多 MAX_MESSAGE_PROBES 个频道
         pending.truncate(MAX_MESSAGE_PROBES);
+        // 暂无权限的频道先排掉：探测必然失败，冷却期内白花一轮接口预算
+        pending.retain(|(channel_id, _)| !self.access_denied(channel_id));
         for (channel_id, server_id) in &pending {
             let epoch = self.current_epoch(channel_id);
             match tokio::time::timeout(
@@ -1296,6 +1337,7 @@ impl UnreadTracker {
                     }
                     // 探测成功即清零失败计数（否则跨场累计会误判成换房）
                     self.clear_channel_failure(channel_id);
+                    self.clear_access_denied(channel_id);
                 }
                 Ok(Err(err)) => {
                     if err.contains("登录已过期") {
@@ -1304,6 +1346,13 @@ impl UnreadTracker {
                     // 连续失败达上限 → 作废该成员的大房间缓存，下一轮重解析
                     if err.contains("频道不存在") || err.contains("已关闭") {
                         self.note_channel_failure(channel_id);
+                    }
+                    // 暂无权限 / 门禁拒绝：不是频道坏了，拉长重试间隔，别每轮都打
+                    if err.contains("暂无权限")
+                        || err.contains("无权限")
+                        || err.contains("没有权限")
+                    {
+                        self.note_access_denied(channel_id);
                     }
                     log_line(&format!(
                         "[pocket-unread] 频道 {channel_id} 探测失败（下一轮再试）: {err}"

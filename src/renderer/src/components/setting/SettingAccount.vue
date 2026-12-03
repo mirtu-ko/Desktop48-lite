@@ -2,11 +2,16 @@
 /**
  * lite 差异（跟版合并时必读）：
  * - 登录固定单档口袋48：无「口袋48 / 塞纳河48」档位选择 UI 与身份徽标。
+ * - 支持大号 / 小号切换（口袋账号下已绑定的主号与小号）：切换由主进程改写令牌并重置账号级缓存，
+ *   渲染层只负责列表展示与触发，见 pocketGetLinkedAccounts / pocketSwitchLinkedAccount。
  */
 import type { usePocketAccount } from '@renderer/composables/use-pocket-account'
 import type { InputInstance } from 'element-plus'
-import { Lock, User, WarningFilled } from '@element-plus/icons-vue'
-import { pocketAuthState } from '@renderer/stores/pocket-auth'
+import type { PocketAccountList } from '@preload/ipc-contract'
+import { Lock, Switch, User, WarningFilled } from '@element-plus/icons-vue'
+import { pocketAuthErrorMessage, pocketAuthState, switchPocketAccount } from '@renderer/stores/pocket-auth'
+import Tools from '@renderer/utils/tools'
+import { ElMessage } from 'element-plus'
 import { computed, ref } from 'vue'
 
 /**
@@ -76,6 +81,57 @@ function focusSmsMobile() {
   smsMobileRef.value?.focus()
 }
 
+// ===== 大小号切换 =====
+/** 同一口袋48账号下绑定的主号 / 小号（服务端 bigSmallInfo）；空列表 = 没有可切的号 */
+const accountDialogVisible = ref(false)
+const linkedAccounts = ref<PocketAccountList>({ activeUserId: '', accounts: [] })
+const loadingAccounts = ref(false)
+const accountListError = ref('')
+const switchingUserId = ref('')
+
+async function loadAccounts() {
+  if (loadingAccounts.value)
+    return
+  loadingAccounts.value = true
+  accountListError.value = ''
+  try {
+    linkedAccounts.value = await window.mainAPI.pocketGetLinkedAccounts()
+  }
+  catch (error) {
+    accountListError.value = pocketAuthErrorMessage(error)
+  }
+  finally {
+    loadingAccounts.value = false
+  }
+}
+
+function openAccountDialog() {
+  accountDialogVisible.value = true
+  linkedAccounts.value = { activeUserId: '', accounts: [] }
+  void loadAccounts()
+}
+
+/**
+ * 切换：主进程会改写令牌并重置所有账号级缓存（房间 / 未读 / 弹幕 / QChat），
+ * 回包后 store 的 applyAuthState 会挟持 refresh 整个渲染层，这里只需把当前账号标记捋正。
+ */
+async function selectLinkedAccount(userId: string) {
+  if (switchingUserId.value || userId === linkedAccounts.value.activeUserId)
+    return
+  switchingUserId.value = userId
+  try {
+    const state = await switchPocketAccount(userId)
+    linkedAccounts.value.activeUserId = state.userId
+    ElMessage.success(state.nickname ? `已切换到 ${state.nickname}` : '已切换账号')
+  }
+  catch (error) {
+    ElMessage.error(pocketAuthErrorMessage(error))
+  }
+  finally {
+    switchingUserId.value = ''
+  }
+}
+
 </script>
 
 <template>
@@ -131,6 +187,9 @@ function focusSmsMobile() {
           >
             签到
           </el-button>
+          <el-button @click="openAccountDialog">
+            切换账号
+          </el-button>
           <el-button
             type="danger"
             plain
@@ -149,6 +208,59 @@ function focusSmsMobile() {
       </div>
     </div>
   </section>
+
+  <!-- 大小号切换：列表只读展示主 / 小号，点「切换」由主进程改令牌；切换中锁住所有退出路径 -->
+  <el-dialog
+    v-model="accountDialogVisible"
+    title="切换口袋48账号"
+    width="min(440px, calc(100vw - 32px))"
+    align-center
+    class="setting-dialog"
+    append-to-body
+    :close-on-click-modal="!switchingUserId"
+    :close-on-press-escape="!switchingUserId"
+    :show-close="!switchingUserId"
+  >
+    <p v-if="loadingAccounts" class="account-switch-message" role="status">
+      正在读取账号…
+    </p>
+    <div v-else-if="accountListError" class="account-switch-message" role="alert">
+      <p>{{ accountListError }}</p>
+      <el-button @click="loadAccounts">
+        重试
+      </el-button>
+    </div>
+    <template v-else>
+      <ul v-if="linkedAccounts.accounts.length" class="account-switch-list">
+        <li v-for="item in linkedAccounts.accounts" :key="item.userId" class="account-switch-row">
+          <el-avatar :size="38" :src="Tools.sourceUrl(item.avatar) || undefined">
+            <el-icon><User /></el-icon>
+          </el-avatar>
+          <div class="account-switch-profile">
+            <strong>{{ item.nickname || `口袋用户 ${item.userId}` }}</strong>
+            <span>{{ item.isPrimary ? '主号' : '小号' }}</span>
+          </div>
+          <el-tag v-if="item.userId === linkedAccounts.activeUserId" type="success" size="small">
+            当前账号
+          </el-tag>
+          <el-button
+            v-else
+            size="small"
+            :icon="Switch"
+            :loading="switchingUserId === item.userId"
+            :disabled="!!switchingUserId"
+            :aria-label="`切换到 ${item.nickname || item.userId}`"
+            @click="selectLinkedAccount(item.userId)"
+          >
+            切换
+          </el-button>
+        </li>
+      </ul>
+      <p v-if="linkedAccounts.accounts.length < 2" class="account-switch-message">
+        当前没有可切换的已绑定账号。
+      </p>
+    </template>
+  </el-dialog>
 
   <el-dialog
     v-model="loginDialogVisible"
@@ -569,6 +681,49 @@ function focusSmsMobile() {
 /* 明文存储降级提示 */
 .auth-fallback-tag {
   margin-right: 4px;
+}
+
+/* ===== 大小号切换弹窗 ===== */
+.account-switch-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.account-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 62px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+
+  &:last-child {
+    border-bottom: 0;
+  }
+}
+
+.account-switch-profile {
+  display: grid;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+
+  strong {
+    overflow-wrap: anywhere;
+  }
+
+  span {
+    font-size: 12px;
+    color: var(--el-text-color-secondary);
+  }
+}
+
+.account-switch-message {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0;
+  color: var(--el-text-color-secondary);
 }
 
 /* 已登录头像：点击触发登录有效性验证 */

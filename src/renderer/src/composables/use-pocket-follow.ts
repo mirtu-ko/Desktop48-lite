@@ -12,7 +12,7 @@
  * 任何一处触发同步，两处的状态与文案同步变化（与 stores/member-flags 同一设计）。
  */
 import { useFollowedMembersStore } from '@renderer/stores/member-flags'
-import { ensurePocketAuthState, pocketAuthErrorMessage } from '@renderer/stores/pocket-auth'
+import { ensurePocketAuthState, pocketAccountKey, pocketAuthErrorMessage, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { debugLog } from '@renderer/utils/debug'
 import { ref } from 'vue'
 
@@ -32,7 +32,8 @@ let inflight: Promise<boolean> | null = null
 async function run(): Promise<boolean> {
   syncing.value = true
   try {
-    const ids = await window.mainAPI.pocketGetFollowedIds()
+    // 账号键随请求带上：切换账号后旧回包由主进程拒绝，不会写进新账号
+    const ids = await window.mainAPI.pocketGetFollowedIds(pocketAccountKey(pocketAuthState.value))
     syncPulled.value = ids.map(id => Number(id)).filter(id => Number.isFinite(id) && id > 0).length
     const total = await useFollowedMembersStore().mergeFromPocket(ids)
     syncTotal.value = total

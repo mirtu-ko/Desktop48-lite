@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import type { LiveListItem } from '@renderer/services/api-types'
 import type { MemberDetail } from '@renderer/utils/member-merge'
-import { Star, StarFilled } from '@element-plus/icons-vue'
+import { Promotion, Star, StarFilled } from '@element-plus/icons-vue'
+import TeamBadge from '@renderer/components/rooms/TeamBadge.vue'
 import { useFloatPlayersStore } from '@renderer/stores/float-players'
 import { useMemberDirectoryStore } from '@renderer/stores/member-directory'
 import Tools from '@renderer/utils/tools'
@@ -26,10 +27,12 @@ const props = defineProps<{
   localFollowBusy?: boolean
   /** 口袋关注名单未同步：账号侧状态不可信，主开关禁用并说明原因 */
   pocketUnavailable?: boolean
+  /** 官方频道（袋王 / 各团官方号）：无队伍归属、无翻牌业务 */
+  official?: boolean
 }>()
 
 /** 关注开关：状态与数据编排留在房间页，卡片只负责展示与触发 */
-const emit = defineEmits<{ togglePocketFollow: [], toggleLocalFollow: [] }>()
+const emit = defineEmits<{ togglePocketFollow: [], toggleLocalFollow: [], openDetail: [], openFanpai: [] }>()
 
 /**
  * 层级而不是并列：口袋关注是主操作，本机名单只作为状态呈现；
@@ -108,25 +111,35 @@ function enterLive() {
 <template>
   <section class="profile-card">
     <div class="profile-head">
-      <span class="profile-avatar">
-        <img
-          v-if="cardAvatar"
-          :src="cardAvatar"
-          :alt="nickname"
-          referrerpolicy="no-referrer"
-        >
-        <span v-else class="profile-avatar-fallback">{{ nickname.slice(0, 1) }}</span>
-      </span>
-      <div class="profile-title">
-        <h4 class="profile-name ellipsis">
-          {{ nickname }}
-        </h4>
-      </div>
-      <span
-        v-if="teamName"
-        class="profile-team"
-        :style="Tools.colorVarStyle('--tb-color', teamColor)"
-      >{{ Tools.shortTeamName(teamName) }}</span>
+      <!-- 头像 + 昵称整块可点：打开与成员页共用的完整资料卡（名录未同步时禁用） -->
+      <button
+        type="button"
+        class="profile-identity"
+        :disabled="!member"
+        :title="member ? '查看完整资料' : ''"
+        @click="emit('openDetail')"
+      >
+        <span class="profile-avatar">
+          <img
+            v-if="cardAvatar"
+            :src="cardAvatar"
+            :alt="nickname"
+            referrerpolicy="no-referrer"
+          >
+          <span v-else class="profile-avatar-fallback">{{ nickname.slice(0, 1) }}</span>
+        </span>
+        <div class="profile-title">
+          <h4 class="profile-name ellipsis">
+            {{ nickname }}
+          </h4>
+        </div>
+      </button>
+      <TeamBadge
+        v-if="teamName || official"
+        :team-name="teamName"
+        :team-color="teamColor"
+        :official="official"
+      />
     </div>
 
     <dl v-if="member" class="profile-info">
@@ -205,6 +218,20 @@ function enterLive() {
         </template>
       </p>
     </div>
+
+    <!-- 发翻牌入口：官方号无翻牌业务，且仅口袋账号已关注的成员展示 -->
+    <button
+      v-if="!official && pocketFollowed"
+      type="button"
+      class="profile-fanpai-btn"
+      :title="`向 ${nickname} 发翻牌提问`"
+      @click="emit('openFanpai')"
+    >
+      <el-icon :size="14">
+        <Promotion />
+      </el-icon>
+      <span>发翻牌</span>
+    </button>
   </section>
 
   <!-- 直播状态：独立模块，与资料卡平级（间距由右栏 gap 提供） -->
@@ -237,6 +264,24 @@ function enterLive() {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.profile-identity {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 10px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+
+  &:disabled {
+    cursor: default;
+  }
 }
 
 .profile-title {
@@ -274,18 +319,6 @@ function enterLive() {
   margin: 0;
   font-size: 15px;
   line-height: 1.4;
-}
-
-/* 队伍徽标：以队色渐变的小胶囊 */
-.profile-team {
-  padding: 1px 8px;
-  border-radius: var(--radius-pill);
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 16px;
-  color: #fff;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--tb-color) 72%, #fff), var(--tb-color));
-  box-shadow: 0 3px 8px -3px color-mix(in srgb, var(--tb-color) 55%, transparent);
 }
 
 .profile-info {
@@ -413,6 +446,37 @@ function enterLive() {
     cursor: default;
   }
 }
+/* 发翻牌入口：落在关注区下方，淡樱桃粉底色与消息页主题色呼应，不抢上方主关注按钮权重 */
+.profile-fanpai-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 12px;
+  padding: 7px 12px;
+  border: none;
+  border-radius: var(--radius-sm);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--color-messages);
+  background: color-mix(in srgb, var(--color-messages) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-messages) 24%, transparent);
+  cursor: pointer;
+  transition:
+    color 0.16s ease,
+    background-color 0.16s ease,
+    box-shadow 0.16s ease;
+
+  &:hover {
+    color: #fff;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--color-messages) 74%, #fff), var(--color-messages));
+    box-shadow: 0 4px 12px -4px color-mix(in srgb, var(--color-messages) 55%, transparent);
+  }
+}
+
 /* 直播状态卡：可点进入直播；cover 统一 16:9 弱化占位 */
 .profile-live {
   display: flex;

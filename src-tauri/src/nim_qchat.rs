@@ -7,9 +7,7 @@
 //! 2. QChat 会话：用上一步的地址另建连接 → 握手（带 24/2 登录包）→ 登录 → 订阅频道
 //!    （25/9 访客优先，被拒 403/404 退 24/15 正式成员）→ 收推送 24/11
 //!
-//! **只读约定**：本项目不做发送消息（24/10）、不做删除、不做问答应答。
-//! 传输层仍保留 `send` 的编码能力是因为订阅/退订复用同一套属性表原语，
-//! 但对外不暴露任何写通道。
+//! **写操作**：发送消息（24/10）由房间页显式发起（`send_message`），删除消息走 HTTP 接口。
 //!
 //! 终端类型（属性 3）恒为 AOS：两个官方 App 都是 Android 客户端，忠实模拟即报 AOS。
 //! 注意 2/2 是账号级登录，建连会顶掉同账号的其他在线设备，故房间页默认不连。
@@ -39,6 +37,8 @@ const SERVICE_QCHAT: u8 = 24;
 const CMD_QCHAT_ADDRESS: u8 = 1;
 const CMD_QCHAT_LOGIN: u8 = 2;
 const CMD_QCHAT_MESSAGE: u8 = 11;
+/// 发送消息：属性表报文（与 24/11 推送同构，只是方向相反）。
+const CMD_QCHAT_SEND: u8 = 10;
 /// 访客订阅走 25/9，正式成员订阅走 24/15
 const SERVICE_QCHAT_VISITOR: u8 = 25;
 const CMD_SUBSCRIBE_VISITOR: u8 = 9;
@@ -79,6 +79,26 @@ pub enum QChatEvent {
     Message { message: Box<QChatRawMessage> },
     Error { message: String },
     FatalAuthError { message: String },
+}
+
+/// 发送入参：正文（文本）与附件（回复）二选一，`ext` 带发言者资料快照。
+#[derive(Clone, Debug, Default)]
+pub struct QChatSendInput {
+    pub server_id: String,
+    pub channel_id: String,
+    /// 0 = 文本，100 = 自定义（回复 / 礼物回复）
+    pub msg_type: i64,
+    pub body: String,
+    pub attachment: String,
+    pub ext: String,
+    pub msg_id_client: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QChatSendResult {
+    pub msg_id_client: String,
+    pub msg_id_server: String,
+    pub time: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +197,33 @@ pub fn build_subscription_body(
     Ok(body)
 }
 
+/// 24/10 发送 body：与 24/11 推送同一张属性表（1 频道 / 9 类型 / 10 正文 / 11 附件 / 12 ext / 13 客户端 ID）。
+///
+/// 100–105 恒为 1：这是口袋客户端自己带的几个「已读 / 回执」开关位，缺了会被服务端当老版本拒收。
+pub fn build_message_body(input: &QChatSendInput, from_account: &str) -> Vec<u8> {
+    let mut entries: Vec<(u32, String)> = vec![
+        (1, input.server_id.clone()),
+        (2, input.channel_id.clone()),
+        (3, from_account.to_string()),
+        (9, input.msg_type.to_string()),
+        (12, input.ext.clone()),
+        (13, input.msg_id_client.clone()),
+        (20, "0".to_string()),
+        (21, "QChat".to_string()),
+    ];
+    for key in 100..=105 {
+        if key != 104 {
+            entries.push((key, "1".to_string()));
+        }
+    }
+    if !input.body.is_empty() {
+        entries.push((10, input.body.clone()));
+    }
+    if !input.attachment.is_empty() {
+        entries.push((11, input.attachment.clone()));
+    }
+    encode_properties(&entries)
+}
 /// 24/1 回包：`varint(数量) + N × (varint(len) + bytes)` 的字符串数组。
 pub fn decode_string_array(body: &[u8]) -> Vec<String> {
     let Some((count, mut offset)) = read_varint(body, 0) else {
@@ -575,6 +622,44 @@ impl NimQChatClient {
         self.events.clone()
     }
 
+    /// 发送消息（24/10）；ACK 里带回服务端消息 ID 与时刻，缺字段时由调用方补。
+    pub async fn send_message(&self, input: &QChatSendInput) -> Result<QChatSendResult, String> {
+        if !self.connected.load(Ordering::Relaxed) {
+            return Err("房间连接已断开".to_string());
+        }
+        let Some(session) = self.qchat_session.lock().await.clone() else {
+            return Err("房间连接已断开".to_string());
+        };
+        let body = build_message_body(input, &self.options.account);
+        let response = session
+            .request(SERVICE_QCHAT, CMD_QCHAT_SEND, body, "发送房间消息失败")
+            .await
+            .map_err(|err| err.to_string())?;
+        let acknowledged = if response.body.is_empty() {
+            None
+        } else {
+            normalize_message(&response.body).ok()
+        };
+        let msg_id_client = acknowledged
+            .as_ref()
+            .map(|message| message.msg_id_client.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| input.msg_id_client.clone());
+        let msg_id_server = acknowledged
+            .as_ref()
+            .map(|message| message.msg_id_server.clone())
+            .unwrap_or_default();
+        let time = acknowledged
+            .as_ref()
+            .map(|message| message.time)
+            .filter(|value| *value > 0)
+            .unwrap_or_else(|| now_ms() as i64);
+        Ok(QChatSendResult {
+            msg_id_client,
+            msg_id_server,
+            time,
+        })
+    }
     pub fn destroy(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.connected.store(false, Ordering::Relaxed);
@@ -770,6 +855,13 @@ pub fn login_frame(service: u8, command: u8, body: &[u8]) -> Vec<u8> {
 
 /// 保留：`Frame` 的引用避免未使用警告（pump 里用 `frame.service_id` 等字段）。
 fn _frame_marker(_frame: &Frame) {}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[cfg(test)]
 mod tests {

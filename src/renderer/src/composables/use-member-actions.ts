@@ -18,7 +18,7 @@
  */
 import type { MemberDetail } from '@renderer/utils/member-merge'
 import { useBlockedMembersStore, useFollowedMembersStore } from '@renderer/stores/member-flags'
-import { refreshPocketAuthState } from '@renderer/stores/pocket-auth'
+import { pocketAccountKey, pocketAuthState, refreshPocketAuthState } from '@renderer/stores/pocket-auth'
 import { debugLog } from '@renderer/utils/debug'
 import { trackEvent } from '@renderer/utils/umami'
 
@@ -53,8 +53,8 @@ export function useMemberActions() {
     const auth = await refreshPocketAuthState()
     if (auth.loggedIn) {
       void (willFollow
-        ? window.mainAPI.pocketFollowMember(userId)
-        : window.mainAPI.pocketUnfollowMember(userId)
+        ? window.mainAPI.pocketFollowMember(userId, pocketAccountKey(pocketAuthState.value))
+        : window.mainAPI.pocketUnfollowMember(userId, pocketAccountKey(pocketAuthState.value))
       ).catch((error) => {
         debugLog('pocket-follow', `双写${willFollow ? '关注' : '取关'}失败`, userId, error)
       })

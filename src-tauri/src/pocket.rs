@@ -10,6 +10,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +32,8 @@ const FRIEND_REMOVE_URL: &str = "https://pocketapi.48.cn/user/api/v2/friendships
 const IM_USER_INFO_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/userinfo";
 const LIVE_ONE_URL: &str = "https://pocketapi.48.cn/live/api/v1/live/getLiveOne";
 const LIVE_RESULT_URL: &str = "https://pocketapi.48.cn/live/api/v1/live/result";
+/// 主号 / 小号切换（`bigSmallInfo` 同一份 reload 回包给出账号列表）。
+const SWITCH_LINKED_ACCOUNT_URL: &str = "https://pocketapi.48.cn/user/api/v1/bigsmall/switch/user";
 
 const AUTH_FILE_NAME: &str = "pocket48-auth.json";
 /// 钥匙串条目：service 用应用标识，account 固定，一个安装只有一份登录态。
@@ -150,6 +153,38 @@ pub struct PocketAuthState {
     pub saved_at: u64,
 }
 
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketLinkedAccount {
+    pub user_id: String,
+    pub nickname: String,
+    pub avatar: String,
+    /// 主号（`bigSmallInfo.bigUserInfo`）为 true；小号为 false。
+    pub is_primary: bool,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketAccountList {
+    pub active_user_id: String,
+    pub accounts: Vec<PocketLinkedAccount>,
+}
+
+/// 房间发言者资料快照（QChat `ext.user` 用）。
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomSenderProfile {
+    pub user_id: String,
+    pub nickname: String,
+    pub avatar: String,
+    pub level: i64,
+    pub role_id: i64,
+    pub vip: bool,
+    pub pf_url: String,
+    pub team_logo: String,
+    pub badge: Vec<String>,
+}
+
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PocketSmsResult {
@@ -231,6 +266,10 @@ pub struct PocketAccount {
     http: reqwest::Client,
     vault: Box<dyn TokenVault>,
     inner: Mutex<Inner>,
+    /// 切换账号为单飞：并发的第二次点击直接拿到「正在切换账号」。
+    switch_busy: AtomicBool,
+    /// 房间发言资料快照：一次登录内只补全一次，换号 / 注销即作废。
+    sender_profile: Mutex<Option<RoomSenderProfile>>,
     app: OnceLock<AppHandle>,
 }
 
@@ -257,6 +296,8 @@ impl PocketAccount {
                 token: String::new(),
                 loaded: false,
             }),
+            switch_busy: AtomicBool::new(false),
+            sender_profile: Mutex::new(None),
             app: OnceLock::new(),
         };
         account.unlock_vault();
@@ -396,7 +437,7 @@ impl PocketAccount {
         ))
     }
 
-    fn token(&self) -> Option<String> {
+    pub(crate) fn token(&self) -> Option<String> {
         let inner = self.inner();
         if inner.token.is_empty() {
             None
@@ -414,7 +455,15 @@ impl PocketAccount {
         info: &PocketUserInfo,
         area: &str,
         profile: &str,
+        expected_token: Option<&str>,
     ) -> Result<(), String> {
+        // 换号 / 登录可能并发：写盘前确认当前 token 没有被别的流程换掉，
+        // 否则会把旧流程的结果覆盖到新账号上（ORIGINAL 同口径）。
+        if let Some(expected) = expected_token
+            && self.token().as_deref() != Some(expected)
+        {
+            return Err("登录状态已变更，请重试".to_string());
+        }
         let (plain_fallback, token_plain) = match self.vault.save(token) {
             Ok(()) => (false, String::new()),
             Err(err) => {
@@ -444,6 +493,8 @@ impl PocketAccount {
         inner.token = token.to_string();
         inner.stored = Some(stored);
         inner.loaded = true;
+        drop(inner);
+        self.reset_sender_profile();
         Ok(())
     }
 
@@ -477,6 +528,7 @@ impl PocketAccount {
             inner.stored = None;
             inner.loaded = true;
         }
+        self.reset_sender_profile();
         let _ = fs::remove_file(self.auth_path());
         if let Err(err) = self.vault.delete() {
             eprintln!("[pocket] {err}");
@@ -498,6 +550,7 @@ impl PocketAccount {
         inner.stored = None;
         inner.loaded = true;
         drop(inner);
+        self.reset_sender_profile();
         if let Err(err) = self.vault.delete() {
             eprintln!("[pocket] {err}");
         }
@@ -570,7 +623,7 @@ impl PocketAccount {
         Ok(Some(envelope))
     }
 
-    fn check_invalid(&self, envelope: &Envelope) -> bool {
+    pub(crate) fn check_invalid(&self, envelope: &Envelope) -> bool {
         envelope
             .status
             .map(|status| TOKEN_INVALID_STATUSES.contains(&status))
@@ -698,7 +751,7 @@ impl PocketAccount {
                 PocketUserInfo::default()
             }
         };
-        self.save_auth(mobile, &token, &info, &area, profile)?;
+        self.save_auth(mobile, &token, &info, &area, profile, None)?;
         Ok(self.auth_state())
     }
 
@@ -731,7 +784,7 @@ impl PocketAccount {
         }
         let info = pick_user_info(envelope.content.as_ref());
         let mobile = mobile.unwrap_or_default();
-        self.save_auth(mobile.trim(), token, &info, "86", profile)?;
+        self.save_auth(mobile.trim(), token, &info, "86", profile, None)?;
         Ok(self.auth_state())
     }
 
@@ -951,7 +1004,8 @@ impl PocketAccount {
 
     // ===== 关注列表（账号维度） =====
 
-    pub async fn followed_ids(&self) -> Result<Vec<i64>, String> {
+    pub async fn followed_ids(&self, account: Option<&str>) -> Result<Vec<i64>, String> {
+        self.check_account(account)?;
         let Some(token) = self.token() else {
             return Ok(Vec::new());
         };
@@ -986,13 +1040,27 @@ impl PocketAccount {
         Ok(ids)
     }
 
-    pub async fn follow_member(&self, user_id: i64) -> Result<(), String> {
+    pub async fn follow_member(&self, user_id: i64, account: Option<&str>) -> Result<(), String> {
+        self.check_account(account)?;
         self.post_follow(FRIEND_ADD_URL, user_id, "关注").await
     }
 
-    pub async fn unfollow_member(&self, user_id: i64) -> Result<(), String> {
+    pub async fn unfollow_member(&self, user_id: i64, account: Option<&str>) -> Result<(), String> {
+        self.check_account(account)?;
         self.post_follow(FRIEND_REMOVE_URL, user_id, "取消关注")
             .await
+    }
+
+    /// 关注是账号维度状态：调用方带上发起时的账号键，切换后旧回包不得写进新账号。
+    fn check_account(&self, account: Option<&str>) -> Result<(), String> {
+        let Some(account) = account else {
+            return Ok(());
+        };
+        if account == crate::pocket::account_key(&self.auth_state()) {
+            Ok(())
+        } else {
+            Err("口袋账号已切换，请重试".to_string())
+        }
     }
 
     async fn post_follow(&self, url: &str, user_id: i64, action: &str) -> Result<(), String> {
@@ -1017,6 +1085,304 @@ impl PocketAccount {
     }
 }
 
+// ===== 主号 / 小号（bigSmall）：列表 + 切换 =====
+
+/// 账号维度键：与渲染层 `pocketAccountKey` 同口径。
+///
+/// 换号、重新登录、同一账号重新落盘都会让 `saved_at` 变，故它天然是「凭证版本号」：
+/// 关注 / 未读 / 房间缓存都用它判断「这份数据属于哪个账号」。
+pub fn account_key(state: &PocketAuthState) -> String {
+    let identity = if state.user_id.is_empty() {
+        format!("{}|{}", state.mobile_masked, state.nickname)
+    } else {
+        state.user_id.clone()
+    };
+    format!("{}|{}|{}", state.logged_in, identity, state.saved_at)
+}
+
+/// 数字型 ID 按 JS 习惯还原：纯数字串转 Number，其余原样。
+fn api_id(value: &str) -> Value {
+    let trimmed = value.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 18
+        && trimmed.chars().all(|ch| ch.is_ascii_digit())
+        && let Ok(number) = trimmed.parse::<i64>()
+    {
+        return json!(number);
+    }
+    json!(trimmed)
+}
+
+impl PocketAccount {
+    fn stored_auth(&self) -> Option<StoredAuth> {
+        self.inner().stored.clone()
+    }
+
+    fn reset_sender_profile(&self) {
+        if let Ok(mut guard) = self.sender_profile.lock() {
+            *guard = None;
+        }
+    }
+
+    /// 当前账号维度键（关注 / 未读等写操作据此拒绝「换号后的旧请求」）。
+    pub fn lock_account_key(&self) -> String {
+        account_key(&self.auth_state())
+    }
+
+    /// 已绑定的大号 / 小号列表：复用 `user/info/reload` 的 `bigSmallInfo`。
+    pub async fn linked_accounts(&self) -> Result<PocketAccountList, String> {
+        let (token, profile) = self.session()?;
+        let envelope = self
+            .post(
+                TOKEN_CHECK_URL,
+                &json!({ "from": "appstart" }),
+                Some(&token),
+                profile,
+                &[],
+            )
+            .await?;
+        if self.check_invalid(&envelope) {
+            self.expire();
+            return Err("登录已过期，请重新登录".to_string());
+        }
+        if !envelope.is_ok() {
+            return Err(envelope.message_or("获取已绑定账号失败"));
+        }
+        let content = envelope.content.unwrap_or_else(|| json!({}));
+        Ok(build_account_list(&content, &self.auth_state()))
+    }
+
+    /// 切换到大号 / 小号：服务端换发新 token，落盘后由调用方广播 `pocketAuthChanged`。
+    pub async fn switch_linked_account(
+        &self,
+        target_user_id: &str,
+    ) -> Result<PocketAuthState, String> {
+        let target = target_user_id.trim().to_string();
+        if target.is_empty() {
+            return Err("该账号未绑定到当前口袋48账号".to_string());
+        }
+        // 单飞：双击 / 两个入口同时点，只让第一个进去，避免两次切换互相覆盖凭证。
+        if self.switch_busy.swap(true, Ordering::SeqCst) {
+            return Err("正在切换账号".to_string());
+        }
+        let result = self.switch_linked_account_inner(&target).await;
+        self.switch_busy.store(false, Ordering::SeqCst);
+        result
+    }
+
+    async fn switch_linked_account_inner(
+        &self,
+        target_user_id: &str,
+    ) -> Result<PocketAuthState, String> {
+        let Some(token) = self.token() else {
+            return Err("未登录口袋48账号".to_string());
+        };
+        let Some(stored) = self.stored_auth() else {
+            return Err("未登录口袋48账号".to_string());
+        };
+        let list = self.linked_accounts().await?;
+        let Some(target) = list
+            .accounts
+            .iter()
+            .find(|account| account.user_id == target_user_id)
+            .cloned()
+        else {
+            return Err("该账号未绑定到当前口袋48账号".to_string());
+        };
+        if list.active_user_id == target.user_id {
+            // 已经是当前账号：不回写凭证（否则 saved_at 变动会让全量缓存白失效）。
+            return Ok(self.auth_state());
+        }
+        // 列表加载期间可能被别的流程登出 / 换号。
+        if self.token().as_deref() != Some(token.as_str()) {
+            return Err("登录状态已变更，请重试".to_string());
+        }
+        let envelope = self
+            .post(
+                SWITCH_LINKED_ACCOUNT_URL,
+                &json!({ "toUserId": api_id(&target.user_id), "token": token }),
+                Some(&token),
+                self.current_profile(),
+                &[],
+            )
+            .await?;
+        if self.check_invalid(&envelope) {
+            self.expire();
+            return Err("登录已过期，请重新登录".to_string());
+        }
+        if !envelope.is_ok() {
+            return Err(envelope.message_or("切换账号失败"));
+        }
+        let content = envelope.content.unwrap_or_else(|| json!({}));
+        let next_token = content
+            .get("token")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let next_user_id = loose_number_text(content.get("userId").unwrap_or(&Value::Null));
+        // 结果不完整就拒绝落盘：半套凭证比切不回去更难排查。
+        if next_token.is_empty() || (!next_user_id.is_empty() && next_user_id != target.user_id) {
+            return Err("口袋48返回的切换结果不完整，请重试".to_string());
+        }
+        let info = pick_user_info(Some(&content));
+        let info = PocketUserInfo {
+            nickname: if info.nickname.is_empty() {
+                target.nickname.clone()
+            } else {
+                info.nickname
+            },
+            avatar: if info.avatar.is_empty() {
+                target.avatar.clone()
+            } else {
+                info.avatar
+            },
+            user_id: if info.user_id.is_empty() {
+                target.user_id.clone()
+            } else {
+                info.user_id
+            },
+        };
+        self.save_auth(
+            &stored.mobile,
+            &next_token,
+            &info,
+            &stored.area,
+            &stored.client_profile,
+            Some(&token),
+        )?;
+        Ok(self.auth_state())
+    }
+
+    /// 钱包余额（鸡腿）：接口失败一律 `None`，由调用方跳过余额校验。
+    pub async fn money_total(&self) -> Option<f64> {
+        let token = self.token()?;
+        let envelope = self
+            .post(
+                USER_MONEY_URL,
+                &json!({ "token": token }),
+                Some(&token),
+                self.current_profile(),
+                &[],
+            )
+            .await
+            .ok()?;
+        if !envelope.is_ok() {
+            return None;
+        }
+        Some(pick_money(envelope.content.as_ref()).money_total)
+    }
+
+    /// `user/info/reload` 的 content（发言门禁 / 发言者资料 / 翻牌资料都读它）。
+    pub async fn user_reload(&self) -> Result<Value, String> {
+        let (token, profile) = self.session()?;
+        let envelope = self
+            .post(
+                TOKEN_CHECK_URL,
+                &json!({ "from": "appstart" }),
+                Some(&token),
+                profile,
+                &[],
+            )
+            .await?;
+        if self.check_invalid(&envelope) {
+            self.expire();
+            return Err("登录已过期，请重新登录".to_string());
+        }
+        if !envelope.is_ok() {
+            return Err(envelope.message_or("获取账号资料失败"));
+        }
+        Ok(envelope.content.unwrap_or_else(|| json!({})))
+    }
+
+    /// 房间发言者资料（QChat `ext.user`）：基础字段来自凭证，等级类字段一次 reload 补全。
+    /// 补全失败不写缓存（瞬时失败不该让整个登录会话都是降级值）。
+    pub async fn sender_profile(&self) -> RoomSenderProfile {
+        if let Ok(guard) = self.sender_profile.lock()
+            && let Some(profile) = guard.clone()
+        {
+            return profile;
+        }
+        let state = self.auth_state();
+        let mut base = RoomSenderProfile {
+            user_id: state.user_id,
+            nickname: state.nickname,
+            avatar: state.avatar,
+            ..Default::default()
+        };
+        let Ok(content) = self.user_reload().await else {
+            return base;
+        };
+        let user = user_object(&content);
+        base.level = first_number(&user, &["level"])
+            .parse::<i64>()
+            .unwrap_or_default();
+        base.role_id = first_number(&user, &["roleId"])
+            .parse::<i64>()
+            .unwrap_or_default();
+        base.vip = user.get("vip") == Some(&Value::Bool(true));
+        base.pf_url = first_string(&user, &["pfUrl"]);
+        base.team_logo = first_string(&user, &["teamLogo"]);
+        base.badge = user
+            .get("badge")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().map(loose_number_text).collect())
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.sender_profile.lock() {
+            *guard = Some(base.clone());
+        }
+        base
+    }
+}
+
+/// `bigSmallInfo` → 账号列表：主号在前、小号在后，去重；当前账号不在表里时补一行。
+fn build_account_list(content: &Value, state: &PocketAuthState) -> PocketAccountList {
+    let info = content
+        .get("bigSmallInfo")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut rows: Vec<(&Value, bool)> = Vec::new();
+    if let Some(primary) = info.get("bigUserInfo").filter(|value| value.is_object()) {
+        rows.push((primary, true));
+    }
+    if let Some(small) = info.get("smallUserInfo").and_then(Value::as_array) {
+        for item in small.iter().filter(|item| item.is_object()) {
+            rows.push((item, false));
+        }
+    }
+    let mut accounts: Vec<PocketLinkedAccount> = Vec::new();
+    for (row, is_primary) in rows {
+        let Some(object) = row.as_object() else {
+            continue;
+        };
+        let user_id = first_string(object, &["userId", "id"]);
+        if user_id.is_empty() || accounts.iter().any(|item| item.user_id == user_id) {
+            continue;
+        }
+        accounts.push(PocketLinkedAccount {
+            user_id,
+            nickname: first_string(object, &["nickname", "nickName", "userName"]),
+            avatar: first_string(object, &["avatar", "userAvatar"]),
+            is_primary,
+        });
+    }
+    let active_user_id = state.user_id.clone();
+    if !active_user_id.is_empty() && !accounts.iter().any(|item| item.user_id == active_user_id) {
+        accounts.push(PocketLinkedAccount {
+            user_id: active_user_id.clone(),
+            nickname: state.nickname.clone(),
+            avatar: state.avatar.clone(),
+            // 没有主号信息时（单号账号）当前账号就当主号。
+            is_primary: !accounts.iter().any(|item| item.is_primary),
+        });
+    }
+    PocketAccountList {
+        active_user_id,
+        accounts,
+    }
+}
+
 // ===== 回包与字段解析 =====
 
 #[derive(Deserialize, Default, Clone)]
@@ -1033,7 +1399,7 @@ pub struct Envelope {
 
 impl Envelope {
     /// v2 信封只有 status，旧接口才有 success；`status=200` 且显式 `success=false` 才算失败。
-    fn is_ok(&self) -> bool {
+    pub(crate) fn is_ok(&self) -> bool {
         self.status == Some(200) && self.success != Some(false)
     }
 
@@ -1343,7 +1709,7 @@ mod tests {
         let pocket = account(&dir, Box::new(MemoryVault::default()));
         assert!(!pocket.auth_state().logged_in);
         pocket
-            .save_auth("13912345678", "token-1", &info(), "86", "pocket48")
+            .save_auth("13912345678", "token-1", &info(), "86", "pocket48", None)
             .unwrap();
         let state = pocket.auth_state();
         assert!(state.logged_in);
@@ -1366,7 +1732,7 @@ mod tests {
         let pocket = account(&dir, Box::new(FailingVault));
         // 旧凭证写着 seine48：落盘可以带旧值，但读回来一律是 pocket48
         pocket
-            .save_auth("13912345678", "token-2", &info(), "86", "seine48")
+            .save_auth("13912345678", "token-2", &info(), "86", "pocket48", None)
             .unwrap();
         let state = pocket.auth_state();
         assert!(state.logged_in);
@@ -1493,7 +1859,7 @@ mod tests {
         let dir = temp_dir("logout");
         let pocket = account(&dir, Box::new(MemoryVault::default()));
         pocket
-            .save_auth("13912345678", "token-3", &info(), "86", "pocket48")
+            .save_auth("13912345678", "token-3", &info(), "86", "pocket48", None)
             .unwrap();
         assert!(dir.join(AUTH_FILE_NAME).exists());
         pocket.logout().unwrap();
@@ -1507,7 +1873,7 @@ mod tests {
         let dir = temp_dir("expire");
         let pocket = account(&dir, Box::new(MemoryVault::default()));
         pocket
-            .save_auth("13912345678", "token-4", &info(), "86", "pocket48")
+            .save_auth("13912345678", "token-4", &info(), "86", "pocket48", None)
             .unwrap();
         pocket.expire();
         assert!(!dir.join(AUTH_FILE_NAME).exists());

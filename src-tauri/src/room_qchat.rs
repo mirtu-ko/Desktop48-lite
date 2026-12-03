@@ -4,10 +4,8 @@
 //! 按频道订阅 / 退订（引用计数）；切房时**先订新房再退旧房**——旧频道若是最后一条订阅，
 //! 退了会整条连接销毁，切房体验断裂。
 //!
-//! **只读约定**：不实现发送 / 删除 / 问答应答。
-//! 进房只为「看」：订阅频道拿实时推送 + HTTP 拉历史。
-//!
-//! 建连会顶掉同账号的其他在线设备（手机端），故默认不连——由房间页确认后才 `enter`。
+//! **写操作**：发送（`send`）与删除（HTTP）由房间页显式发起；连接仍按需建立——
+//! 建连会顶掉同账号的其他在线设备（手机端），由房间页确认后才 `enter`。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -18,7 +16,9 @@ use tokio::sync::mpsc;
 use crate::app_log::log_line;
 use crate::danmaku::nim_identity;
 use crate::nim::IM_APP_KEY;
-use crate::nim_qchat::{NimQChatClient, QChatEvent, QChatOptions, QChatRawMessage};
+use crate::nim_qchat::{
+    NimQChatClient, QChatEvent, QChatOptions, QChatRawMessage, QChatSendInput, QChatSendResult,
+};
 
 /// 房间批次（与 `ipc-contract.d.ts` 的 `PocketRoomBatch` 同形）。
 #[derive(Serialize, Clone, Debug)]
@@ -38,6 +38,10 @@ struct ChannelState {
     channel_id: String,
     /// 订阅该频道的窗口 label
     subscribers: Vec<String>,
+    /// 上次发送成功的时刻（毫秒），0 = 尚未发送
+    last_sent_at: u64,
+    /// 服务端下发的房间级冷却（毫秒），取自 room/info 的 cdTime
+    cooldown_ms: u64,
 }
 
 struct RoomSession {
@@ -159,6 +163,8 @@ impl RoomQChatSessions {
                         server_id: server_id.to_string(),
                         channel_id: channel_id.to_string(),
                         subscribers: Vec::new(),
+                        last_sent_at: 0,
+                        cooldown_ms: 0,
                     });
                 if !channel.subscribers.iter().any(|label| label == subscriber) {
                     channel.subscribers.push(subscriber.to_string());
@@ -237,6 +243,8 @@ impl RoomQChatSessions {
                         server_id: server_id.to_string(),
                         channel_id: channel_id.to_string(),
                         subscribers: vec![subscriber.to_string()],
+                        last_sent_at: 0,
+                        cooldown_ms: 0,
                     },
                 );
                 let mut session = RoomSession {
@@ -394,6 +402,65 @@ impl RoomQChatSessions {
         }
     }
 
+    /// 频道所属 IM 账号（发送回显的 fromAccount 与去重都靠它）。
+    pub fn accid_for(&self, server_id: &str, channel_id: &str) -> Option<String> {
+        let key = key_of(server_id, channel_id);
+        let guard = self.lock();
+        guard
+            .iter()
+            .find(|(_, session)| session.channels.contains_key(&key))
+            .map(|(accid, _)| accid.clone())
+    }
+
+    /// 冷却窗口（毫秒）：本地下限 1.5s，服务端房间级 `cdTime` 更大时以它为准。
+    pub const SEND_INTERVAL_MS: u64 = 1500;
+
+    /// 发送房间消息：先过冷却（与服务端同口径），再发；失败时清零冷却起点，
+    /// 避免一次网络抖动让用户干等整个 cdTime。
+    pub async fn send(
+        &self,
+        input: QChatSendInput,
+        cooldown_ms: u64,
+    ) -> Result<QChatSendResult, String> {
+        let key = key_of(&input.server_id, &input.channel_id);
+        let client = {
+            let mut guard = self.lock();
+            let Some((_, session)) = guard
+                .iter_mut()
+                .find(|(_, session)| session.channels.contains_key(&key))
+            else {
+                return Err("房间连接已失效，请重新进入房间".to_string());
+            };
+            let Some(channel) = session.channels.get_mut(&key) else {
+                return Err("房间连接已失效，请重新进入房间".to_string());
+            };
+            channel.cooldown_ms = channel.cooldown_ms.max(cooldown_ms);
+            let window = channel.cooldown_ms.max(Self::SEND_INTERVAL_MS);
+            let now = now_ms();
+            if channel.last_sent_at > 0 {
+                let elapsed = now.saturating_sub(channel.last_sent_at);
+                if elapsed < window {
+                    return Err(format!("发送太快，请 {} 秒后再试", window.div_ceil(1000)));
+                }
+            }
+            channel.last_sent_at = now;
+            session.client.clone()
+        };
+        match client.send_message(&input).await {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                let mut guard = self.lock();
+                if let Some(session) = guard
+                    .values_mut()
+                    .find(|session| session.channels.contains_key(&key))
+                    && let Some(channel) = session.channels.get_mut(&key)
+                {
+                    channel.last_sent_at = 0;
+                }
+                Err(err)
+            }
+        }
+    }
     /// 登录态变更：断掉全部会话（旧连接用的是已作废 token）。
     pub fn reset(&self) {
         let drained: Vec<RoomSession> = {
@@ -420,6 +487,13 @@ impl RoomQChatSessions {
         keys.dedup();
         keys
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

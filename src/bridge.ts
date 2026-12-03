@@ -17,10 +17,19 @@ import type {
   NetRequestOptions,
   NetResponse,
   PocketAuthState,
+  PocketAccountList,
   PocketCheckInResult,
+  PocketConversation,
+  PocketDirectMessage,
+  PocketFanpaiCost,
+  PocketFanpaiQuestion,
+  PocketFanpaiResult,
+  PocketMessagePage,
   PocketSmsResult,
+  PocketSpeakPermission,
   PocketVerifyResult,
 } from './types'
+import type { PocketRoomReplyTarget, PocketRoomSendResult } from './preload/ipc-contract'
 
 /** B 站房间信息（与 `common/bilibili-rooms.ts` 同形） */
 export interface BilibiliRoomInfo {
@@ -276,9 +285,26 @@ export interface Channels {
   pocketLogout: ChannelSpec<[], null>
   pocketVerifyLogin: ChannelSpec<[], PocketVerifyResult>
   pocketCheckIn: ChannelSpec<[], PocketCheckInResult>
-  pocketGetFollowedIds: ChannelSpec<[], number[]>
-  pocketFollowMember: ChannelSpec<[userId: number], null>
-  pocketUnfollowMember: ChannelSpec<[userId: number], null>
+  pocketGetFollowedIds: ChannelSpec<[account: string], number[]>
+  pocketFollowMember: ChannelSpec<[userId: number, account: string], null>
+  pocketUnfollowMember: ChannelSpec<[userId: number, account: string], null>
+  pocketGetLinkedAccounts: ChannelSpec<[], PocketAccountList>
+  /** 切换大号 / 小号：服务端换发 token；成功广播 pocketAuthChanged */
+  pocketSwitchLinkedAccount: ChannelSpec<[userId: string], PocketAuthState>
+  /** 私信会话列表；lastTime 省略 = 首页 */
+  pocketGetConversations: ChannelSpec<[lastTime?: number], PocketMessagePage<PocketConversation>>
+  /** 单会话历史；lastTime 省略 = 最新一页 */
+  pocketGetConversationMessages: ChannelSpec<[targetUserId: string, lastTime?: number], PocketMessagePage<PocketDirectMessage>>
+  /** 翻牌价格表；空数组 = 该成员不支持翻牌 */
+  pocketGetFanpaiCosts: ChannelSpec<[memberId: string], PocketFanpaiCost[]>
+  /** 提交翻牌提问（校验与文案对齐 Android） */
+  pocketSubmitFanpaiQuestion: ChannelSpec<[input: PocketFanpaiQuestion], PocketFanpaiResult>
+  /** 发言 / 翻牌门禁结论；fresh 跳过 30s 缓存 */
+  pocketGetSpeakPermission: ChannelSpec<[fresh?: boolean, fanpai?: boolean], PocketSpeakPermission>
+  /** 房间发言（QChat 24/10）；reply 非空即回复态 */
+  pocketSendRoomMessage: ChannelSpec<[serverId: string, channelId: string, text: string, reply?: PocketRoomReplyTarget], PocketRoomSendResult>
+  /** 删除自己发的房间消息 */
+  pocketDeleteRoomMessage: ChannelSpec<[channelId: string, msgIdClient: string, msgTime: number], null>
 }
 
 export type ChannelName = keyof Channels

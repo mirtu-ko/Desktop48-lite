@@ -30,15 +30,21 @@ export const pocketAuthState = ref<PocketAuthState>({ ...LOGGED_OUT })
 if (typeof window !== 'undefined')
   window.mainAPI.pocketAuthExpired?.(() => applyAuthState({ ...LOGGED_OUT }))
 
+// 主进程换号成功（大号 ⇄ 小号）时广播：登录态镜像换成新账号，账号维度缓存按 revision 作废。
+if (typeof window !== undefined)
+  window.mainAPI.pocketAuthChanged?.(state => applyAuthState(state))
+
 /** 是否已拉取过一次登录态（避免未初始化时直播页误判未登录） */
 let initialized = false
 
 /**
- * 账号身份指纹：登录态里没有 userId，用「脱敏手机号 + 昵称 + 凭证保存时刻」当身份。
- * 退出走 LOGGED_OUT（savedAt=0）、换号手机号必变、同账号重登 savedAt 必变，三种都判得出。
+ * 账号身份指纹：优先 userId（换号必变），早期凭证没有 userId 时退回「脱敏手机号 + 昵称」。
+ * savedAt 兜住「同账号重新登录」：凭证版本变了，账号维度的缓存都该重拉。
+ * 与 Rust `pocket::account_key` 同口径——关注 / 未读的写操作靠它拒绝换号后的旧请求。
  */
-function accountKey(state: PocketAuthState): string {
-  return `${state.mobileMasked}|${state.nickname}|${state.savedAt}`
+export function pocketAccountKey(state: PocketAuthState): string {
+  const identity = state.userId || `${state.mobileMasked}|${state.nickname}`
+  return `${state.loggedIn}|${identity}|${state.savedAt}`
 }
 
 /**
@@ -47,10 +53,18 @@ function accountKey(state: PocketAuthState): string {
  * 消息列表接口不带暗号，渲染层这道锁是唯一防线。
  */
 function applyAuthState(next: PocketAuthState): void {
-  if (accountKey(next) !== accountKey(pocketAuthState.value))
+  if (pocketAccountKey(next) !== pocketAccountKey(pocketAuthState.value)) {
     clearSmallRoomUnlocks()
+    authRevision.value++
+  }
   pocketAuthState.value = next
 }
+
+/**
+ * 账号版本号：换号 / 重新登录时自增。异步流程（未读轮询、消息分页、关注同步）在每次
+ * await 之后对比它，避免把上一个账号的结果写进新账号的界面。
+ */
+export const authRevision = ref(0)
 
 /** 拉取当前登录态（读主进程本地凭证，无网络请求） */
 export async function refreshPocketAuthState(): Promise<PocketAuthState> {
@@ -90,6 +104,16 @@ export async function loginByPastedToken(
   clientProfile?: PocketClientProfileId,
 ): Promise<PocketAuthState> {
   const state = await window.mainAPI.pocketLoginByToken(token, mobile, clientProfile)
+  applyAuthState(state)
+  return state
+}
+
+/**
+ * 切换大号 / 小号：主进程调 bigsmall 接口换 token 并落盘，成功后广播 pocketAuthChanged；
+ * 这里同步写一次镜像，避免广播到达前有一段「旧账号」窗口。
+ */
+export async function switchPocketAccount(userId: string): Promise<PocketAuthState> {
+  const state = await window.mainAPI.pocketSwitchLinkedAccount(userId)
   applyAuthState(state)
   return state
 }

@@ -4,9 +4,9 @@
  *   列表复用靠 listSignature + listNeedsReload，上游这段（含 followSignature）必须保留。
  * - 门禁判据在 Rust：上游 TS 的 classifyChannelGate 由 room.rs 实现，渲染层只经
  *   pocketGetRoomGate 取定性结果；改门禁口径要改 Rust，别在这里补一份 TS 版。
- * - QChat 不是进房即订阅：只读版本没有输入框，qchatOptIn 恒 false，消息走 HTTP 轮询；
- *   上游删 connectRoomQChat / disconnectRoomQChat 的改动不要跟。
- * - 无发送 / 删除：sendMessage / deleteOwnMessage 是桩，上游这两个函数的实现不合并。
+ * - QChat 不是进房即订阅：qchatOptIn 默认 false，消息先走 HTTP 轮询，点输入框确认后才建连；
+ *   上游「进房即自动连接」的改动不要跟（会顶掉手机端口袋48）。
+ * - 发送 / 删除保留：sendMessage（24/10 + ACK 回显）与 deleteOwnMessage（HTTP 删除）已接主进程。
  */
 
 /**
@@ -50,7 +50,7 @@ import useFloatPlayersStore from '@renderer/stores/float-players'
 import { useLiveStatusStore } from '@renderer/stores/live-status'
 import { useMemberDirectoryStore } from '@renderer/stores/member-directory'
 import { useBlockedMembersStore, useFollowedMembersStore } from '@renderer/stores/member-flags'
-import { pocketAuthState, refreshPocketAuthState } from '@renderer/stores/pocket-auth'
+import { pocketAccountKey, pocketAuthState, refreshPocketAuthState } from '@renderer/stores/pocket-auth'
 import { latestUnreadTimeOf, unreadCountOf, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { debugLog } from '@renderer/utils/debug'
@@ -421,7 +421,7 @@ export function usePocketRooms() {
   /** 口袋关注 ID；失败返回空数组并由调用方降级（不抛错） */
   async function loadPocketFollowedIds(): Promise<number[]> {
     try {
-      return await window.mainAPI.pocketGetFollowedIds()
+      return await window.mainAPI.pocketGetFollowedIds(pocketAccountKey(pocketAuthState.value))
     }
     catch (error) {
       pocketFollowError.value = error instanceof Error ? error.message : String(error)
@@ -998,8 +998,6 @@ export function usePocketRooms() {
   }
 
   /** 开冷却倒数（自调度 setTimeout，到点自行收尾；切房/卸载由 clearCooldown 收） */
-  // 只读版本暂不触发（发送已停用），保留给将来开放发送时用
-  void startSendCooldown
   function startSendCooldown(): void {
     const cdMs = Math.max(SEND_COOLDOWN_MS, (roomPermission.value?.cdTime ?? 0) * 1000)
     const until = Date.now() + cdMs
@@ -1136,15 +1134,14 @@ export function usePocketRooms() {
   /**
    * 在当前房间发言（文字 / 回复）。
    *
-   * **本版本只读，不实现发送**：主进程没有 `pocketSendRoomMessage` 通道，
-   * 渲染层也不暴露入口。原实现保留在下方注释里备查（24/10 发送 → ACK 回显 → 与 24/11
-   * 推送按 msgIdClient 去重），将来要开放发送时恢复它并在 Rust 侧补 `send_message` 即可。
+   * 链路：24/10 发送 → ACK 回显（Rust 侧已按 msgIdClient 与服务端 ACK 对齐）→
+   * 本地按 msgIdClient 与随后 24/11 的推送去重。冷却 / 禁言 / 关注关系都在主进程兜底一次，
+   * 这里的前置判断只为给出更快的反馈。
    */
-  async function sendMessage(_text: string): Promise<{ ok: boolean, message?: string }> {
-    return { ok: false, message: '本版本不支持在房间发言' }
+  async function sendMessage(text: string): Promise<{ ok: boolean, message?: string }> {
+    return sendMessageWithQChat(text)
   }
 
-  /* 原发送实现（仅读取开关，不会被执行）：
   async function sendMessageWithQChat(text: string): Promise<{ ok: boolean, message?: string }> {
     const channel = activeChannel
     if (!channel || chatStatus.value !== 'ready')
@@ -1183,16 +1180,15 @@ export function usePocketRooms() {
       sendBusy.value = false
     }
   }
-  */
 
   /**
-   * 删除自己发的消息。**本版本只读，不实现删除**（同 `sendMessage`）。
+   * 删除自己发的消息：走 HTTP 删除接口（QChat 协议没有删除命令），
+   * 成功后本地摘除——回包不带新消息，轮询也不会补回（服务端已删）。
    */
-  async function deleteOwnMessage(_message: PocketRoomMessageView): Promise<{ ok: boolean, message?: string }> {
-    return { ok: false, message: '本版本不支持删除房间消息' }
+  async function deleteOwnMessage(message: PocketRoomMessageView): Promise<{ ok: boolean, message?: string }> {
+    return deleteOwnMessageWithHttp(message)
   }
 
-  /* 原删除实现：
   async function deleteOwnMessageWithHttp(message: PocketRoomMessageView): Promise<{ ok: boolean, message?: string }> {
     const channel = activeChannel
     if (!channel)
@@ -1208,7 +1204,6 @@ export function usePocketRooms() {
     messages.value = messages.value.filter(item => item.id !== message.id)
     return { ok: true }
   }
-  */
 
   /**
    * 实时推送的可见性（与 HTTP 两档口径对齐）：「全部消息」全收；
@@ -2027,6 +2022,16 @@ export function usePocketRooms() {
     })
   }
 
+  // 换号（大小号切换 / 重新登录成另一个账号）：主进程已拆掉房间连接、清了账号缓存，
+  // 渲染层的 QChat 授权与消息流必须同步复位，否则仍显示「已连接」并拿旧账号的消息
+  watch(() => pocketAccountKey(pocketAuthState.value), () => {
+    qchatOptIn.value = false
+    qchatStatus.value = 'disconnected'
+    qchatHint.value = ''
+    clearChat()
+    void load()
+  })
+
   // 登录态变化（在设置页登录/退出后回到本页）：重新首灌；退出即撤回连接授权并退订
   watch(loggedIn, (value) => {
     if (!value) {
@@ -2117,6 +2122,9 @@ export function usePocketRooms() {
     applyRoomFollowSource,
     /** 口袋账号关注成功后维护镜像（见 notePocketFollow） */
     notePocketFollow,
+
+    /** 该 userId 是否是官方频道（袋王 / 各团官方号）：官方号无队伍归属，也没有翻牌业务 */
+    isOfficialAccount,
 
     /** 切回页面时列表是否需要整表重拉（复用窗口 + 成员集合签名），见 onActivated */
     listNeedsReload,

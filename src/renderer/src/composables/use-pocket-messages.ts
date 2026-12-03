@@ -1,0 +1,159 @@
+import type { PocketConversation, PocketMessagePage } from '@preload/ipc-contract'
+import { pocketAccountKey, pocketAuthErrorMessage, pocketAuthState } from '@renderer/stores/pocket-auth'
+import { toConversationPage, toDirectMessagePage } from '@renderer/utils/pocket-direct-message'
+import { ref, shallowRef } from 'vue'
+
+/**
+ * 会话列表与聊天记录各自分页：两条游标、两个加载闸门互不干扰。
+ *
+ * 游标（lastTime）是服务端回的时间戳，不是页码；`seenCursors` 记已用过的游标，
+ * 服务端在尾页重复回同一个 lastTime 时能立刻停手，不会无限「加载更多」。
+ * `revision` 是作废令牌：切会话 / 切账号时自增，让在途请求的结果直接丢掉，
+ * 避免上一个会话的消息落到新会话的列表里。
+ */
+function useMessagePages<T extends { id: string }>(fetchPage: (lastTime: number) => Promise<PocketMessagePage<T>>) {
+  const items = shallowRef<T[]>([])
+  const cursor = ref(0)
+  const loading = ref(false)
+  const error = ref('')
+  const seenCursors = new Set<number>()
+  let revision = 0
+  let requestedCursor = 0
+
+  function cancelPending() {
+    revision++
+    loading.value = false
+  }
+
+  function reset() {
+    cancelPending()
+    items.value = []
+    cursor.value = 0
+    error.value = ''
+    requestedCursor = 0
+    seenCursors.clear()
+  }
+
+  async function load(from = 0) {
+    if (loading.value)
+      return false
+    const request = revision
+    requestedCursor = from
+    loading.value = true
+    error.value = ''
+    try {
+      const page = await fetchPage(from)
+      if (request !== revision)
+        return false
+
+      if (from === 0)
+        seenCursors.clear()
+      seenCursors.add(from)
+      const next = from ? [...items.value] : []
+      const ids = new Set(next.map(item => item.id))
+      for (const item of page.items) {
+        if (item.id && ids.has(item.id))
+          continue
+        ids.add(item.id)
+        next.push(item)
+      }
+      items.value = next
+      cursor.value = page.items.length && !seenCursors.has(page.lastTime) ? page.lastTime : 0
+      return true
+    }
+    catch (reason) {
+      if (request === revision)
+        error.value = pocketAuthErrorMessage(reason)
+      return false
+    }
+    finally {
+      if (request === revision)
+        loading.value = false
+    }
+  }
+
+  return {
+    items,
+    cursor,
+    loading,
+    error,
+    load,
+    loadMore: () => cursor.value ? load(cursor.value) : Promise.resolve(false),
+    retry: () => load(requestedCursor),
+    cancelPending,
+    reset,
+  }
+}
+
+/** 最近一次拉取到的消息盒是否存在未读（消息盒没有后台轮询，供房间/消息切换条展示红点） */
+export const hasUnreadPocketMessages = ref(false)
+
+let unreadCheckRevision = 0
+let unreadCheckInflight: Promise<void> | undefined
+
+/**
+ * 轻量探测消息盒首页是否有未读：切回房间页 / 消息页时刷新红点。
+ * 失败静默——红点只是提示，不该因为一次网络抖动弹错误。
+ */
+export function refreshUnreadPocketMessages(): Promise<void> {
+  if (!pocketAuthState.value.loggedIn) {
+    unreadCheckRevision++
+    hasUnreadPocketMessages.value = false
+    return Promise.resolve()
+  }
+  if (unreadCheckInflight)
+    return unreadCheckInflight
+  const owner = pocketAccountKey(pocketAuthState.value)
+  const revision = unreadCheckRevision
+  const task: Promise<void> = window.mainAPI.pocketGetConversations(0).then((page) => {
+    if (revision !== unreadCheckRevision || pocketAccountKey(pocketAuthState.value) !== owner)
+      return
+    hasUnreadPocketMessages.value = toConversationPage(page.items as unknown[]).some(item => item.unreadCount > 0)
+  }).catch(() => {
+    // 红点仅作轻量提示，拉取失败静默降级
+  }).finally(() => {
+    if (unreadCheckInflight === task)
+      unreadCheckInflight = undefined
+  })
+  unreadCheckInflight = task
+  return task
+}
+
+export function usePocketMessages() {
+  const selected = shallowRef<PocketConversation | null>(null)
+  const conversations = useMessagePages((lastTime) => {
+    return window.mainAPI.pocketGetConversations(lastTime).then((page) => {
+      // 主进程只回原始条目（含 64 位 ID 字符串化），会话形状与媒体归一在渲染层做
+      const items = toConversationPage(page.items as unknown[])
+      const mapped: PocketMessagePage<PocketConversation> = { items, lastTime: page.lastTime }
+      if (lastTime === 0)
+        hasUnreadPocketMessages.value = items.some(item => item.unreadCount > 0)
+      else if (items.some(item => item.unreadCount > 0))
+        hasUnreadPocketMessages.value = true
+      return mapped
+    })
+  })
+  const history = useMessagePages((lastTime) => {
+    const targetUserId = selected.value?.targetUserId
+    if (!targetUserId)
+      throw new Error('当前无法读取此会话的聊天记录')
+    return window.mainAPI.pocketGetConversationMessages(targetUserId, lastTime).then(page =>
+      ({ items: toDirectMessagePage(page.items as unknown[]), lastTime: page.lastTime }),
+    )
+  })
+
+  function selectConversation(next: PocketConversation | null) {
+    history.reset()
+    selected.value = next
+  }
+
+  function reset() {
+    unreadCheckRevision++
+    unreadCheckInflight = undefined
+    hasUnreadPocketMessages.value = false
+    conversations.reset()
+    selectConversation(null)
+  }
+
+  return { selected, conversations, history, selectConversation, reset }
+}

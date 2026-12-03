@@ -13,9 +13,11 @@
  *
  * 失败一律静默降级：连接不上只回调 status，不影响直播播放（与 B 站弹幕同一策略）。
  */
+import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import type { PocketChatMessage } from '@renderer/utils/pocket-chat-message'
 import { debugLog } from '@renderer/utils/debug'
 import { normalizePocketChatMessage } from '@renderer/utils/pocket-chat-message'
+import { watch } from 'vue'
 
 export type PocketChatStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected'
 
@@ -59,6 +61,21 @@ interface ChatroomEntry {
 
 /** 按聊天室 ID 在册的会话；渲染进程内每个聊天室最多一条连接 */
 const entries = new Map<string, ChatroomEntry>()
+
+/**
+ * 换号（大小号切换 / 登录成另一个账号）：主进程已把全部弹幕会话拆了，
+ * 渲染层的在册记录必须一起清空并告知订阅者，否则 UI 仍以为连着、消息永不回流。
+ */
+watch(() => pocketAccountKey(pocketAuthState.value), () => {
+  for (const entry of entries.values()) {
+    entry.dead = true
+    entry.unsubscribe?.()
+    entry.unsubscribe = null
+    for (const subscriber of entry.subscribers)
+      subscriber.onStatus?.('disconnected', '口袋账号已切换，正在重新连接')
+  }
+  entries.clear()
+})
 
 /** 摘掉一个订阅者；订阅者清空即转墓碑（退批次订阅 + 通知主进程退订） */
 function removeSubscriber(entry: ChatroomEntry, subscriber: ChatroomSubscriber): void {
