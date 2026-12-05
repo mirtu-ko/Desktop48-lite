@@ -57,7 +57,12 @@ pub(crate) async fn dispatch(
             ctx.danmaku_sessions.stop(room_id, &caller_label(caller));
             Ok(Value::Null)
         }
-        "bilibiliRoomInfos" => to_value(&ctx.bilibili.room_infos(&ctx.bilibili_http).await),
+        // 房间信息：渲染层以实时标题 + 开播态裁决该不该接这间房的弹幕；
+        // force=true 供「开播瞬间标题未改」的退避重试绕过缓存
+        "bilibiliRoomInfos" => {
+            let force = args.first().and_then(Value::as_bool).unwrap_or(false);
+            to_value(&ctx.bilibili.room_infos(&ctx.bilibili_http, force).await)
+        }
 
         other => Err(format!("未实现的通道: {other}")),
     }

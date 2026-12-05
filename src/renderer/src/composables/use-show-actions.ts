@@ -4,9 +4,9 @@
  * - 纯函数（isShowLive / showLockedHint / isTodayShow）不依赖组件上下文，可在 computed / 模板里直接调用；
  * - useShowActions 负责「点了之后做什么」：进行中开直播窗，其余弹提示说明原因，历史公演开回放窗。
  */
+import type { BilibiliRoomHint } from '@common/bilibili-rooms'
 import type { OpenLive } from '@renderer/services/api-types'
 import useFloatPlayersStore from '@renderer/stores/float-players'
-import { resolveBilibiliRoomIdAsync } from '@renderer/utils/bilibili-room'
 import Constants from '@renderer/utils/constants'
 import { debugLog } from '@renderer/utils/debug'
 import Tools from '@renderer/utils/tools'
@@ -43,6 +43,19 @@ export function isTodayShow(show: Pick<OpenLive, 'stime'>): boolean {
     && date.getDate() === now.getDate()
 }
 
+/**
+ * 公演 → B 站直播间的匹配线索：团体取第一支队伍（联合公演线上只占一间团体房），
+ * 队伍名与标题文本全带上，供播放窗在实时房间标题里找佐证
+ */
+export function hintOfShow(show: Pick<OpenLive, 'title' | 'subTitle' | 'teamList'>): BilibiliRoomHint {
+  const teams = show.teamList ?? []
+  return {
+    groupId: teams[0]?.groupId,
+    teamNames: teams.map(team => team.teamName).filter(Boolean),
+    texts: [show.title, show.subTitle].filter((text): text is string => !!text),
+  }
+}
+
 /** 筛选进行中的公演、按开演时间升序并归一化封面地址（默认不截断，保留总数供标题计数） */
 export function pickOngoingShows(shows: readonly OpenLive[], limit?: number): OpenLive[] {
   const list = shows
@@ -70,11 +83,9 @@ export function useShowActions() {
       return
     }
     debugLog('show', `公演选路: ${show.liveId} 进行中 → 进入直播链（LivePlayer, source=open）`, show)
-    // 弹幕房间三级解析：groupId → 标题文本 → 在播官方房间标题兜底；全部落空则无弹幕入口
-    const bilibiliRoomId = await resolveBilibiliRoomIdAsync({
-      groupId: show.teamList?.[0]?.groupId,
-      texts: [show.title, show.subTitle],
-    })
+    // 弹幕房间只带线索，不下结论：是否该接由播放窗按实时标题 + 开播态裁决（此处 await 会把
+    // 开窗拖到最坏 10 秒，且一次判无就把整场弹幕丢掉）
+    const bilibiliHint = hintOfShow(show)
     openLive({
       liveId: show.liveId,
       nickname: show.teamList?.[0]?.teamName || '',
@@ -85,7 +96,7 @@ export function useShowActions() {
       avatar: show.coverPath,
       liveType: 1,
       liveMode: 0,
-      bilibiliRoomId,
+      bilibiliHint,
     })
   }
 

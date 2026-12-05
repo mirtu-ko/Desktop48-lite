@@ -4,7 +4,7 @@
  * - 无自动更新：use-updater、更新说明预览、下载进度全部移除，版本行是静态 Releases 入口。
  * - 无缓存占用统计与清理（Tauri 的 WebView 缓存口径与 Electron 不同，全量清理会连 localStorage 偏好一起清）。
  */
-import { Connection, Refresh } from '@element-plus/icons-vue'
+import { Close, Connection, Refresh } from '@element-plus/icons-vue'
 import { trackEvent } from '@renderer/utils/umami'
 import { ElMessage } from 'element-plus'
 import { onMounted, ref } from 'vue'
@@ -169,83 +169,96 @@ async function handleCopyDiagnose() {
   <el-dialog
     v-model="diagnoseDialogVisible"
     title="网络诊断结果"
-    width="min(820px, calc(100vw - 32px))"
+    class="detail-card-dialog detail-dialog"
+    modal-class="detail-card-overlay"
+    :show-close="false"
     align-center
-    class="setting-dialog"
     append-to-body
   >
-    <template #header>
-      <div class="dialog-head">
-        <span class="dialog-head-icon icon-tile" :style="{ '--tile-color': 'var(--color-shows)' }">
-          <el-icon :size="18"><Connection /></el-icon>
-        </span>
-        <span class="dialog-head-title">网络诊断结果</span>
-      </div>
-    </template>
-    <div v-if="diagnosing" class="verify-loading">
-      <span class="verify-spinner" />
-      <span>正在检测核心服务域名与口袋客户端身份…</span>
-    </div>
-    <template v-else-if="diagnoseResults.length">
-      <p class="diagnose-summary">
-        共检测 {{ diagnoseResults.length }} 个目标。结果仅供参考：HTTP 403 表示服务端可达但拒绝访问，需结合各身份行区分地区策略与客户端限制。
-      </p>
-      <div class="diagnose-grid">
-        <div
-          v-for="item in diagnoseResults"
-          :key="`${item.label}|${item.url}`"
-          class="diagnose-item"
-        >
-          <div class="diagnose-head">
-            <span class="diagnose-label">{{ item.label }}</span>
-            <el-tag
-              size="small"
-              :type="diagnoseVerdict(item).type"
+    <div class="detail-card">
+      <div class="detail-pane">
+        <div class="detail-pane-head">
+          <span class="icon-tile" :style="{ '--tile-color': 'var(--color-shows)' }">
+            <el-icon :size="16"><Connection /></el-icon>
+          </span>
+          <span class="detail-pane-title">网络诊断结果</span>
+          <span v-if="diagnoseResults.length" class="detail-pane-sub">
+            {{ diagnoseResults.length }} 个目标
+          </span>
+        </div>
+
+        <div class="detail-dialog-body detail-scroll">
+          <p v-if="diagnosing" class="detail-dialog-state" role="status">
+            正在检测核心服务域名与口袋客户端身份…
+          </p>
+          <template v-else-if="diagnoseResults.length">
+            <p class="diagnose-summary">
+              结果仅供参考：HTTP 403 表示服务端可达但拒绝访问，需结合各身份行区分地区策略与客户端限制。
+            </p>
+            <div class="diagnose-grid">
+              <div
+                v-for="item in diagnoseResults"
+                :key="`${item.label}|${item.url}`"
+                class="diagnose-item"
+              >
+                <div class="diagnose-head">
+                  <span class="diagnose-label">{{ item.label }}</span>
+                  <el-tag
+                    size="small"
+                    :type="diagnoseVerdict(item).type"
+                  >
+                    {{ diagnoseVerdict(item).label }}
+                  </el-tag>
+                </div>
+                <div class="diagnose-detail">
+                  {{ item.status === null ? '无响应' : `HTTP ${item.status}` }} · {{ item.ms }}ms
+                  <span
+                    v-if="diagnoseNote(item)"
+                    class="diagnose-note"
+                  >{{ diagnoseNote(item) }}</span>
+                  <span
+                    v-if="item.detail"
+                    class="diagnose-note diagnose-note--body"
+                  >{{ item.detail }}</span>
+                </div>
+              </div>
+            </div>
+          </template>
+          <p v-else class="detail-dialog-note">
+            诊断未返回结果，请点击「重新诊断」重试
+          </p>
+        </div>
+
+        <div class="detail-dialog-actions is-split">
+          <el-button
+            :disabled="!diagnoseResults.length || diagnosing"
+            @click="handleCopyDiagnose"
+          >
+            复制结果
+          </el-button>
+          <div class="detail-dialog-actions-group">
+            <el-button
+              :disabled="diagnosing"
+              @click="handleDiagnose"
             >
-              {{ diagnoseVerdict(item).label }}
-            </el-tag>
-          </div>
-          <div class="diagnose-detail">
-            {{ item.status === null ? '无响应' : `HTTP ${item.status}` }} · {{ item.ms }}ms
-            <span
-              v-if="diagnoseNote(item)"
-              class="diagnose-note"
-            >{{ diagnoseNote(item) }}</span>
-            <span
-              v-if="item.detail"
-              class="diagnose-note diagnose-note--body"
-            >{{ item.detail }}</span>
+              重新诊断
+            </el-button>
+            <el-button
+              type="primary"
+              @click="diagnoseDialogVisible = false"
+            >
+              关闭
+            </el-button>
           </div>
         </div>
       </div>
-    </template>
-    <div v-else class="empty-hint">
-      诊断未返回结果，请点击「重新诊断」重试
+
+      <button class="detail-close" title="关闭" @click="diagnoseDialogVisible = false">
+        <el-icon :size="15">
+          <Close />
+        </el-icon>
+      </button>
     </div>
-    <template #footer>
-      <div class="diagnose-dialog-footer">
-        <el-button
-          :disabled="!diagnoseResults.length || diagnosing"
-          @click="handleCopyDiagnose"
-        >
-          复制结果
-        </el-button>
-        <div class="diagnose-dialog-actions">
-          <el-button
-            :disabled="diagnosing"
-            @click="handleDiagnose"
-          >
-            重新诊断
-          </el-button>
-          <el-button
-            type="primary"
-            @click="diagnoseDialogVisible = false"
-          >
-            关闭
-          </el-button>
-        </div>
-      </div>
-    </template>
   </el-dialog>
 </template>
 
@@ -257,29 +270,16 @@ async function handleCopyDiagnose() {
   color: var(--el-text-color-secondary);
 }
 
-.diagnose-dialog-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.diagnose-dialog-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
 /* 诊断结果网格：两列，单格 = 名称 + 徽标 / 状态摘要 + 说明；窄窗自动降为单列 */
 .diagnose-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 8px 14px;
+  gap: 8px 12px;
 }
 
 .diagnose-item {
-  padding: 8px 12px;
-  border: 1px dashed var(--el-border-color-lighter);
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color-extra-light);
   border-radius: var(--radius-md);
 }
 
@@ -315,26 +315,5 @@ async function handleCopyDiagnose() {
   word-break: break-all;
 }
 
-/* 弹窗头部：图标磁贴 + 标题（骨架同设置卡片的 row-icon，尺寸缩小以适配弹窗头；两个弹窗共用） */
-.dialog-head {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  /* 留出右上角关闭按钮的位置，长标题不会被压住 */
-  padding-right: 24px;
-}
-
-.dialog-head-icon {
-  width: 30px;
-  height: 30px;
-}
-
-.dialog-head-title {
-  font-size: 16px;
-  font-weight: 600;
-  line-height: 1.3;
-  color: var(--el-text-color-primary);
-}
-
-
+/* 弹窗头部图标磁贴已改到 .detail-pane-head，旧骨架不再使用 */
 </style>

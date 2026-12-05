@@ -62,8 +62,22 @@ pub struct FloatPlayerPayload {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    /// 公演 → B 站直播间的匹配线索（与 `common/bilibili-rooms.ts` 的 `BilibiliRoomHint` 同形）。
+    /// 只带线索不带房间号：房间该不该接，得看它此刻的标题与开播态。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bilibili_room_id: Option<i64>,
+    pub bilibili_hint: Option<BilibiliRoomHint>,
+}
+
+/// 公演 → B 站直播间的匹配线索（对照 TypeScript `BilibiliRoomHint`）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BilibiliRoomHint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_names: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texts: Option<Vec<String>>,
 }
 
 /// 窗口矩形（DIP）。
@@ -120,6 +134,13 @@ impl FloatWindows {
         self.guard()
             .get(&key_of(kind, live_id))
             .map(|record| record.payload.clone())
+    }
+
+    /// 本窗的直播类型（电台 `2` / 视频 `1` / 未知）：定形时沿用建窗的缩放档位。
+    pub fn live_type_of(&self, label: &str) -> Option<i64> {
+        self.guard()
+            .get(label)
+            .and_then(|record| record.payload.live_type)
     }
 
     /// 本窗尺寸交给自动定形（元数据到达 / 旋屏）。
@@ -287,6 +308,20 @@ pub fn float_bar_height(window_width: f64) -> f64 {
     (FLOAT_BAR_HEIGHT_MIN + (FLOAT_BAR_HEIGHT - FLOAT_BAR_HEIGHT_MIN) * progress).round()
 }
 
+/// 电台窗（`liveType == 2`）的初始尺寸对普通播放窗的缩放。
+/// 电台没有视频轨，窗口里只是一张轮播图 + 播放控制，按视频窗的尺寸开窗显得空得慌；
+/// 缩到 75% 后仍高于最小尺寸，轮播图与控制条都还放得下。
+pub const FLOAT_RADIO_WINDOW_SCALE: f64 = 0.75;
+
+/// 建窗缩放：电台（`liveType == 2`）缩到 75%，其余比例不变（回放与直播同一条判据）。
+pub fn resolve_float_window_scale(live_type: Option<i64>) -> f64 {
+    if live_type == Some(2) {
+        FLOAT_RADIO_WINDOW_SCALE
+    } else {
+        1.0
+    }
+}
+
 /// 建窗初始宽高比：公演（`source === "open"`）直接开 16:9 横屏窗，
 /// 个人直播 / 回放与电台默认 9:16 兜底。
 /// 对照 Electron `resolveInitialFloatAspect`；lite 的工作区几何整体搬到了主进程侧，
@@ -323,7 +358,10 @@ fn initial_min_video_width(aspect: f64) -> f64 {
 
 /// 计算播放窗尺寸（含标题栏）：视频区在比例框内内接，结果不小于最小尺寸。
 /// 栏高由宽度决定而宽度又受可用高度（含栏高）约束，故迭代到不动点（最多 4 轮）。
-pub fn compute_initial_window_size(aspect: f64, area: Area) -> Size {
+///
+/// `video_scale` 只缩放视频区（标题栏不缩）：电台窗按比值缩到 75%，宽高比与
+/// 「总高 − 栏高」的关系都不变，只是整体小一号；缩完仍夹回最小尺寸，小屏上不会缩成不可用的窗。
+pub fn compute_initial_window_size(aspect: f64, area: Area, video_scale: f64) -> Size {
     let min_video_w = initial_min_video_width(aspect);
     let width_ratio = lerp_ratio(
         area.width,
@@ -351,9 +389,11 @@ pub fn compute_initial_window_size(aspect: f64, area: Area) -> Size {
             .max((min_video_w / aspect).round())
             .min(area.height - chrome_h - FLOAT_EDGE_MARGIN * 2.0);
         let video = fit_aspect_in_box(aspect, max_w, max_h);
+        let video_w = (video.w * video_scale).round();
+        let video_h = (video.h * video_scale).round();
         Size {
-            w: (video.w + chrome_w).max(FLOAT_MIN_WIDTH),
-            h: (video.h + chrome_h).max(FLOAT_MIN_HEIGHT),
+            w: (video_w + chrome_w).max(FLOAT_MIN_WIDTH),
+            h: (video_h + chrome_h).max(FLOAT_MIN_HEIGHT),
         }
     };
 
@@ -477,7 +517,9 @@ pub fn open(
     let area = anchor_area(app);
     // 公演横屏、个人直播竖屏：建窗即定形，别等首帧元数据回来再跳一次
     let aspect = resolve_initial_float_aspect(payload.source.as_deref());
-    let size = compute_initial_window_size(aspect, area);
+    // 电台窗口里没有视频轨，按 75% 开窗；其余类型保持原尺寸
+    let size =
+        compute_initial_window_size(aspect, area, resolve_float_window_scale(payload.live_type));
     // 载荷随后交给 record（会被 move），先把日志要用的来源留一份
     let source_label = payload.source.clone().unwrap_or_else(|| "-".to_string());
     let (x, y) = resolve_float_window_position(area, size, windows.count());
@@ -686,9 +728,10 @@ mod tests {
             width: 1440.0,
             height: 900.0,
         };
-        let show = compute_initial_window_size(resolve_initial_float_aspect(Some("open")), area);
+        let show =
+            compute_initial_window_size(resolve_initial_float_aspect(Some("open")), area, 1.0);
         assert!(show.w > show.h, "公演窗应横屏: {}×{}", show.w, show.h);
-        let live = compute_initial_window_size(resolve_initial_float_aspect(None), area);
+        let live = compute_initial_window_size(resolve_initial_float_aspect(None), area, 1.0);
         assert!(live.w < live.h, "个人直播窗应竖屏: {}×{}", live.w, live.h);
         // 两档都要装得下，别为了比例把窗口顶出工作区
         for size in [show, live] {
@@ -706,6 +749,7 @@ mod tests {
                 width: 1280.0,
                 height: 800.0,
             },
+            1.0,
         );
         let large = compute_initial_window_size(
             FLOAT_DEFAULT_ASPECT,
@@ -715,6 +759,7 @@ mod tests {
                 width: 1920.0,
                 height: 1080.0,
             },
+            1.0,
         );
         // 竖屏：越高的工作区给出越高的窗口，且始终在工作区内
         assert!(large.h >= small.h);
@@ -730,9 +775,67 @@ mod tests {
             width: 1280.0,
             height: 720.0,
         };
-        let size = compute_initial_window_size(16.0 / 9.0, area);
+        let size = compute_initial_window_size(16.0 / 9.0, area, 1.0);
         assert!(size.w <= area.width);
         assert!(size.h <= area.height);
+    }
+
+    /// 电台窗（`liveType == 2`）缩到 75%，其余类型保持原尺寸。
+    #[test]
+    fn radio_window_scale_only_applies_to_radio() {
+        assert_eq!(
+            resolve_float_window_scale(Some(2)),
+            FLOAT_RADIO_WINDOW_SCALE
+        );
+        assert_eq!(resolve_float_window_scale(Some(1)), 1.0);
+        assert_eq!(resolve_float_window_scale(None), 1.0);
+    }
+
+    /// 缩放只作用在视频区：标题栏高度不缩，整窗小一号且仍在工作区内。
+    #[test]
+    fn radio_window_shrinks_video_but_keeps_bar() {
+        let area = Area {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        for aspect in [9.0 / 16.0, 16.0 / 9.0] {
+            let full = compute_initial_window_size(aspect, area, 1.0);
+            let radio = compute_initial_window_size(aspect, area, FLOAT_RADIO_WINDOW_SCALE);
+            assert!(
+                radio.w < full.w && radio.h < full.h,
+                "电台窗应更小: {aspect} 全尺寸 {}×{} vs 电台 {}×{}",
+                full.w,
+                full.h,
+                radio.w,
+                radio.h
+            );
+            assert!(radio.w <= area.width && radio.h <= area.height);
+            // 栏高由宽度决定，两档窗口的栏高不同；扣掉各自的栏高后，视频区正好是 75%。
+            let video_full = full.h - float_bar_height(full.w);
+            let video_radio = radio.h - float_bar_height(radio.w);
+            assert!(
+                (video_radio - video_full * FLOAT_RADIO_WINDOW_SCALE).abs() <= 2.0,
+                "视频区应缩到 75%: {aspect} {video_full} → {video_radio}"
+            );
+        }
+    }
+
+    /// 工作区极小的时候缩放不能把窗口缩到不可用：一律夹回最小尺寸。
+    #[test]
+    fn radio_window_clamps_to_min_size() {
+        let area = Area {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        for aspect in [9.0 / 16.0, 16.0 / 9.0] {
+            let size = compute_initial_window_size(aspect, area, FLOAT_RADIO_WINDOW_SCALE);
+            assert_eq!(size.w, FLOAT_MIN_WIDTH);
+            assert_eq!(size.h, FLOAT_MIN_HEIGHT);
+        }
     }
 
     #[test]
@@ -755,7 +858,7 @@ mod tests {
             live_mode: None,
             source: None,
             avatar: None,
-            bilibili_room_id: None,
+            bilibili_hint: None,
         }
     }
 
@@ -771,7 +874,7 @@ mod tests {
             height: 1140.0,
         };
         for aspect in [9.0 / 16.0, 16.0 / 9.0, 1.0] {
-            let size = compute_initial_window_size(aspect, area);
+            let size = compute_initial_window_size(aspect, area, 1.0);
             // 渲染层的真实可用区：整数窗口减掉栏高
             let bar = float_bar_height(size.w);
             let box_w = size.w;

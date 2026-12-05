@@ -71,7 +71,14 @@ pub(crate) async fn dispatch(
                 return Ok(Value::Null);
             }
             let area = crate::float_window::anchor_area(&ctx.app_handle()?);
-            let size = crate::float_window::compute_initial_window_size(aspect, area);
+            // 电台窗建窗就缩到 75%，自动定形要沿用同一档位，否则首帧元数据一回就把窗撑回去
+            let size = crate::float_window::compute_initial_window_size(
+                aspect,
+                area,
+                crate::float_window::resolve_float_window_scale(
+                    ctx.floats.live_type_of(window.label()),
+                ),
+            );
             // 保持右上角不动：变宽时向左扩，不会顶出屏幕。
             // 位置与尺寸都用**逻辑像素（DIP）**：inner_size 是物理像素，
             // 直接混用会在 2x 屏上得到双倍尺寸。

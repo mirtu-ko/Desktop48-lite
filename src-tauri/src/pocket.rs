@@ -660,7 +660,7 @@ impl PocketAccount {
                 }
             })?;
         // 服务端可能在任何响应里刷新 `klbrsk`（`postKey|postKeyVersion`），
-        // 后续请求的 `pa` 要用最新值；缺失时沿用上一次 / wasm 快照。
+        // 后续请求的 `pa` 要用最新值；缺失时沿用上一次 / 2021 年快照。
         if let Some(raw) = response
             .headers()
             .get("klbrsk")

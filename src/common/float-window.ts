@@ -47,6 +47,18 @@ export const FLOAT_DEFAULT_ASPECT = 9 / 16
 export const FLOAT_MIN_WIDTH = 240
 export const FLOAT_MIN_HEIGHT = 160
 
+/**
+ * 电台窗（`liveType === 2`）的初始尺寸对普通播放窗的缩放。
+ * 电台没有视频轨，窗口里只是一张轮播图 + 播放控制，按视频窗的尺寸开窗显得空得慌；
+ * 缩到 75% 后仍高于最小尺寸，轮播图与控制条都还放得下。
+ */
+export const FLOAT_RADIO_WINDOW_SCALE = 0.75
+
+/** 建窗缩放：电台（`liveType === 2`）缩到 75%，其余比例不变（回放与直播同一条判据）。 */
+export function resolveFloatWindowScale(liveType?: number): number {
+  return liveType === 2 ? FLOAT_RADIO_WINDOW_SCALE : 1
+}
+
 /** 在 box 内为给定宽高比内接出最大矩形（宽优先，超高再回缩），即窗口视频区尺寸 */
 export function fitAspectInBox(aspect: number, boxW: number, boxH: number): WindowSize {
   let w = boxW
@@ -140,8 +152,15 @@ function initialRatios(workArea: Pick<WorkArea, 'width' | 'height'>): { width: n
  *
  * 栏高由窗口宽决定，而宽度又受可用高度（含栏高）约束：先按上端估一轮，
  * 再把算出的宽度回代，收敛后栏高与宽度才自洽（窄窗省下的栏高归视频区）。
+ *
+ * `videoScale` 只缩放视频区（标题栏不缩）：电台窗按比值缩到 75%，宽高比与
+ * 「总高 − 栏高」的关系都不变，只是整体小一号；缩完仍夹回最小尺寸，小屏上不会缩成不可用的窗。
  */
-export function computeInitialWindowSize(aspect: number, workArea: WorkArea): WindowSize {
+export function computeInitialWindowSize(
+  aspect: number,
+  workArea: WorkArea,
+  videoScale = 1,
+): WindowSize {
   const minVideoW = initialMinVideoWidth(aspect)
   const ratios = initialRatios(workArea)
 
@@ -158,9 +177,11 @@ export function computeInitialWindowSize(aspect: number, workArea: WorkArea): Wi
       workArea.height - bar - FLOAT_EDGE_MARGIN * 2,
     )
     const video = fitAspectInBox(aspect, maxW, maxH)
+    const videoW = Math.round(video.w * videoScale)
+    const videoH = Math.round(video.h * videoScale)
     return {
-      w: Math.max(FLOAT_MIN_WIDTH, video.w),
-      h: Math.max(FLOAT_MIN_HEIGHT, video.h + bar),
+      w: Math.max(FLOAT_MIN_WIDTH, videoW),
+      h: Math.max(FLOAT_MIN_HEIGHT, videoH + bar),
     }
   }
 

@@ -194,8 +194,9 @@ export interface FloatPlayerPayload {
   source?: string
   /** open 模式下的顶部头像（公演封面，完整 URL） */
   avatar?: string
-  /** 该公演在 B 站的直播间号（真实号；短号也接受）。渲染端按团体映射，个人直播缺省 */
-  bilibiliRoomId?: number
+  /** 该公演在 B 站直播间的匹配线索。只带线索不带房间号：房间该不该接，由播放窗按
+   * 实时标题 + 开播态裁决（见 utils/bilibili-room.ts），个人直播缺省 */
+  bilibiliHint?: import('../common/bilibili-rooms').BilibiliRoomHint
 }
 
 // ===== 口袋48账号 =====
@@ -769,8 +770,11 @@ interface StaticIpcInvokeMap {
 
   // ===== B 站直播间信息 =====
   // 对端：main/bilibili/room-info.ts
-  /** 五个团体官方直播间的标题与开播状态（主进程缓存 5 分钟，失败房间以空标题占位） */
-  bilibiliRoomInfos: InvokeSpec<[], import('../common/bilibili-rooms').BilibiliRoomInfo[]>
+  /**
+   * 五个团体官方直播间的实时标题与开播状态（主进程缓存：成功 5 分钟、失败 30 秒；
+   * force=true 绕过缓存，供「开播瞬间标题未改」的退避重试）；失败的房间以空标题占位
+   */
+  bilibiliRoomInfos: InvokeSpec<[force?: boolean], import('../common/bilibili-rooms').BilibiliRoomInfo[]>
 }
 
 type TaskInvokeMap = {

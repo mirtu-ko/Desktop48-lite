@@ -142,15 +142,15 @@ fn app_info_json_for(device_id: &str) -> String {
 
 /// `pa` 的 MD5 密钥，对应 APK 里 `klbrsk` 响应头下发的 `postKey`。
 ///
-/// wasm 里把常量存成 `-ejrw9u345h32u@#&%^#G`：首字符 `-` 只用于去掉 UUID
-/// 的连字符，参与 MD5 的是去掉首字符后的 20 字节。它是 wasm 生成时的服务端
-/// 密钥快照，而不是算法固定盐。
+/// 旧版 wasm 把它存成 `-ejrw9u345h32u@#&%^#G`：首字符 `-` 只用于去掉 UUID
+/// 的连字符，参与 MD5 的是去掉首字符后的 20 字节。它是 2021 年静态 `pa` 样本里的
+/// 服务端密钥快照，而不是算法固定盐（详见 `docs/pocket-pa-sign.md`）。
 const PA_POST_KEY: &str = "ejrw9u345h32u@#&%^#G";
-/// `pa` 尾部的 `postKeyVersion`（同为 wasm 生成时的服务端快照）。
+/// `pa` 尾部的 `postKeyVersion`（同为 2021 年服务端快照）。
 const PA_VERSION: &str = "2021060901";
 
 /// 服务端 `klbrsk` 响应头下发的动态密钥。登录后每次响应都可能刷新，
-/// 有值时优先于上面的 wasm 快照——APK 就是用这套动态值算 `pa` 的。
+/// 有值时优先于上面的 2021 年快照——APK 就是用这套动态值算 `pa` 的。
 ///
 /// 注意别和 `klbrmk` 混淆：后者是聊天室消息的 imKey，不参与 `pa`。
 static PA_KEY_OVERRIDE: std::sync::RwLock<Option<(String, String)>> = std::sync::RwLock::new(None);
@@ -242,7 +242,7 @@ pub fn clear_im_key() {
     *guard = None;
 }
 
-/// 登出 / 凭证失效时清掉动态密钥，回到 wasm 快照。
+/// 登出 / 凭证失效时清掉动态密钥，回到 2021 年快照。
 pub fn clear_post_key() {
     let mut guard = match PA_KEY_OVERRIDE.write() {
         Ok(guard) => guard,
@@ -251,7 +251,7 @@ pub fn clear_post_key() {
     *guard = None;
 }
 
-/// 当前生效的 `(postKey, postKeyVersion)`：有动态值时用它，否则回退 wasm 快照。
+/// 当前生效的 `(postKey, postKeyVersion)`：有动态值时用它，否则回退 2021 年快照。
 pub(crate) fn current_pa_key() -> (String, String) {
     let guard = match PA_KEY_OVERRIDE.read() {
         Ok(guard) => guard,
@@ -262,10 +262,12 @@ pub(crate) fn current_pa_key() -> (String, String) {
         .unwrap_or_else(|| (PA_POST_KEY.to_string(), PA_VERSION.to_string()))
 }
 
-/// 生成一次性的 `pa` 请求头（对照 Electron `pa-sign.ts` + `2.wasm`）。
+/// 生成一次性的 `pa` 请求头（对照 Electron `src/main/pocket48/pa-sign.ts`，
+/// 算法与官方 7.1.44 APK 的 `KTokenHeaderInterceptor` 同源，见 `docs/pocket-pa-sign.md`）。
 ///
 /// 上游格式为 base64(`<13 位毫秒时间戳>,<32 位 UUID>,<32 位 MD5>,<版本号>`)：
-/// - UUID 用 16 字节随机数，按**逆序**输出成 hex，并在第 6/8 字节写入 v4 版本位；
+/// - UUID 用 16 字节随机数，按**逆序**输出成 hex（沿旧 wasm 的读取顺序），
+///   并在第 6/8 字节写入 v4 版本位；
 /// - MD5 的输入是 `时间戳 + UUID + postKey`（不带逗号），输出小写 hex；
 /// - 最后用标准 base64（带 padding）编码整段。
 pub fn generate_pa() -> String {
@@ -279,7 +281,7 @@ pub fn generate_pa() -> String {
     generate_pa_with(ts, &random, &key, &version)
 }
 
-/// 可注入时间戳/随机字节的 `pa` 生成核心，便于单测对齐 wasm 样本。
+/// 可注入时间戳/随机字节的 `pa` 生成核心，便于单测对齐固定样本。
 #[cfg(test)]
 fn generate_pa_for(ts: u64, random: &[u8; 16]) -> String {
     generate_pa_with(ts, random, PA_POST_KEY, PA_VERSION)
@@ -294,8 +296,9 @@ fn generate_pa_with(ts: u64, random: &[u8; 16], post_key: &str, version: &str) -
 
 /// 把 16 字节随机数按 UUID v4 规则输出 32 位小写 hex。
 ///
-/// wasm 里按低位在前读取随机字节，所以输出是输入字节的逆序；版本位落在
-/// 输出串的第 6 个字节、变体位落在第 8 个字节。
+/// 旧版 wasm 按低位在前读取随机字节，所以输出是输入字节的逆序；v4 版本位落在
+/// 输出串的第 6 个字节、变体位落在第 8 个字节。服务端只校验形状，但固定样本
+/// 是按这个顺序录的，改顺序测试立刻挂。
 fn uuid_v4_hex(random: &[u8; 16]) -> String {
     let mut bytes = [0u8; 16];
     for (index, byte) in random.iter().rev().enumerate() {
@@ -489,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn pa_matches_wasm_sample_for_fixed_random_and_time() {
+    fn pa_matches_snapshot_sample_for_fixed_random_and_time() {
         let mut random = [0u8; 16];
         for (index, byte) in random.iter_mut().enumerate() {
             *byte = index as u8;

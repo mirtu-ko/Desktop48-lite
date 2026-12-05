@@ -209,8 +209,8 @@ export interface Channels {
   recordTaskStop: ChannelSpec<[liveId: string], null>
   recordTaskList: ChannelSpec<[], TaskSnapshot[]>
   recordTaskRemove: ChannelSpec<[liveId: string], null>
-  /** B 站官方直播间信息（5 分钟缓存，单房间失败以空标题占位） */
-  bilibiliRoomInfos: ChannelSpec<[], BilibiliRoomInfo[]>
+  /** B 站官方直播间信息（成功缓存 5 分钟、失败 30 秒；force 绕过缓存供退避重试） */
+  bilibiliRoomInfos: ChannelSpec<[force?: boolean], BilibiliRoomInfo[]>
   /** 播放窗 → 主进程 → 主窗口：直播下架中转（主窗列表据此刷新） */
   notifyLiveUnavailable: ChannelSpec<[liveId: string], null>
   /** 起 B 站弹幕会话；false = 握手失败（房间号取不到 / WBI 被拒 / 网络异常） */

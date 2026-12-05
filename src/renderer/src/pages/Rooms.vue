@@ -161,22 +161,8 @@ const displayRooms = computed(() => rooms.value.map(room => ({
   ...room,
   pinned: isRoomPinned(room.userId),
 })))
-/** 当前列表里的置顶条数：置顶过但已取消关注 / 房间关掉的成员不算，免得数与所见不一致 */
-const pinnedRoomCount = computed(() => displayRooms.value.filter(room => room.pinned).length)
 /** 头部置顶按钮的当前态：入口与左列标记共用同一份名单 */
 const selectedRoomPinned = computed(() => !!selectedRoom.value && isRoomPinned(selectedRoom.value.userId))
-
-/** 左列头部摘要的悬浮完整版：窄列放不下四项，标题行只留房间数与直播数 */
-const sideSummaryTooltip = computed(() => {
-  const parts = [`${rooms.value.length} 个房间`]
-  if (liveCount.value)
-    parts.push(`${liveCount.value} 个正在直播`)
-  if (pinnedRoomCount.value)
-    parts.push(`${pinnedRoomCount.value} 个置顶`)
-  if (hiddenRoomCount.value)
-    parts.push(`已隐藏 ${hiddenRoomCount.value} 个未开通 / 已关闭房间`)
-  return parts.join(' · ')
-})
 
 /** 当前房间成员的入团时间；名录未同步或查不到时为空，起点回落到归档日 */
 const roomJoinTime = ref('')
@@ -1915,13 +1901,11 @@ onMounted(() => {
             <h2 class="side-title">
               关注房间
             </h2>
-            <el-tooltip :content="sideSummaryTooltip" placement="bottom-start" :show-after="200">
-              <p class="side-sub">
-                {{ rooms.length }} 个房间<template v-if="liveCount">
-                  · {{ liveCount }} 个正在直播
-                </template>
-              </p>
-            </el-tooltip>
+            <p class="side-sub">
+              {{ rooms.length }} 个房间<template v-if="liveCount">
+                · {{ liveCount }} 个正在直播
+              </template>
+            </p>
           </div>
           <el-tooltip content="刷新列表与直播状态" placement="top">
             <el-button
