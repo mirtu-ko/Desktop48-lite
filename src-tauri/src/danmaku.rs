@@ -16,7 +16,9 @@ use tokio::task::JoinHandle;
 
 use crate::app_log::log_line;
 use crate::nim::IM_APP_KEY;
-use crate::nim_chatroom::{ChatroomEvent, ChatroomOptions, NimChatroomClient};
+use crate::nim_chatroom::{
+    ChatroomEvent, ChatroomOptions, ChatroomSendResult, ChatroomSender, NimChatroomClient,
+};
 
 /// 云信身份：进房时以哪个客户端自居（登录属性 6 = SDK 版本，25 = 包名）。
 ///
@@ -301,6 +303,27 @@ impl DanmakuSessions {
             session.relay.abort();
             log_line(&format!("[pocket-danmaku] 聊天室 {room_key} 会话已停止"));
         }
+    }
+
+    /// 在当前会话上发弹幕：不在此建连，会话不在册直接拒绝。
+    pub async fn send(
+        &self,
+        chatroom_id: &str,
+        live_id: &str,
+        text: &str,
+        sender: &ChatroomSender,
+    ) -> Result<ChatroomSendResult, String> {
+        let room_key = chatroom_id.trim();
+        let client = {
+            let guard = self.lock();
+            guard
+                .get(room_key)
+                .map(|session| session.client.clone())
+                .ok_or_else(|| "互动消息未连接，请稍后再试".to_string())?
+        };
+        client
+            .send_message(text, live_id, sender, &crate::identity::current_im_key())
+            .await
     }
 
     /// 窗口销毁兜底：该窗口的所有订阅一并退掉（播放窗关闭不触发渲染层退订）。

@@ -19,3 +19,6 @@ export interface LiveDanmaku {
   /** 本条弹幕用到的表情；没有表情时缺省 */
   emots?: DanmakuEmoteMap
 }
+
+/** 口袋聊天室单条弹幕上限（与 APK / Rust 侧校验同源） */
+export const POCKET_DANMAKU_MAX_LENGTH = 100

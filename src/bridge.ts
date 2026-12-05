@@ -228,6 +228,8 @@ export interface Channels {
   pocketGetLiveResult: ChannelSpec<[liveId: string], Record<string, unknown>>
   /** 起聊天室弹幕会话并登记订阅；false = 未登录 / 凭据失效 / 参数无效 */
   pocketDanmakuStart: ChannelSpec<[chatroomId: string, liveId: string], boolean>
+  /** 在已建立的聊天室会话上发弹幕；会话不在册会报错 */
+  pocketDanmakuSend: ChannelSpec<[chatroomId: string, liveId: string, text: string], { uuid: string, time: number }>
   // ===== 房间域（只读：不做发送 / 删除 / 问答应答）=====
   /** 成员 userId → 房间频道（未登录返回空 ID） */
   pocketGetRoomChannel: ChannelSpec<[userId: number], PocketRoomChannel>

@@ -21,6 +21,8 @@ export interface PocketChatMessage {
   nick: string
   /** 发送者 userId（可空） */
   userId: string
+  /** 消息 ID（自发弹幕回推去重用，见 isSelfEcho；部分消息类型缺省） */
+  uuid?: string
   /** 发送者等级（扩展 user.level）；服务端未给或为 0 时不携带 */
   level?: number
   /** 发送者头像 URL（扩展 user.avatar）；服务端未给时不携带 */
@@ -375,7 +377,7 @@ export function normalizePocketChatMessage(
     const text = extractBarrageText(msg, extension)
     if (!text)
       return null
-    return { kind: 'barrage', text, nick: user.nick, userId: user.userId, level: user.level || undefined, avatar: user.avatar || undefined }
+    return { kind: 'barrage', text, nick: user.nick, userId: user.userId, uuid: str(msg.uuid) || undefined, level: user.level || undefined, avatar: user.avatar || undefined }
   }
 
   // 未知类型的兜底（尽量参考显示）：带正文的以系统气泡上屏（用户接受噪音），
@@ -391,4 +393,35 @@ export function normalizePocketChatMessage(
     level: user.level || undefined,
     avatar: user.avatar || undefined,
   }
+}
+
+
+/** 自发弹幕的认领记录（发送回执 + 本人口袋 userId） */
+export interface SelfEchoClaim {
+  /** 发送回执里的消息 ID（主进程按「服务端沿用 → 本地生成」兜底，不会为空） */
+  uuid: string
+  /** 本人口袋 userId；取不到为空串 */
+  userId: string
+  /** 发出的正文（服务端可能改写，仅作次级判据） */
+  text: string
+}
+
+/**
+ * 判断到达的消息是否「自己刚发的那条」的回推。
+ *
+ * 只比正文会误吞别人的消息（「666」「哈哈哈哈」撞车极常见），故按强度依次比对：
+ * 1. 消息 ID 相同（服务端回推沿用发送时的 ID）—— 唯一确定；
+ * 2. ID 对不上时退回「正文相同且双方 userId 都有值并相等」；
+ * 3. 其余一律不认领：宁可自己那条回显两次，也不吞别人的消息。
+ */
+export function isSelfEcho(
+  message: { text: string, userId?: string, uuid?: string },
+  claim: SelfEchoClaim,
+): boolean {
+  const messageUuid = strLoose(message.uuid)
+  if (claim.uuid && messageUuid && claim.uuid === messageUuid)
+    return true
+  if (message.text !== claim.text)
+    return false
+  return !!claim.userId && claim.userId === strLoose(message.userId)
 }

@@ -57,6 +57,8 @@ interface ChatroomEntry {
   starting: boolean
   unsubscribe: (() => void) | null
   dead: boolean
+  /** 最近一次状态：复用会话时补发给新订阅者，否则新播放器永远以为没连上 */
+  lastStatus: { status: PocketChatStatus, message?: string } | null
 }
 
 /** 按聊天室 ID 在册的会话；渲染进程内每个聊天室最多一条连接 */
@@ -171,6 +173,7 @@ export function connectPocketChatroom(options: PocketChatSessionOptions): Pocket
       starting: false,
       unsubscribe: null,
       dead: false,
+      lastStatus: null,
     }
     entries.set(options.chatroomId, entry)
   }
@@ -180,6 +183,9 @@ export function connectPocketChatroom(options: PocketChatSessionOptions): Pocket
     onStatus: options.onStatus,
   }
   entry.subscribers.add(subscriber)
+  // 复用已建会话时补发最近状态：服务端不会为新订阅者重放 connected
+  if (entry.lastStatus)
+    subscriber.onStatus?.(entry.lastStatus.status, entry.lastStatus.message)
 
   // 每房一条批次订阅：先订阅再起会话，免得起会话初期到达的状态/消息被丢掉
   if (!entry.unsubscribe) {
@@ -188,8 +194,10 @@ export function connectPocketChatroom(options: PocketChatSessionOptions): Pocket
       if (batch.chatroomId !== current.chatroomId)
         return
       if (batch.kind === 'status') {
+        const status = batch.status ?? 'connecting'
+        current.lastStatus = { status, message: batch.message }
         for (const subscriber of [...current.subscribers])
-          subscriber.onStatus?.(batch.status ?? 'connecting', batch.message)
+          subscriber.onStatus?.(status, batch.message)
         return
       }
       for (const raw of batch.items ?? [])
@@ -208,6 +216,15 @@ export function connectPocketChatroom(options: PocketChatSessionOptions): Pocket
   return {
     destroy: () => removeSubscriber(entry!, subscriber),
   }
+}
+
+/** 在已建立的会话上发弹幕；会话不在册（弹幕关 / 未登录 / 换场中）会由主进程拒绝 */
+export function sendPocketBarrage(
+  chatroomId: string,
+  liveId: string,
+  text: string,
+): Promise<{ uuid: string, time: number }> {
+  return window.mainAPI.pocketDanmakuSend(chatroomId, liveId, text)
 }
 
 /** 退订本渲染进程某聊天室的全部订阅者（最后一个离开时停主进程会话）；无在册会话时 no-op */

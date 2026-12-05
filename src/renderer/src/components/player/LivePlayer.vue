@@ -1,7 +1,6 @@
 <script setup lang="ts">
 /**
  * lite 差异（跟版合并时必读）：
- * - 无弹幕发送：输入条、发送按钮、sendBarrage / pocketStatus 整块已删，上游删改这类代码时跳过。
  * - 全屏态在 onMounted 里用 syncFullscreen() 同步（窗口全屏），勿改回元素全屏。
  * - 弹幕开关只管气泡层显隐；QChat 连接授权在 use-pocket-rooms 的 qchatOptIn，不在此处。
  */
@@ -34,11 +33,12 @@ import { formatMediaTime } from '@renderer/utils/time-format'
 import Tools from '@renderer/utils/tools'
 import { trackEvent } from '@renderer/utils/umami'
 import { formatViewNum } from '@renderer/utils/view-num'
+import { POCKET_DANMAKU_MAX_LENGTH } from '@common/live-danmaku'
 
 import { useDocumentVisibility, useIntervalFn, useOnline } from '@vueuse/core'
 
 import { ElMessage } from 'element-plus'
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import DanmakuBubbles from './DanmakuBubbles.vue'
 import MiniControls from './MiniControls.vue'
 import PlayerLoading from './PlayerLoading.vue'
@@ -173,6 +173,12 @@ const danmakuRoomId = computed(() => (props.source === 'open' && props.bilibiliR
  * 重新打开也无需重连。
  */
 const danmakuEnabled = ref(true)
+// ── 弹幕输入（仅个人直播的已登录用户）────────────────────────────
+// 浮窗空间小，发送收成「胶囊按钮 + 底部输入条」，展开时把气泡层抬起（见下方 extraBottom）
+const composing = ref(false)
+const draft = ref('')
+const sending = ref(false)
+const inputRef = ref<HTMLInputElement | null>(null)
 // 摆放偏好是全局单例，读一次即可（两个播放器并发调用共用同一次 IPC）
 void ensureDanmakuPlacement()
 
@@ -316,7 +322,7 @@ async function handleDisableSpeak(notice: PocketDisableNotice) {
   }
 }
 
-const { danmakuItems, stop: stopDanmaku } = useLiveDanmaku({
+const { danmakuItems, stop: stopDanmaku, sendBarrage, pocketStatus } = useLiveDanmaku({
   roomId: () => danmakuRoomId.value,
   liveId: () => props.liveId,
   pocketRoomId: () => pocketChatroomId.value,
@@ -344,8 +350,15 @@ const { danmakuItems, stop: stopDanmaku } = useLiveDanmaku({
 
 // ── 弹幕发送 ────────────────────────────────────────────────────
 // 发送走播放器已建立的同一条聊天室会话（13/6），因此入口只在「个人直播 + 已登录 +
-// 已拿到聊天室 ID」时出现；公演用的是 B 站弹幕，没有可写通道。
-// 隐藏消息不影响发送：会话一直在，按钮常驻，发出去的消息照样送达
+// 已拿到聊天室 ID」时出现；公演用的是 B 站弹幕，没有可写通道。隐藏消息不影响发送：
+// 会话一直在，按钮常驻，发出去的消息照样送达
+const canSendDanmaku = computed(() => props.source === 'user'
+  && pocketAuthState.value.loggedIn
+  && !!pocketChatroomId.value
+  && !liveEnded.value
+  && !loadFailed.value)
+/** 输入条展开态：隐藏消息时收起（气泡层已收，输入条没有落点） */
+const danmakuComposeOpen = computed(() => canSendDanmaku.value && danmakuEnabled.value && composing.value)
 // ── 无操作自动隐藏控件 ──────────────────────────────────────────
 const {
   controlsVisible,
@@ -356,7 +369,7 @@ const {
   onContainerLeave,
 } = usePlayerControlsVisibility({
   isFullscreen,
-  keepVisible: () => !playing.value || mediaLoading.value || liveEnded.value,
+  keepVisible: () => !playing.value || danmakuComposeOpen.value || mediaLoading.value || liveEnded.value,
 })
 
 function onActionsFocusOut(event: FocusEvent) {
@@ -382,6 +395,8 @@ const {
   controlsVisible: () => controlsVisible.value,
   // 公演 B 站弹幕可能很长；限制在窗口宽度的 33%，避免单条横跨整块画面
   maxWidth: () => (props.source === 'open' ? '33vw' : undefined),
+  // 输入条展开时气泡层整条抬起：避让量在 --dm-compose-clearance 里（输入条高度 + 间距）
+  extraBottom: () => (composing.value && danmakuEnabled.value ? 'var(--dm-compose-clearance)' : undefined),
 })
 
 /** 摆放只在「左侧黑边够宽」时开放：按钮只在此时出现，状态由 is-on 表示（不用 disabled） */
@@ -391,9 +406,70 @@ function toggleDanmakuPlacement() {
   trackEvent('danmaku:placement', { placement: next })
 }
 
-/** 按下画面空白处先把控件叫回来 */
-function onVideoPointerDown() {
+/** 弹幕输入条展开时按下画面空白处收起（与录播全部弹幕面板同口径） */
+function onVideoPointerDown(event: PointerEvent) {
   revealControls()
+  if (!danmakuComposeOpen.value)
+    return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('.danmaku-compose, .mini-controls, .player-actions'))
+    return
+  composing.value = false
+}
+
+/** 展开/收起输入条；若房间消息当前处于隐藏态，点发送时一并开启消息层并聚焦 */
+function toggleDanmakuCompose() {
+  const willOpen = !danmakuComposeOpen.value
+  composing.value = willOpen
+  if (willOpen) {
+    if (!danmakuEnabled.value)
+      danmakuEnabled.value = true
+    void nextTick(() => inputRef.value?.focus())
+  }
+}
+
+/**
+ * 回车发送：输入法组词中的回车只用于选词，不能当发送。
+ * 不用模板的 .prevent：组词态下 preventDefault 会让部分输入法无法上屏候选词。
+ */
+function onComposeEnter(event: KeyboardEvent) {
+  if (event.isComposing)
+    return
+  event.preventDefault()
+  void submitDanmaku()
+}
+
+/** 发弹幕上报：starName 是唯一业务维度，reason 仅失败时带 */
+function trackDanmakuSend(result: 'ok' | 'fail', reason?: 'not-connected' | 'error') {
+  trackEvent('danmaku:send', { starName: realName.value, result, ...(reason ? { reason } : {}) })
+}
+
+/**
+ * 发送：成功后清空输入但不收起（便于连发）。气泡在发送成功时即上屏（见 sendBarrage），
+ * 不等 13/7 回推。失败提示交 Rust 的文案（未连接 / 超长 / 服务端拒绝各有明确说法）。
+ */
+async function submitDanmaku() {
+  const content = draft.value.trim()
+  if (!content || sending.value)
+    return
+  if (pocketStatus.value !== 'connected') {
+    trackDanmakuSend('fail', 'not-connected')
+    ElMessage.warning('互动消息尚未连接，请稍后再试')
+    return
+  }
+  sending.value = true
+  try {
+    await sendBarrage(content)
+    draft.value = ''
+    trackDanmakuSend('ok')
+  }
+  catch (error) {
+    trackDanmakuSend('fail', 'error')
+    ElMessage.error(error instanceof Error ? error.message : String(error))
+  }
+  finally {
+    sending.value = false
+  }
 }
 
 watch(shortcutHint, (hint) => {
@@ -974,6 +1050,28 @@ onUnmounted(() => {
         <DanmakuBubbles :items="danmakuItems" :compact="compact" :plain="danmakuFloating" />
       </div>
 
+      <!-- 弹幕输入条：展开时压在控制条上方，气泡层随之抬起（useDanmakuLayer 的 extraBottom）。
+           回车发送、Esc 收起；正文长度上限与 Rust 侧校验同源 -->
+      <div v-if="danmakuComposeOpen" class="danmaku-compose">
+        <input
+          ref="inputRef"
+          v-model="draft"
+          class="danmaku-compose__input"
+          type="text"
+          :maxlength="POCKET_DANMAKU_MAX_LENGTH"
+          :placeholder="pocketStatus === 'connected' ? '发条弹幕，和大家聊聊' : '互动消息连接中…'"
+          @keydown.enter="onComposeEnter"
+          @keydown.esc="composing = false"
+        >
+        <button
+          class="danmaku-compose__send"
+          :disabled="!draft.trim() || sending"
+          @click="submitDanmaku"
+        >
+          {{ sending ? '发送中' : '发送' }}
+        </button>
+      </div>
+
       <!-- 下播结束态：复盘卡片盖住画面（官方 LiveCloseFragment 同构）——停流后仍停留，
            用户点关闭才关窗；复盘没拉到（未登录/接口失败）时退化为简版卡（标题+时长+关闭） -->
       <div v-if="liveEnded" class="live-end" :class="{ 'is-compact': compact }">
@@ -1119,6 +1217,18 @@ onUnmounted(() => {
         @control-leave="onControlLeave"
       >
         <template #leading>
+          <!-- 发送弹幕排最左；隐藏消息时按钮保留（会话未断），只有输入条随开关收起 -->
+          <button
+            v-if="canSendDanmaku"
+            class="player-capsule__btn danmaku-send-toggle"
+            :class="{ 'is-on': danmakuComposeOpen }"
+            :title="danmakuComposeOpen ? '收起弹幕输入' : '发送弹幕'"
+            :aria-label="danmakuComposeOpen ? '收起弹幕输入' : '发送弹幕'"
+            @click="toggleDanmakuCompose"
+          >
+            <MediaIcon name="send" />
+          </button>
+
           <!-- 弹幕开关：只切显隐，不断开互动会话 -->
           <button
             v-if="hasDanmakuRoom"
@@ -1176,6 +1286,10 @@ onUnmounted(() => {
 @use '../../assets/css/fluid' as *;
 
 .live-player {
+  /* 输入条与胶囊的间距；输入条自身高度 = 胶囊高（上下内距同用 --fp-capsule-pad）。
+     气泡层的 extraBottom 直接读 --dm-compose-clearance，改尺寸只改这三条 */
+  --dm-compose-gap: #{fp(6px, 8px)};
+  --dm-compose-clearance: calc(var(--fp-capsule-btn) + 2 * var(--fp-capsule-pad) + var(--dm-compose-gap));
   width: 100%;
   height: 100%;
   display: flex;
@@ -1401,6 +1515,71 @@ onUnmounted(() => {
 /* 弹幕开关：开启时图标转舞台玫粉 */
 .danmaku-toggle.is-on {
   color: var(--brand-secondary);
+}
+
+/* 发送开关：激活（输入条展开）时整钮转实色红底、图标反白，hover 不改（保持「正在发」） */
+.danmaku-send-toggle {
+  color: var(--brand-secondary);
+
+  &.is-on,
+  &.is-on:hover {
+    background: var(--color-lives);
+    color: #fff;
+  }
+}
+
+.danmaku-compose {
+  position: absolute;
+  /* 层级在控制条（20）之上、悬浮按钮（30）之下：输入条只与胶囊上下相邻，不参与争抢 */
+  z-index: 22;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(var(--fp-control-gap) + var(--fp-capsule-btn) + 2 * var(--fp-capsule-pad) + var(--dm-compose-gap));
+  width: min(calc(100% - 2 * #{fp(12px, 18px)}), 520px);
+  display: flex;
+  align-items: center;
+  gap: var(--fp-capsule-pad);
+  /* 上下内距与胶囊同源：输入条总高恒等于胶囊高，气泡层的避让量才不用跟着分辨率改 */
+  padding: var(--fp-capsule-pad) var(--fp-capsule-pad) var(--fp-capsule-pad) #{fp(7px, 12px)};
+  border-radius: var(--radius-pill);
+  background: var(--player-glass-bg);
+  box-shadow: inset 0 0 0 1px var(--player-glass-ring);
+}
+
+.danmaku-compose__input {
+  flex: 1;
+  min-width: 0;
+  /* 去掉原生控件外观：窗口无边框，原生 input 的浅色底在视频上过亮 */
+  border: none;
+  background: transparent;
+  color: #fff;
+  font-family: inherit;
+  font-size: var(--fp-font);
+  line-height: 1.2;
+  outline: none;
+}
+
+.danmaku-compose__input::placeholder {
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.danmaku-compose__send {
+  flex-shrink: 0;
+  height: var(--fp-capsule-btn);
+  padding: 0 #{fp(9px, 14px)};
+  border: none;
+  border-radius: var(--radius-pill);
+  background: var(--brand-secondary);
+  color: #fff;
+  font-family: inherit;
+  font-size: var(--fp-font-sm);
+  cursor: pointer;
+}
+
+.danmaku-compose__send:disabled {
+  /* 置灰只降不透明度、不改底色：深色胶囊里换底色会显得按钮消失 */
+  opacity: 0.45;
+  cursor: default;
 }
 
 .danmaku-float-toggle {

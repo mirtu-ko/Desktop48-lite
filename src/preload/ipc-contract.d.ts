@@ -512,6 +512,13 @@ export interface PocketRawChatMessage {
 export type PocketDanmakuStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected'
 
 /** 口袋聊天室事件批次（对端：main/pocket48/pocket-danmaku.ts，仅发给订阅了该聊天室的窗口） */
+export interface PocketDanmakuSendResult {
+  /** 服务端回执的消息 ID（缺失时用本地生成值） */
+  uuid: string
+  /** 服务端回执时刻（ms；缺失时用本地时间） */
+  time: number
+}
+
 export interface PocketDanmakuBatch {
   /** 渲染层传入的聊天室 ID，多会话订阅时据此过滤 */
   chatroomId: string
@@ -720,6 +727,8 @@ interface StaticIpcInvokeMap {
   pocketGetServerChannels: InvokeSpec<[serverId: string], PocketServerChannel[]>
   /** 起口袋聊天室弹幕会话并登记订阅；false = 未登录/凭据失效/参数无效 */
   pocketDanmakuStart: InvokeSpec<[chatroomId: string, liveId: string], boolean>
+  /** 在已建立的聊天室会话上发弹幕；会话不在册会报错 */
+  pocketDanmakuSend: InvokeSpec<[chatroomId: string, liveId: string, text: string], PocketDanmakuSendResult>
   /** 退订聊天室弹幕；最后一个订阅者离开时主进程断开连接 */
   pocketDanmakuStop: InvokeSpec<[chatroomId: string], void>
   /** 房间未读全量快照（启动时回取一次；后续变化走 pocketUnreadBatch 事件） */

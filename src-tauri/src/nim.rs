@@ -133,7 +133,7 @@ pub fn decode_properties(body: &[u8]) -> Result<BTreeMap<u32, Vec<u8>>, String> 
     Ok(properties)
 }
 
-fn text(bytes: Option<&Vec<u8>>) -> String {
+pub(crate) fn text(bytes: Option<&Vec<u8>>) -> String {
     bytes
         .map(|value| String::from_utf8_lossy(value).trim().to_string())
         .unwrap_or_default()

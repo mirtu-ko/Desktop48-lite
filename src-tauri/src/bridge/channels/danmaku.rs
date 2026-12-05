@@ -54,6 +54,33 @@ pub(crate) async fn dispatch(
             )?;
             Ok(Value::Bool(started))
         }
+        // 在已建立的会话上发弹幕；不建连、不重连
+        "pocketDanmakuSend" => {
+            let chatroom_id: String = arg(args, 0)?;
+            let live_id: String = arg(args, 1)?;
+            let text: String = arg(args, 2)?;
+            let profile = ctx.pocket.sender_profile().await;
+            let sender = crate::nim_chatroom::ChatroomSender {
+                user_id: profile.user_id,
+                nickname: profile.nickname,
+                avatar: profile.avatar,
+                level: profile.level,
+                role_id: profile.role_id,
+                vip: profile.vip,
+                pf_url: profile.pf_url,
+                team_logo: profile.team_logo,
+                badge: profile.badge,
+                app_name: crate::identity::app_name().to_string(),
+                app_version: crate::identity::app_version().to_string(),
+                device_model: crate::identity::device_model().to_string(),
+                os_version: crate::identity::device_os_version().to_string(),
+            };
+            let result = ctx
+                .danmaku
+                .send(&chatroom_id, &live_id, &text, &sender)
+                .await?;
+            to_value(&result)
+        }
         // 直播 ID → 聊天室 ID（与 Electron `getChatroomId` 同源）
         "pocketGetChatroomId" => {
             let live_id: String = arg(args, 0)?;

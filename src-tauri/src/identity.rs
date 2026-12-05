@@ -38,6 +38,15 @@ const POCKET_APP_NAME: &str = "pocket48";
 const POCKET_APP_VERSION: &str = "7.1.44";
 const POCKET_APP_BUILD: &str = "26092001";
 
+/// 聊天室消息扩展里的 `config.version` / 发送者 `appVersion` 与 App 身份同源。
+pub fn app_name() -> &'static str {
+    POCKET_APP_NAME
+}
+
+pub fn app_version() -> &'static str {
+    POCKET_APP_VERSION
+}
+
 /// App 档 UA：`PocketFans201807/<版本>_<build> (<model>:Android <os>;<brand> <buildId> <tags>)`。
 /// 设备段与 appInfo 同源（同一组常量），不能各写一份。
 fn user_agent() -> String {
@@ -146,6 +155,12 @@ const PA_VERSION: &str = "2021060901";
 /// 注意别和 `klbrmk` 混淆：后者是聊天室消息的 imKey，不参与 `pa`。
 static PA_KEY_OVERRIDE: std::sync::RwLock<Option<(String, String)>> = std::sync::RwLock::new(None);
 
+/// 服务端 `klbrmk` 响应头下发的聊天室 imKey（`key|version`）。
+///
+/// 发弹幕时 `extension.md5 = MD5(uuid + 发送账号 + imKey)`，与 APK 一致；
+/// 登录后任意响应都可能刷新，未捕获到时消息不带 md5（与原版同口径）。
+static IM_KEY_OVERRIDE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
 /// 解析 `klbrsk`：`<postKey>|<postKeyVersion>`。
 ///
 /// 上游按 `\|` 切分，取倒数第二段为 key、最后一段为 version；多余的分段
@@ -191,6 +206,40 @@ fn set_post_key(key: String, version: String) -> bool {
     }
     *guard = Some((key, version));
     true
+}
+
+/// 记录一次服务端下发的 `klbrmk`（聊天室 imKey）；返回是否真的变了。
+pub fn update_im_key(raw: &str) -> bool {
+    let Some((key, _)) = parse_post_key(raw) else {
+        return false;
+    };
+    let mut guard = match IM_KEY_OVERRIDE.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.as_deref() == Some(key.as_str()) {
+        return false;
+    }
+    *guard = Some(key);
+    true
+}
+
+/// 当前聊天室 imKey；未捕获到返回空串（发送时据此决定是否附 md5）。
+pub(crate) fn current_im_key() -> String {
+    let guard = match IM_KEY_OVERRIDE.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.clone().unwrap_or_default()
+}
+
+/// 登出 / 凭证失效时清掉聊天室 imKey。
+pub fn clear_im_key() {
+    let mut guard = match IM_KEY_OVERRIDE.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = None;
 }
 
 /// 登出 / 凭证失效时清掉动态密钥，回到 wasm 快照。
@@ -268,7 +317,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// 纯 Rust 的 MD5（RFC 1321），避免为单个 16 字节摘要引入额外依赖。
-fn md5_hex(input: &[u8]) -> String {
+pub(crate) fn md5_hex(input: &[u8]) -> String {
     const SHIFTS: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
         9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
@@ -300,7 +349,7 @@ fn md5_hex(input: &[u8]) -> String {
     let mut c0: u32 = 0x98ba_dcfe;
     let mut d0: u32 = 0x1032_5476;
 
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut words = [0u32; 16];
         for (index, word) in words.iter_mut().enumerate() {
             let offset = index * 4;

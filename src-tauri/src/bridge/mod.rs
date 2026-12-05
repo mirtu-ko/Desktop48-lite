@@ -102,6 +102,7 @@ pub const CHANNELS: &[&str] = &[
     // 口袋聊天室弹幕（Rust 持有 TCP 长连接，事件走 pocketDanmakuBatch）
     "pocketGetChatroomId",
     "pocketDanmakuStart",
+    "pocketDanmakuSend",
     "pocketDanmakuStop",
     // 房间域（只读：频道解析 / 频道列表 / 权限 / 历史 / 精华 / 末条 + QChat 订阅）
     "pocketGetRoomChannel",
@@ -176,6 +177,7 @@ const FLOAT_WINDOW_CHANNELS: &[&str] = &[
     "pocketGetChatroomId",
     "pocketGetLiveResult",
     "pocketDanmakuStart",
+    "pocketDanmakuSend",
     "pocketDanmakuStop",
     "danmakuStart",
     "danmakuStop",
@@ -651,6 +653,7 @@ impl BridgeContext {
             }
             // 口袋直播弹幕
             "pocketDanmakuStart"
+            | "pocketDanmakuSend"
             | "pocketGetChatroomId"
             | "pocketGetLiveResult"
             | "pocketDanmakuStop"
@@ -1018,6 +1021,7 @@ mod tests {
             "stopLiveStream",
             "pocketGetChatroomId",
             "pocketDanmakuStart",
+            "pocketDanmakuSend",
             "danmakuStart",
             "downloadTaskStart",
             "recordTaskStart",

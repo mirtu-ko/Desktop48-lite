@@ -565,6 +565,8 @@ impl PocketAccount {
             inner.loaded = true;
         }
         self.reset_sender_profile();
+        crate::identity::clear_post_key();
+        crate::identity::clear_im_key();
         let _ = fs::remove_file(self.auth_path());
         if let Err(err) = self.vault.delete() {
             eprintln!("[pocket] {err}");
@@ -588,6 +590,7 @@ impl PocketAccount {
         drop(inner);
         self.reset_sender_profile();
         crate::identity::clear_post_key();
+        crate::identity::clear_im_key();
         if let Err(err) = self.vault.delete() {
             eprintln!("[pocket] {err}");
         }
@@ -658,7 +661,6 @@ impl PocketAccount {
             })?;
         // 服务端可能在任何响应里刷新 `klbrsk`（`postKey|postKeyVersion`），
         // 后续请求的 `pa` 要用最新值；缺失时沿用上一次 / wasm 快照。
-        // `klbrmk` 是聊天室 imKey，别混用。
         if let Some(raw) = response
             .headers()
             .get("klbrsk")
@@ -666,6 +668,14 @@ impl PocketAccount {
             && crate::identity::update_post_key(raw)
         {
             self.persist_post_key();
+        }
+        // `klbrmk` 是聊天室 imKey（`key|version`），发弹幕算 md5 用；与 `klbrsk` 不是一回事。
+        if let Some(raw) = response
+            .headers()
+            .get("klbrmk")
+            .and_then(|value| value.to_str().ok())
+        {
+            crate::identity::update_im_key(raw);
         }
         let status = response.status();
         if !status.is_success() {

@@ -7,17 +7,19 @@
 //! 本模块只负责聊天室自己的服务号语义与消息归一。
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rand::RngCore;
 use serde::Serialize;
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::app_log::log_line;
 use crate::nim::{
-    ChatMessage, IM_APP_KEY, build_chatroom_login_body, encode_frame, encode_properties,
-    fetch_chatroom_address, normalize_message,
+    ChatMessage, IM_APP_KEY, build_chatroom_login_body, decode_properties, encode_frame,
+    encode_properties, fetch_chatroom_address, normalize_message, text as property_text,
 };
 use crate::nim_session::{CommonlinkSession, LoginSpec, RECONNECT_MAX_DELAY, SessionError};
 
@@ -28,6 +30,35 @@ const CMD_CHATROOM_ACK: u8 = 35;
 
 /// 消息去重容量：环形丢弃最老的 uuid，防长直播内存增长。
 const SEEN_LIMIT: usize = 2048;
+
+/// 弹幕正文上限（与 Electron `POCKET_DANMAKU_MAX_LENGTH` 一致）。
+pub const MAX_DANMAKU_LENGTH: usize = 100;
+
+/// 聊天室消息扩展里的发送者（对应 Electron `ChatroomSender.user` + app 字段）。
+#[derive(Clone, Debug)]
+pub struct ChatroomSender {
+    pub user_id: String,
+    pub nickname: String,
+    pub avatar: String,
+    pub level: i64,
+    pub role_id: i64,
+    pub vip: bool,
+    pub pf_url: String,
+    pub team_logo: String,
+    pub badge: Vec<String>,
+    pub app_name: String,
+    pub app_version: String,
+    pub device_model: String,
+    pub os_version: String,
+}
+
+/// 13/6 发送回执；`uuid` 服务端未回时沿用本地生成值。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatroomSendResult {
+    pub uuid: String,
+    pub time: i64,
+}
 
 /// 客户端生命周期事件。
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +87,9 @@ pub struct NimChatroomClient {
     stopped: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     events: mpsc::UnboundedSender<ChatroomEvent>,
+    /// 当前已登录的 commonlink 会话；重连时新旧 client 共享同一个槽，
+    /// 保证 `send_message` 总能拿到最新连接（`open()` 在循环结束后清空）。
+    session: Arc<Mutex<Option<Arc<CommonlinkSession>>>>,
 }
 
 impl NimChatroomClient {
@@ -66,11 +100,79 @@ impl NimChatroomClient {
             stopped: Arc::new(AtomicBool::new(false)),
             connected: Arc::new(AtomicBool::new(false)),
             events,
+            session: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Relaxed)
+        if !self.connected.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.session
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|session| session.is_alive()))
+            .unwrap_or(false)
+    }
+
+    /// 在当前已建立的会话上发一条直播弹幕（服务 13 / 指令 6）。
+    ///
+    /// 只发不收：不在这里建连，也不重连；会话不在册时由上层提示用户。
+    pub async fn send_message(
+        &self,
+        text: &str,
+        live_id: &str,
+        sender: &ChatroomSender,
+        im_key: &str,
+    ) -> Result<ChatroomSendResult, String> {
+        let content = text.trim();
+        if content.is_empty() {
+            return Err("请输入弹幕内容".to_string());
+        }
+        if content.chars().count() > MAX_DANMAKU_LENGTH {
+            return Err(format!("弹幕不能超过 {MAX_DANMAKU_LENGTH} 字"));
+        }
+        let live_id = live_id.trim();
+        if live_id.is_empty() {
+            return Err("缺少直播 ID".to_string());
+        }
+        if !self.is_connected() {
+            return Err("互动消息未连接，请稍后再试".to_string());
+        }
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| "互动消息未连接，请稍后再试".to_string())?
+            .clone()
+            .ok_or_else(|| "互动消息未连接，请稍后再试".to_string())?;
+
+        let uuid = new_uuid();
+        let body = build_chatroom_message_body(
+            &uuid,
+            content,
+            &self.options.room_id,
+            live_id,
+            sender,
+            &self.options.account,
+            im_key,
+        );
+        let frame = session
+            .request(SERVICE_CHATROOM, 6, body, "发送弹幕失败")
+            .await
+            .map_err(|err| err.to_string())?;
+        let properties = decode_properties(&frame.body).unwrap_or_default();
+        let reply_uuid = property_text(properties.get(&1));
+        let time = property_text(properties.get(&20))
+            .parse::<i64>()
+            .unwrap_or_else(|_| now_ms());
+        Ok(ChatroomSendResult {
+            uuid: if reply_uuid.is_empty() {
+                uuid
+            } else {
+                reply_uuid
+            },
+            time,
+        })
     }
 
     /// 首次连接；失败即终态（不自动重连），由调用方决定是否再起会话。
@@ -92,6 +194,9 @@ impl NimChatroomClient {
     pub fn destroy(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.connected.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.session.lock() {
+            *guard = None;
+        }
     }
 
     fn emit(&self, event: ChatroomEvent) {
@@ -135,6 +240,9 @@ impl NimChatroomClient {
                 .await
                 .map_err(|err: SessionError| err.to_string())?,
         );
+        if let Ok(mut guard) = self.session.lock() {
+            *guard = Some(session.clone());
+        }
         self.connected.store(true, Ordering::Relaxed);
         self.emit(ChatroomEvent::Connected);
         log_line(&format!(
@@ -185,6 +293,9 @@ impl NimChatroomClient {
         }
 
         session.destroy();
+        if let Ok(mut guard) = self.session.lock() {
+            *guard = None;
+        }
         self.connected.store(false, Ordering::Relaxed);
         if !self.stopped.load(Ordering::Relaxed) {
             self.emit(ChatroomEvent::Disconnected {
@@ -204,6 +315,7 @@ impl NimChatroomClient {
         let stopped = self.stopped.clone();
         let connected = self.connected.clone();
         let events = self.events.clone();
+        let session = self.session.clone();
         let options = ChatroomOptions {
             app_key: self.options.app_key.clone(),
             account: self.options.account.clone(),
@@ -232,6 +344,7 @@ impl NimChatroomClient {
                     stopped: stopped.clone(),
                     connected: connected.clone(),
                     events: events.clone(),
+                    session: session.clone(),
                 };
                 match client.open().await {
                     Ok(()) => return,
@@ -242,6 +355,98 @@ impl NimChatroomClient {
             }
         });
     }
+}
+
+/// 13/6 帧体：属性表口径与 Electron `buildChatroomMessageBody` 一致。
+fn build_chatroom_message_body(
+    uuid: &str,
+    content: &str,
+    room_id: &str,
+    live_id: &str,
+    sender: &ChatroomSender,
+    account: &str,
+    im_key: &str,
+) -> Vec<u8> {
+    let mut user = Map::new();
+    user.insert(
+        "userId".to_string(),
+        match sender.user_id.parse::<i64>() {
+            Ok(id) => json!(id),
+            Err(_) => json!(sender.user_id),
+        },
+    );
+    user.insert("nickName".to_string(), json!(sender.nickname));
+    user.insert("avatar".to_string(), json!(sender.avatar));
+    user.insert("level".to_string(), json!(sender.level));
+    user.insert("roleId".to_string(), json!(sender.role_id));
+    user.insert("vip".to_string(), json!(sender.vip));
+    user.insert("pfUrl".to_string(), json!(sender.pf_url));
+    user.insert("teamLogo".to_string(), json!(sender.team_logo));
+    user.insert("badge".to_string(), json!(sender.badge));
+
+    let mut extension = Map::new();
+    extension.insert("messageType".to_string(), json!("BARRAGE_NORMAL"));
+    extension.insert("module".to_string(), json!("live"));
+    extension.insert("text".to_string(), json!(content));
+    extension.insert("roomId".to_string(), json!(room_id));
+    extension.insert("sourceId".to_string(), json!(live_id));
+    extension.insert("fromApp".to_string(), json!("201811"));
+    extension.insert("sessionRole".to_string(), json!(0));
+    extension.insert("bubbleId".to_string(), json!("0"));
+    extension.insert("inTop".to_string(), json!(false));
+    extension.insert(
+        "config".to_string(),
+        json!({
+            "build": "181022",
+            "mobileOperators": "",
+            "phoneName": sender.device_model,
+            "phoneSystemVersion": sender.os_version,
+            "version": sender.app_version,
+        }),
+    );
+    extension.insert("user".to_string(), Value::Object(user));
+    if !account.is_empty() {
+        extension.insert(
+            "md5".to_string(),
+            json!(crate::identity::md5_hex(
+                format!("{uuid}{account}{im_key}").as_bytes()
+            )),
+        );
+    }
+
+    let mut entries: Vec<(u32, String)> = vec![
+        (1, uuid.to_string()),
+        (2, "0".to_string()),
+        (3, content.to_string()),
+        (4, Value::Object(extension).to_string()),
+        (10, "1".to_string()),
+        (11, json!({ "type": "1", "data": content }).to_string()),
+    ];
+    entries.retain(|(_, value)| !value.is_empty());
+    encode_properties(&entries)
+}
+
+fn new_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn current_runtime() -> Option<tokio::runtime::Handle> {
@@ -269,6 +474,75 @@ mod tests {
     fn account_is_masked_in_logs() {
         assert_eq!(mask_account("short"), "***");
         assert_eq!(mask_account("20200602025051_gawphuof3m3xro7"), "202006…");
+    }
+
+    fn sample_sender() -> ChatroomSender {
+        ChatroomSender {
+            user_id: "813893022".to_string(),
+            nickname: "测试".to_string(),
+            avatar: "avatar.png".to_string(),
+            level: 12,
+            role_id: 3,
+            vip: true,
+            pf_url: "pf.png".to_string(),
+            team_logo: "team.png".to_string(),
+            badge: vec!["A".to_string()],
+            app_name: "pocket48".to_string(),
+            app_version: "7.1.44".to_string(),
+            device_model: "23013RK75C".to_string(),
+            os_version: "14".to_string(),
+        }
+    }
+
+    #[test]
+    fn send_body_matches_chatroom_protocol() {
+        let sender = sample_sender();
+        let body = build_chatroom_message_body(
+            "018f0b6e-7f00-4a7a-9b1c-1234567890ab",
+            "你好",
+            "123456",
+            "987654",
+            &sender,
+            "accid",
+            "imkey",
+        );
+        let properties = decode_properties(&body).expect("属性表");
+        assert_eq!(
+            property_text(properties.get(&1)),
+            "018f0b6e-7f00-4a7a-9b1c-1234567890ab"
+        );
+        assert_eq!(property_text(properties.get(&2)), "0");
+        assert_eq!(property_text(properties.get(&3)), "你好");
+        assert_eq!(property_text(properties.get(&10)), "1");
+        assert_eq!(
+            property_text(properties.get(&11)),
+            r#"{"data":"你好","type":"1"}"#
+        );
+
+        let extension: Value =
+            serde_json::from_slice(properties.get(&4).expect("扩展")).expect("扩展 JSON");
+        assert_eq!(extension["messageType"], "BARRAGE_NORMAL");
+        assert_eq!(extension["roomId"], "123456");
+        assert_eq!(extension["sourceId"], "987654");
+        assert_eq!(extension["user"]["userId"], 813893022);
+        assert_eq!(extension["user"]["badge"][0], "A");
+        assert_eq!(
+            extension["md5"],
+            crate::identity::md5_hex(b"018f0b6e-7f00-4a7a-9b1c-1234567890abaccidimkey")
+        );
+    }
+
+    #[test]
+    fn uuid_is_version_four() {
+        let uuid = new_uuid();
+        assert_eq!(uuid.len(), 36);
+        let parts: Vec<&str> = uuid.split('-').collect();
+        assert_eq!(parts.len(), 5);
+        assert!(parts[2].starts_with('4'));
+        assert!(matches!(
+            parts[3].chars().next(),
+            Some('8' | '9' | 'a' | 'b')
+        ));
     }
 
     #[tokio::test]

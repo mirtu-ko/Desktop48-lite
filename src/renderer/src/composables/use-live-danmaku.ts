@@ -1,14 +1,17 @@
-import type { PocketDisableNotice, PocketRankUser } from '@renderer/utils/pocket-chat-message'
+import { type PocketChatMessage, type PocketDisableNotice, type PocketRankUser, type SelfEchoClaim, isSelfEcho } from '@renderer/utils/pocket-chat-message'
 import { useLiveDanmakuOverlay } from '@renderer/composables/use-danmaku-overlay'
-import { connectPocketChatroom, disconnectPocketChatroom } from '@renderer/services/pocket-chatroom'
+import { connectPocketChatroom, disconnectPocketChatroom, sendPocketBarrage } from '@renderer/services/pocket-chatroom'
+import type { PocketChatStatus } from '@renderer/services/pocket-chatroom'
 import { ensurePocketAuthState, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { debugLog } from '@renderer/utils/debug'
 import { useIntervalFn } from '@vueuse/core'
 import { ElMessage } from 'element-plus'
-import { onScopeDispose, watch } from 'vue'
+import { onScopeDispose, ref, watch } from 'vue'
 
 /** 气泡回收节拍：展示时长是秒级，250ms 足够跟手 */
 const OVERLAY_TICK_MS = 250
+/** 自发弹幕的回推去重窗口：服务端若把自己发的消息回推，在此时长内认领（判据见 isSelfEcho） */
+const SELF_ECHO_TTL_MS = 10_000
 
 /**
  * 直播弹幕：订阅主进程下发的 B 站弹幕与口袋48聊天室消息，统一投放到左下角气泡层。
@@ -49,6 +52,31 @@ export function useLiveDanmaku(options: {
   /** 累计收到条数：与主进程的同名计数对照，两个数不一致就说明丢在 IPC 或房间过滤上 */
   let receivedCount = 0
   let pocketReceivedCount = 0
+  /** 口袋会话状态：发送入口据此禁用/提示；未起会话时为 disconnected */
+  const pocketStatus = ref<PocketChatStatus>('disconnected')
+  /**
+   * 刚发出、已乐观上屏的弹幕。云信上行只保证服务端收下，回推与否不由本端决定：
+   * 回推到达时认领并丢弃，免得同一条上屏两次。
+   */
+  const pendingSelfEcho: Array<SelfEchoClaim & { expireAt: number }> = []
+
+  /** 命中去重窗口内的自发回推即返回 true（并消费掉这条记录） */
+  function consumeSelfEcho(message: PocketChatMessage): boolean {
+    const now = Date.now()
+    for (let i = 0; i < pendingSelfEcho.length; i++) {
+      const claim = pendingSelfEcho[i]
+      if (claim.expireAt <= now) {
+        pendingSelfEcho.splice(i, 1)
+        i--
+        continue
+      }
+      if (!isSelfEcho(message, claim))
+        continue
+      pendingSelfEcho.splice(i, 1)
+      return true
+    }
+    return false
+  }
 
   const nowSeconds = () => (originMs === 0 ? 0 : (Date.now() - originMs) / 1000)
 
@@ -67,6 +95,9 @@ export function useLiveDanmaku(options: {
       disconnectPocketChatroom(activePocketRoomId)
     activePocketRoomId = ''
     pocketReceivedCount = 0
+    pocketStatus.value = 'disconnected'
+    // 换场后旧房间的待认领记录作废：正文相同不代表是同一条
+    pendingSelfEcho.length = 0
     // 重新起会话时重置提示：用户手动重开值得再被告知一次
     pocketWarned = false
     // 榜单跟着口袋会话走：会话停了榜单面板清空，避免换场显示上一场的榜单
@@ -86,6 +117,7 @@ export function useLiveDanmaku(options: {
       // 串扰过滤锚点必须是真 liveId：传聊天室 ID 会和消息扩展里的 liveId 比对失败，整条流被丢光
       liveId: options.liveId?.() || '',
       onStatus: (status, message) => {
+        pocketStatus.value = status
         if (import.meta.env.DEV)
           debugLog('live', `口袋弹幕: ${status}`, message || '')
         if (status === 'disconnected' && !pocketWarned && pocketReceivedCount === 0) {
@@ -117,6 +149,9 @@ export function useLiveDanmaku(options: {
           return
         }
         pocketReceivedCount++
+        // 自发回推已乐观上屏过，认领后丢弃，避免重复
+        if (message.kind === 'barrage' && consumeSelfEcho(message))
+          return
         if (import.meta.env.DEV)
           debugLog('live', `口袋弹幕: 投放 #${pocketReceivedCount} [${message.kind}] Lv${message.level ?? '?'} ${message.nick}: ${message.text}`)
         // 所有互动消息统一「作者前缀 + 动作正文」款式；礼物/系统的作者名按类型着色，等级随作者名显示
@@ -126,6 +161,27 @@ export function useLiveDanmaku(options: {
         })
       },
     })
+  }
+
+  /**
+   * 发送弹幕：交给 Rust 在**已建立**的会话上发（13/6），不在此建连；
+   * 会话不在册（弹幕已关 / 未登录 / 换场中）直接拒绝，宿主据此提示。
+   */
+  async function sendBarrage(content: string): Promise<void> {
+    const roomId = activePocketRoomId
+    if (!roomId)
+      throw new Error('互动消息未连接，请稍后再试')
+    const text = content.trim()
+    const result = await sendPocketBarrage(roomId, options.liveId?.() || '', text)
+    // 服务端收下即先上屏：上行不保证回推，只等 13/7 会像什么都没发生。
+    // 认领依据记全（消息 ID + 本人口袋 userId）：正文相同不构成「这条是我发的」
+    pendingSelfEcho.push({
+      uuid: result.uuid,
+      userId: pocketAuthState.value.userId,
+      text,
+      expireAt: Date.now() + SELF_ECHO_TTL_MS,
+    })
+    push(text, pocketAuthState.value.nickname || '我', nowSeconds())
   }
 
   function stop() {
@@ -226,5 +282,5 @@ export function useLiveDanmaku(options: {
   sync()
 
   // stop 额外暴露给宿主：下播进结束态时主动收摊（停订阅 + 清气泡 + 清榜单），不等卸载
-  return { danmakuItems, stop }
+  return { danmakuItems, stop, sendBarrage, pocketStatus }
 }
