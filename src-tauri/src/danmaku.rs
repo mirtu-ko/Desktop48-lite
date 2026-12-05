@@ -165,45 +165,76 @@ impl DanmakuSessions {
         let batches_in_relay = batches.clone();
         let room_for_relay = room_key.clone();
         let relay = tokio::spawn(async move {
-            while let Some(event) = events_rx.recv().await {
-                let batch = match event {
-                    ChatroomEvent::Connected => PocketDanmakuBatch {
-                        chatroom_id: room_for_relay.clone(),
-                        kind: "status",
-                        status: Some("connected"),
-                        message: None,
-                        items: None,
-                    },
-                    ChatroomEvent::Reconnecting { attempt } => PocketDanmakuBatch {
-                        chatroom_id: room_for_relay.clone(),
-                        kind: "status",
-                        status: Some("reconnecting"),
-                        message: Some(format!("第 {attempt} 次重连")),
-                        items: None,
-                    },
-                    ChatroomEvent::Disconnected { message } => PocketDanmakuBatch {
-                        chatroom_id: room_for_relay.clone(),
-                        kind: "status",
-                        status: Some("disconnected"),
-                        message: Some(message),
-                        items: None,
-                    },
-                    ChatroomEvent::Message { message } => PocketDanmakuBatch {
-                        chatroom_id: room_for_relay.clone(),
-                        kind: "messages",
-                        status: None,
-                        message: None,
-                        items: Some(vec![message]),
-                    },
-                    // 内部异常只记日志：弹幕拿不到不能影响播放
-                    ChatroomEvent::Error { message } => {
-                        log_line(&format!(
-                            "[pocket-danmaku] {room_for_relay} 异常: {message}"
-                        ));
-                        continue;
+            // 弹幕高频到达：150ms 攒一批再下发，避免每条消息一次 IPC / 一次重渲染。
+            let mut pending: Vec<crate::nim::ChatMessage> = Vec::new();
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(150));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let flush = |pending: &mut Vec<crate::nim::ChatMessage>| {
+                if pending.is_empty() {
+                    return;
+                }
+                let _ = batches_in_relay.send(PocketDanmakuBatch {
+                    chatroom_id: room_for_relay.clone(),
+                    kind: "messages",
+                    status: None,
+                    message: None,
+                    items: Some(std::mem::take(pending)),
+                });
+            };
+            loop {
+                tokio::select! {
+                    event = events_rx.recv() => {
+                        let Some(event) = event else {
+                            flush(&mut pending);
+                            break;
+                        };
+                        match event {
+                            ChatroomEvent::Message { message } => {
+                                pending.push(message);
+                                if pending.len() >= 200 {
+                                    flush(&mut pending);
+                                }
+                            }
+                            ChatroomEvent::Connected => {
+                                flush(&mut pending);
+                                let _ = batches_in_relay.send(PocketDanmakuBatch {
+                                    chatroom_id: room_for_relay.clone(),
+                                    kind: "status",
+                                    status: Some("connected"),
+                                    message: None,
+                                    items: None,
+                                });
+                            }
+                            ChatroomEvent::Reconnecting { attempt } => {
+                                flush(&mut pending);
+                                let _ = batches_in_relay.send(PocketDanmakuBatch {
+                                    chatroom_id: room_for_relay.clone(),
+                                    kind: "status",
+                                    status: Some("reconnecting"),
+                                    message: Some(format!("第 {attempt} 次重连")),
+                                    items: None,
+                                });
+                            }
+                            ChatroomEvent::Disconnected { message } => {
+                                flush(&mut pending);
+                                let _ = batches_in_relay.send(PocketDanmakuBatch {
+                                    chatroom_id: room_for_relay.clone(),
+                                    kind: "status",
+                                    status: Some("disconnected"),
+                                    message: Some(message),
+                                    items: None,
+                                });
+                            }
+                            // 内部异常只记日志：弹幕拿不到不能影响播放
+                            ChatroomEvent::Error { message } => {
+                                log_line(&format!(
+                                    "[pocket-danmaku] {room_for_relay} 异常: {message}"
+                                ));
+                            }
+                        }
                     }
-                };
-                let _ = batches_in_relay.send(batch);
+                    _ = ticker.tick() => flush(&mut pending),
+                }
             }
         });
 

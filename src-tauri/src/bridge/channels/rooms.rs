@@ -48,7 +48,7 @@ pub(crate) async fn dispatch(
             let channel_id: String = arg(args, 0)?;
             crate::room::room_gate(&ctx.pocket, &channel_id).await
         }
-        // 提交小房间暗号：服务端校验通过才放行；万能口令由 Rust 直通，不下发到渲染层判断
+        // 提交小房间暗号：服务端校验通过才放行
         "pocketCheckRoomAnswer" => {
             let _channel_id: String = arg(args, 0)?;
             let question_id: String = arg(args, 1)?;

@@ -993,6 +993,7 @@ dependencies = [
 name = "desktop48-lite"
 version = "0.2.3"
 dependencies = [
+ "aes",
  "axum",
  "base64 0.22.1",
  "brotli",

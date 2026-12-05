@@ -658,7 +658,8 @@ pub fn build_chatroom_login_body(
     ]);
     let auth = encode_properties(&[
         (3, "1".to_string()),
-        (4, "8.0.0".to_string()),
+        // 官方 7.1.44 APK 的 Android 版本（与 HTTP 身份同源）。
+        (4, crate::identity::device_os_version().to_string()),
         (6, sdk_version.to_string()),
         (9, "1".to_string()),
         (13, device_id.to_string()),
@@ -982,10 +983,10 @@ mod tests {
 
     #[test]
     fn login_packet_matches_electron_fixture() {
-        // 由 Electron 版 `buildChatroomLoginBody` + `makePacket`（同一组输入）生成，
+        // 由 Electron 版 `buildChatroomLoginBody` + `makePacket`（同一组输入）生成（属性 4 取 APK 的 Android 14），
         // 用来固定跨实现字节级一致：属性顺序、数字转字符串、varint、帧头。
-        const BODY_HEX: &str = "020501076170702d6b6579020761636369642d31031030313233343536373839616263646566050434333231080131090301310405382e302e30060539323031320901310d103031323334353637383961626364656612076170702d6b6579130761636369642d311919636f6d2e706f636b65742e736e6834382e6163746976697479e8070a696d2d746f6b656e2d31";
-        const FRAME_HEX: &str = "95010d02010000";
+        const BODY_HEX: &str = "020501076170702d6b6579020761636369642d310310303132333435363738396162636465660504343332310801310903013104023134060539323031320901310d103031323334353637383961626364656612076170702d6b6579130761636369642d311919636f6d2e706f636b65742e736e6834382e6163746976697479e8070a696d2d746f6b656e2d31";
+        const FRAME_HEX: &str = "92010d02010000";
         let body = build_chatroom_login_body(
             "app-key",
             "accid-1",

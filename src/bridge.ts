@@ -134,7 +134,7 @@ export interface RoomAlbumResult {
 /** 暗号提交结果 */
 export interface PocketRoomAnswerResult {
   ok: boolean
-  via?: 'master' | 'server'
+  via?: 'server'
   reason?: 'wrong' | 'unverified'
   message?: string
 }
@@ -251,7 +251,7 @@ export interface Channels {
   pocketInvalidateSmallChannel: ChannelSpec<[userId: number], null>
   /** 房间相册批量下载：目录只弹一次，进度走 roomAlbumDownloadProgress 事件 */
   roomAlbumDownload: ChannelSpec<[sources: RoomAlbumSource[], filterSmall: boolean], RoomAlbumResult>
-  /** 提交小房间暗号；ok=true 才放行（via: master 万能口令 / server 服务端校验） */
+  /** 提交小房间暗号；ok=true（服务端校验通过）才放行 */
   pocketCheckRoomAnswer: ChannelSpec<[channelId: string, questionId: string, answer: string], PocketRoomAnswerResult>
   /** 小房间的暗号问题；null = 无门禁 */
   pocketGetRoomQuestion: ChannelSpec<[channelId: string], PocketRoomQuestion | null>
@@ -280,6 +280,8 @@ export interface Channels {
   // ===== P3：账号域 =====
   pocketSendSms: ChannelSpec<[mobile: string, area?: string, answer?: string, clientProfile?: string], PocketSmsResult>
   pocketLoginByCode: ChannelSpec<[mobile: string, code: string, area?: string, clientProfile?: string], PocketAuthState>
+  /** 密码登录（仅大陆 11 位手机号），主进程按官方 AES 协议加密后提交 */
+  pocketLoginByPassword: ChannelSpec<[mobile: string, password: string], PocketAuthState>
   pocketLoginByToken: ChannelSpec<[token: string, mobile?: string, clientProfile?: string], PocketAuthState>
   pocketGetAuthState: ChannelSpec<[], PocketAuthState>
   pocketLogout: ChannelSpec<[], null>

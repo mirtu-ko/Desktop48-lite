@@ -6,6 +6,7 @@
 import type { PocketVerifyResult } from '@preload/ipc-contract'
 import { DEFAULT_POCKET_CLIENT_PROFILE } from '@common/pocket-client-profile'
 import {
+  loginByPassword,
   loginByPastedToken,
   loginBySmsCode,
   logoutPocket,
@@ -72,7 +73,7 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
   // ===== 登录弹窗 =====
 
   const loginDialogVisible = ref(false)
-  const loginTab = ref<'sms' | 'token'>('sms')
+  const loginTab = ref<'sms' | 'password' | 'token'>('sms')
 
   /** 登录身份固定单档口袋48，不提供切换 UI */
   const LOGIN_PROFILE = DEFAULT_POCKET_CLIENT_PROFILE
@@ -96,6 +97,12 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
     areaLocked: false,
     /** 反爬问答题：发送命中 2001 时置位，用户作答后随下一次发送提交 */
     captcha: null as null | { question: string, options: string[], answer: string },
+  })
+  /** 密码登录表单状态（官方密码页无区号，仅大陆 11 位；密码不落盘） */
+  const passwordForm = reactive({
+    mobile: '',
+    password: '',
+    loggingIn: false,
   })
   /** token 粘贴登录表单状态 */
   const tokenForm = reactive({
@@ -123,13 +130,18 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
   const smsLoginable = computed(() => smsSendable.value && smsForm.code.trim().length > 0)
   /** token 登录按钮可用性 */
   const tokenLoginable = computed(() => tokenForm.token.trim().length > 0)
+  /** 密码登录按钮可用性：官方密码页无区号，仅大陆 11 位 */
+  const passwordLoginable = computed(() =>
+    /^\d{11}$/.test(passwordForm.mobile.trim()) && passwordForm.password.trim().length > 0,
+  )
 
   function openLoginDialog() {
     smsForm.code = ''
     smsForm.captcha = null
-    // 重开一律回到短信页：@opened 只自动聚焦短信页手机号，停在 Token 页聚焦会落空
+    // 重开一律回到短信页：@opened 只自动聚焦短信页手机号，停在密码/Token 页聚焦会落空
     loginTab.value = 'sms'
     tokenForm.token = ''
+    passwordForm.password = ''
     clearCountdown()
     // 服务端发码节流按 60s 计：重开弹窗时按剩余时间续上倒计时并保持区号锁定，
     // 否则用户会被允许立刻重发，拿到「发送过于频繁」这类与操作无关的报错
@@ -213,7 +225,13 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
 
   // 弹窗关闭即停表（倒计时期间关窗是常态）；组件销毁 / 副作用域结束时兜底清理。
   // 用 effectScope 而非裸 onBeforeUnmount：本 composable 要在单测的裸调用下也不报错
-  watch(loginDialogVisible, visible => visible || clearCountdown())
+  watch(loginDialogVisible, (visible) => {
+    if (visible)
+      return
+    clearCountdown()
+    // 关窗即清密码：不留在内存里等下次打开
+    passwordForm.password = ''
+  })
   if (getCurrentInstance()) {
     onBeforeUnmount(clearCountdown)
     onScopeDispose(clearCountdown)
@@ -248,6 +266,30 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
     }
     finally {
       smsForm.loggingIn = false
+    }
+  }
+
+  async function submitPasswordLogin() {
+    if (passwordForm.loggingIn)
+      return
+    passwordForm.loggingIn = true
+    debugLog('pocket-auth', '提交密码登录：', JSON.stringify({
+      profile: LOGIN_PROFILE,
+      mobile: maskMobileForLog(passwordForm.mobile),
+      passwordLength: passwordForm.password.trim().length,
+    }))
+    try {
+      const state = await loginByPassword(passwordForm.mobile, passwordForm.password)
+      trackEvent('pocket:login', { method: 'password', profile: LOGIN_PROFILE, result: 'ok' })
+      await afterLogin(state)
+    }
+    catch (error) {
+      trackEvent('pocket:login', { method: 'password', profile: LOGIN_PROFILE, result: 'fail' })
+      debugLog('pocket-auth', '密码登录失败：', error)
+      ElMessage.error(pocketAuthErrorMessage(error))
+    }
+    finally {
+      passwordForm.loggingIn = false
     }
   }
 
@@ -366,14 +408,17 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
     loginTab,
     areaOptions: AREA_OPTIONS,
     smsForm,
+    passwordForm,
     tokenForm,
     smsSendable,
     smsLoginable,
+    passwordLoginable,
     tokenLoginable,
     captchaPending,
     openLoginDialog,
     sendCode,
     submitSmsLogin,
+    submitPasswordLogin,
     submitTokenLogin,
     confirmLogout,
     // 验证

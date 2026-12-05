@@ -14,6 +14,21 @@ export default defineConfig({
       '@preload': fileURLToPath(new URL('./src/preload', import.meta.url)),
     },
   },
+  // 构建体积：入口只留框架与业务代码，播放器按需分包；oxc 压缩比 esbuild 更彻底。
+  build: {
+    minify: 'oxc',
+    chunkSizeWarningLimit: 1500,
+    rollupOptions: {
+      output: {
+        manualChunks(id: string) {
+          if (id.includes('node_modules/hls.js'))
+            return 'vendor-hls'
+          if (id.includes('node_modules/mpegts.js'))
+            return 'vendor-mpegts'
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,

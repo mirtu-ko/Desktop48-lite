@@ -22,7 +22,7 @@ export function isSmallRoomUnlocked(channelId: string): boolean {
   return unlockedChannels.has(channelId)
 }
 
-/** 记一次解锁：只在服务端（或万能密码）校验通过后调用 */
+/** 记一次解锁：只在服务端校验通过后调用 */
 export function markSmallRoomUnlocked(channelId: string): void {
   unlockedChannels.add(channelId)
 }

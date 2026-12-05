@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -21,8 +22,14 @@ use crate::room::{
 
 /// 轮询间隔：低频检测（每轮一次批量预览），又不至于让角标迟滞超过一分钟。
 pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
-/// 每轮最多拉取的房间消息列表数：一页几十 KB，关注多时按轮转摊平。
-const MAX_MESSAGE_PROBES: usize = 9;
+/// 常态轮最多拉取的房间消息列表数：一页几十 KB，关注多时按 lastProbeAt 轮转摊平。
+const MAX_MESSAGE_PROBES: usize = 12;
+/// 首轮名额：探测时刻只在本进程内，重启后全空，按常态名额排队会让排在后面的房间等上几分钟。
+const BOOT_MAX_MESSAGE_PROBES: usize = 60;
+/// 消息列表并发上限：常态轮 12 个房间分 3 路拉完。
+const PROBE_CONCURRENCY: usize = 3;
+/// 首轮并发：名额放宽后仍要限速，避免开屏瞬间打出几十个列表请求。
+const BOOT_PROBE_CONCURRENCY: usize = 6;
 /// 有未读却超过这么久没探测过的频道强制补探一次（频道停更后触发锚会冻住）。
 const STALE_UNREAD_PROBE_MS: i64 = 30 * 60 * 1000;
 /// 有效频道的归属复核间隔：换房后零未读的成员只能靠它自愈
@@ -132,6 +139,14 @@ struct StoredUnread {
     pending_align: BTreeSet<String>,
 }
 
+/// 待探测频道：`preview_time` 只在首轮排序用（对齐 / 补探填 0）。
+struct ProbeCandidate {
+    channel_id: String,
+    server_id: String,
+    preview_key: String,
+    preview_time: i64,
+}
+
 /// 未读检测状态。
 pub struct UnreadTracker {
     path: PathBuf,
@@ -145,6 +160,8 @@ pub struct UnreadTracker {
     /// 暂无权限 / 门禁拒绝的频道冷却截止时刻（仅本进程内）：频道活着但当前账号进不去，
     /// 冷却期内跳过探测，避免每轮都去打必失败的接口
     access_denied_until: Mutex<HashMap<String, Instant>>,
+    /// 本进程内的检测轮次：0 = 首轮（名额与并发放宽，按预览时间从新到旧）
+    probe_round: AtomicUsize,
     ticking: Mutex<bool>,
 }
 
@@ -163,6 +180,7 @@ impl UnreadTracker {
             small_discover_at: Mutex::new(HashMap::new()),
             mark_epoch: Mutex::new(HashMap::new()),
             access_denied_until: Mutex::new(HashMap::new()),
+            probe_round: AtomicUsize::new(0),
             ticking: Mutex::new(false),
         }
     }
@@ -908,6 +926,8 @@ impl UnreadTracker {
         if let Ok(mut map) = self.access_denied_until.lock() {
             map.clear();
         }
+        // 新账号的首轮同样享受首轮名额与并发（探测时刻刚清空，轮转没有依据）。
+        self.probe_round.store(0, Ordering::Relaxed);
         let changed = {
             let mut guard = self.lock();
             let had = !guard.unread_channels.is_empty()
@@ -1163,7 +1183,7 @@ impl UnreadTracker {
         // 3) 批量预览：谁有新消息（只作触发，不参与计数）
         let previews = room_last_messages(pocket, &server_ids).await?;
         let previews = previews.as_array().cloned().unwrap_or_default();
-        let mut pending: Vec<(String, String)> = Vec::new();
+        let mut pending: Vec<ProbeCandidate> = Vec::new();
         let mut preview_keys: HashMap<String, String> = HashMap::new();
         let previews_changed = {
             let mut guard = self.lock();
@@ -1203,7 +1223,12 @@ impl UnreadTracker {
                 let needs_align = guard.pending_align.contains(&channel_id);
                 match guard.seen_keys.get(&channel_id) {
                     Some(seen) if seen == &msg_key && !needs_align => {}
-                    _ => pending.push((channel_id, server_id)),
+                    _ => pending.push(ProbeCandidate {
+                        channel_id,
+                        server_id,
+                        preview_key: msg_key.clone(),
+                        preview_time: item.get("msgTime").and_then(Value::as_f64).unwrap_or(0.0) as i64,
+                    }),
                 }
             }
         }
@@ -1213,14 +1238,21 @@ impl UnreadTracker {
             let guard = self.lock();
             let mut extra = Vec::new();
             for channel_id in &guard.pending_align {
-                if !pending.iter().any(|(id, _)| id == channel_id)
+                if !pending.iter().any(|item| item.channel_id == *channel_id)
                     && let Some(server_id) = server_of.get(channel_id)
                 {
-                    extra.push((channel_id.clone(), server_id.clone()));
+                    extra.push(ProbeCandidate {
+                        channel_id: channel_id.clone(),
+                        server_id: server_id.clone(),
+                        preview_key: String::new(),
+                        preview_time: 0,
+                    });
                 }
             }
             for (channel_id, entry) in &guard.unread_channels {
-                if entry.count <= 0 || pending.iter().any(|(id, _)| id == channel_id) {
+                if entry.count <= 0
+                    || pending.iter().any(|item| item.channel_id == *channel_id)
+                {
                     continue;
                 }
                 let stale = self
@@ -1233,7 +1265,12 @@ impl UnreadTracker {
                     })
                     .unwrap_or(false);
                 if stale && let Some(server_id) = server_of.get(channel_id) {
-                    extra.push((channel_id.clone(), server_id.clone()));
+                    extra.push(ProbeCandidate {
+                        channel_id: channel_id.clone(),
+                        server_id: server_id.clone(),
+                        preview_key: String::new(),
+                        preview_time: 0,
+                    });
                 }
             }
             pending.extend(extra);
@@ -1310,34 +1347,141 @@ impl UnreadTracker {
             }
         }
 
-        // 5) 计数：每轮最多 MAX_MESSAGE_PROBES 个频道
-        pending.truncate(MAX_MESSAGE_PROBES);
+        // 5) 计数：首轮 60 个（并发 6），常态 12 个（并发 3）
         // 暂无权限的频道先排掉：探测必然失败，冷却期内白花一轮接口预算
-        pending.retain(|(channel_id, _)| !self.access_denied(channel_id));
-        for (channel_id, server_id) in &pending {
-            let epoch = self.current_epoch(channel_id);
-            match tokio::time::timeout(
-                Duration::from_secs(30),
-                room_messages(pocket, channel_id, server_id, 0.0, "member"),
-            )
-            .await
-            {
+        pending.retain(|item| !self.access_denied(&item.channel_id));
+        let boot_round = self.probe_round.load(Ordering::Relaxed) == 0;
+        self.probe_round.fetch_add(1, Ordering::Relaxed);
+        let probe_limit = if boot_round {
+            BOOT_MAX_MESSAGE_PROBES
+        } else {
+            MAX_MESSAGE_PROBES
+        };
+        pending.sort_by(|a, b| {
+            if boot_round {
+                // 首轮没有探测时刻可轮转：按预览时间从新到旧，先点亮最上面的几行
+                b.preview_time.cmp(&a.preview_time)
+            } else {
+                let a_at = self
+                    .probe_at
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&a.channel_id).copied())
+                    .map(|at| at.elapsed().as_millis())
+                    .unwrap_or(u128::MAX);
+                let b_at = self
+                    .probe_at
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&b.channel_id).copied())
+                    .map(|at| at.elapsed().as_millis())
+                    .unwrap_or(u128::MAX);
+                b_at.cmp(&a_at)
+            }
+        });
+        pending.truncate(probe_limit);
+        let concurrency = if boot_round {
+            BOOT_PROBE_CONCURRENCY
+        } else {
+            PROBE_CONCURRENCY
+        };
+        let (probe_changed, probe_dirty) = self
+            .probe_candidates(pocket, &pending, concurrency)
+            .await?;
+        changed |= probe_changed;
+        dirty |= probe_dirty;
+
+        // 首轮收尾：本轮才被发现 / 自愈出来的频道还没探过（小房间通常没有预览条目，
+        // 触发锚永远等不到），趁首轮名额宽裕一并锚定。
+        if boot_round {
+            let known: HashSet<String> = owner.keys().cloned().collect();
+            let tail: Vec<ProbeCandidate> = {
+                let guard = self.lock();
+                guard
+                    .channels
+                    .values()
+                    .chain(guard.small_channels.values())
+                    .filter(|channel| {
+                        !channel.channel_id.is_empty() && !known.contains(&channel.channel_id)
+                    })
+                    .filter(|channel| !self.access_denied(&channel.channel_id))
+                    .take(BOOT_MAX_MESSAGE_PROBES)
+                    .map(|channel| ProbeCandidate {
+                        channel_id: channel.channel_id.clone(),
+                        server_id: channel.server_id.clone(),
+                        preview_key: String::new(),
+                        preview_time: 0,
+                    })
+                    .collect()
+            };
+            if !tail.is_empty() {
+                let (tail_changed, tail_dirty) = self
+                    .probe_candidates(pocket, &tail, BOOT_PROBE_CONCURRENCY)
+                    .await?;
+                changed |= tail_changed;
+                dirty |= tail_dirty;
+            }
+        }
+        if changed || previews_changed || dirty {
+            self.persist();
+        }
+        Ok(changed || previews_changed)
+    }
+
+    /// 并发拉取一组频道的消息列表并写回计数；被名额挤掉的不推进触发锚。
+    async fn probe_candidates(
+        &self,
+        pocket: &PocketAccount,
+        candidates: &[ProbeCandidate],
+        concurrency: usize,
+    ) -> Result<(bool, bool), String> {
+        use futures_util::StreamExt;
+
+        let owned: Vec<(String, String, String)> = candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.channel_id.clone(),
+                    candidate.server_id.clone(),
+                    candidate.preview_key.clone(),
+                )
+            })
+            .collect();
+        let results = futures_util::stream::iter(owned.into_iter().map(
+            |(channel_id, server_id, preview_key)| async move {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    room_messages(pocket, &channel_id, &server_id, 0.0, "member"),
+                )
+                .await;
+                (channel_id, preview_key, result)
+            },
+        ))
+        .buffer_unordered(concurrency.max(1))
+        .collect::<Vec<_>>()
+        .await;
+
+        let mut changed = false;
+        let mut dirty = false;
+        for (channel_id, preview_key, result) in results {
+            let epoch = self.current_epoch(&channel_id);
+            match result {
                 Ok(Ok(messages)) => {
                     // 探测在途期间发生过 mark_read：本轮结果基于旧水位，放弃写回
-                    if self.current_epoch(channel_id) == epoch {
-                        changed |= self.apply_probe(channel_id, &messages);
+                    if self.current_epoch(&channel_id) == epoch {
+                        changed |= self.apply_probe(&channel_id, &messages);
                         // 探测成功后落盘触发锚，下一轮预览未变时不再重复拉消息
-                        if let Some(msg_key) = preview_keys.get(channel_id) {
+                        if !preview_key.is_empty() {
                             let mut guard = self.lock();
-                            if guard.seen_keys.get(channel_id) != Some(msg_key) {
-                                guard.seen_keys.insert(channel_id.clone(), msg_key.clone());
+                            if guard.seen_keys.get(&channel_id) != Some(&preview_key) {
+                                guard.seen_keys.insert(channel_id.clone(), preview_key);
                                 dirty = true;
                             }
                         }
                     }
                     // 探测成功即清零失败计数（否则跨场累计会误判成换房）
-                    self.clear_channel_failure(channel_id);
-                    self.clear_access_denied(channel_id);
+                    self.clear_channel_failure(&channel_id);
+                    self.clear_access_denied(&channel_id);
                 }
                 Ok(Err(err)) => {
                     if err.contains("登录已过期") {
@@ -1345,14 +1489,14 @@ impl UnreadTracker {
                     }
                     // 连续失败达上限 → 作废该成员的大房间缓存，下一轮重解析
                     if err.contains("频道不存在") || err.contains("已关闭") {
-                        self.note_channel_failure(channel_id);
+                        self.note_channel_failure(&channel_id);
                     }
                     // 暂无权限 / 门禁拒绝：不是频道坏了，拉长重试间隔，别每轮都打
                     if err.contains("暂无权限")
                         || err.contains("无权限")
                         || err.contains("没有权限")
                     {
-                        self.note_access_denied(channel_id);
+                        self.note_access_denied(&channel_id);
                     }
                     log_line(&format!(
                         "[pocket-unread] 频道 {channel_id} 探测失败（下一轮再试）: {err}"
@@ -1363,13 +1507,10 @@ impl UnreadTracker {
                 }
             }
             if let Ok(mut map) = self.probe_at.lock() {
-                map.insert(channel_id.clone(), Instant::now());
+                map.insert(channel_id, Instant::now());
             }
         }
-        if changed || previews_changed || dirty {
-            self.persist();
-        }
-        Ok(changed || previews_changed)
+        Ok((changed, dirty))
     }
 
     /// 应用一次探测结果：数出比水位更新的条数并写入未读。

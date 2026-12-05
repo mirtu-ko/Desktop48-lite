@@ -77,6 +77,16 @@ pub(crate) async fn dispatch(
             ctx.refresh_unread_after_login();
             to_value(&state)
         }
+        "pocketLoginByPassword" => {
+            let mobile: String = arg(args, 0)?;
+            let password: String = arg(args, 1)?;
+            let state = ctx.pocket.login_by_password(&mobile, &password, None).await?;
+            ctx.room_cache.clear_account_cache();
+            ctx.room_qchat.reset();
+            ctx.danmaku.reset();
+            ctx.refresh_unread_after_login();
+            to_value(&state)
+        }
         "pocketLoginByToken" => {
             let token: String = arg(args, 0)?;
             let mobile: Option<String> = arg(args, 1)?;

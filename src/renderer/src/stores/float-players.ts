@@ -8,6 +8,7 @@
  * 四个开播入口（直播列表 / 公演页 / 房间资料卡 / 房间分享卡）都经 openLive，因此只需接一处。
  */
 import type { FloatPlayerKind, FloatPlayerPayload } from '@preload/ipc-contract'
+import { ElMessage } from 'element-plus'
 import { useLiveGuard } from '@renderer/composables/use-live-guard'
 import EventBus from '@renderer/services/event-bus'
 
@@ -32,7 +33,10 @@ export function useFloatPlayersStore() {
   }
 
   function openPlayer(kind: FloatPlayerKind, payload: FloatPlayerPayload) {
-    void window.mainAPI.openFloatWindow(kind, payload).catch((error: unknown) => {
+    void window.mainAPI.openFloatWindow(kind, payload).then((result) => {
+      if (!result.ok && result.reason === 'limit')
+        ElMessage.warning(`同时最多打开 ${result.limit} 个独立播放窗，请先关闭一些`)
+    }).catch((error: unknown) => {
       console.error('[float-players] 打开独立播放窗失败:', error)
     })
   }

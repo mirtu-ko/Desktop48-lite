@@ -97,6 +97,16 @@ export async function loginBySmsCode(
   return state
 }
 
+/** 密码登录（仅大陆 11 位手机号）；失败抛错由调用方提示 */
+export async function loginByPassword(
+  mobile: string,
+  password: string,
+): Promise<PocketAuthState> {
+  const state = await window.mainAPI.pocketLoginByPassword(mobile, password)
+  applyAuthState(state)
+  return state
+}
+
 /** Token 粘贴登录；clientProfile 同上；失败抛错由调用方提示 */
 export async function loginByPastedToken(
   token: string,

@@ -39,6 +39,13 @@ pub struct SpeakPermission {
     pub verified: bool,
 }
 
+impl Default for SpeakPermission {
+    /// 未登录 / 校验失败时沿用「未知 → 放行」：不误报禁言，提交时以服务端为准。
+    fn default() -> Self {
+        speak_permission(None, false)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FanpaiCost {

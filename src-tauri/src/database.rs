@@ -9,7 +9,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -43,7 +44,13 @@ pub struct Database {
     data: RwLock<Value>,
     /// 主文件损坏、本次从 .bak 恢复：首次写入前不能备份损坏的主文件。
     restored_from_bak: AtomicBool,
+    /// 延时落盘：成员名单同步会连续写多次，300ms 内只落一次盘（退出前必须 `flush`）。
+    dirty: AtomicBool,
+    last_write: Mutex<Instant>,
 }
+
+/// 成员名单类写操作的落盘防抖窗口（对照 Electron `database.ts` 的 WRITE_DEBOUNCE_MS）。
+const WRITE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 impl Database {
     /// 读主库；损坏/缺失时回退 `database.json.bak`，再不行用空库。
@@ -67,6 +74,9 @@ impl Database {
             path,
             data: RwLock::new(normalize_root(data)),
             restored_from_bak: AtomicBool::new(restored_from_bak),
+            dirty: AtomicBool::new(false),
+            // 首写立即落盘：把上次写入时刻推到防抖窗口之外。
+            last_write: Mutex::new(Instant::now() - WRITE_DEBOUNCE),
         }
     }
 
@@ -76,6 +86,8 @@ impl Database {
             path: PathBuf::new(),
             data: RwLock::new(normalize_root(value)),
             restored_from_bak: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            last_write: Mutex::new(Instant::now() - WRITE_DEBOUNCE),
         }
     }
 
@@ -109,6 +121,53 @@ impl Database {
         self.persist(&next)?;
         *guard = next;
         Ok(true)
+    }
+
+    /// 防抖写：内存立即生效，磁盘最多每 300ms 落一次（退出前调 `flush` 补最后一笔）。
+    /// 语义与 [`Self::mutate`] 的差别只在「写盘失败不再回滚内存」——名单类写入可重建，
+    /// 下次同步会再写一遍；这样连续 add/remove 不会每次都 fsync。
+    fn mutate_deferred<F>(&self, change: F) -> Result<bool, String>
+    where
+        F: FnOnce(&mut Value) -> Result<bool, String>,
+    {
+        let mut guard = self.write_guard();
+        let mut next = guard.clone();
+        if !change(&mut next)? {
+            return Ok(false);
+        }
+        *guard = next;
+        drop(guard);
+        self.dirty.store(true, AtomicOrdering::SeqCst);
+        let due = self
+            .last_write
+            .lock()
+            .map(|last| last.elapsed() >= WRITE_DEBOUNCE)
+            .unwrap_or(true);
+        if due {
+            self.flush()?;
+        }
+        Ok(true)
+    }
+
+    /// 把内存里的脏数据立刻落盘；无脏数据时是空操作。退出前必须调用。
+    pub fn flush(&self) -> Result<(), String> {
+        if !self.dirty.swap(false, AtomicOrdering::SeqCst) {
+            return Ok(());
+        }
+        let data = self.read().clone();
+        match self.persist(&data) {
+            Ok(()) => {
+                if let Ok(mut last) = self.last_write.lock() {
+                    *last = Instant::now();
+                }
+                Ok(())
+            }
+            Err(err) => {
+                // 写失败保留脏标记，下一次写 / 退出前还会重试。
+                self.dirty.store(true, AtomicOrdering::SeqCst);
+                Err(err)
+            }
+        }
     }
 
     /// 原子写：备份当前主文件 → tmp 写入 + fsync → rename。
@@ -302,7 +361,7 @@ impl Database {
                 return Err(format!("Invalid member id: {id}"));
             }
         }
-        self.mutate(|data| {
+        self.mutate_deferred(|data| {
             let object = data
                 .as_object_mut()
                 .ok_or_else(|| "database.json 根节点不是对象".to_string())?;
@@ -315,7 +374,7 @@ impl Database {
     /// `addMemberFlag` / `addMemberFlags`：数字归一后幂等合并，无变化不写盘。
     pub fn add_member_flags(&self, kind: &str, user_ids: &[i64]) -> Result<bool, String> {
         let key = flag_key(kind)?;
-        self.mutate(|data| {
+        self.mutate_deferred(|data| {
             let object = data
                 .as_object_mut()
                 .ok_or_else(|| "database.json 根节点不是对象".to_string())?;
@@ -342,7 +401,7 @@ impl Database {
     /// `removeMemberFlag`：数字归一后过滤；记录不存在时不写盘。
     pub fn remove_member_flag(&self, kind: &str, user_id: i64) -> Result<(), String> {
         let key = flag_key(kind)?;
-        self.mutate(|data| {
+        self.mutate_deferred(|data| {
             let object = data
                 .as_object_mut()
                 .ok_or_else(|| "database.json 根节点不是对象".to_string())?;
@@ -892,6 +951,8 @@ mod tests {
         );
         db.set_member_flags("followed", &[json!(4)]).unwrap();
 
+        // 名单类写入是 300ms 防抖的：模拟退出前 flush，再验重启可读。
+        db.flush().unwrap();
         // 每次写盘前备份旧主文件；调换配置后 .bak 至少存在且可解析。
         assert!(backup_path(&path).exists());
         let reloaded = Database::load(&path);

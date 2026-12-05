@@ -415,6 +415,16 @@ pub fn resolve_float_window_position(area: Area, size: Size, cascade_index: usiz
 
 // ===== 窗口生命周期 =====
 
+/// 同时存在的独立播放窗上限：再多会挤满工作区且显著抬高内存。
+pub const MAX_FLOAT_WINDOWS: usize = 6;
+
+/// 开窗结果：渲染层据此区分「已开/聚焦」与「到上限」。
+pub enum OpenOutcome {
+    Opened,
+    Focused,
+    Limit(usize),
+}
+
 /// 主窗口所在显示器的工作区；主窗不可用时退回主显示器。
 pub fn anchor_area(app: &AppHandle) -> Area {
     let monitor = app
@@ -448,13 +458,20 @@ pub fn open(
     kind: &str,
     payload: FloatPlayerPayload,
     topmost_preference: &str,
-) -> Result<(), String> {
+) -> Result<OpenOutcome, String> {
     let label = key_of(kind, &payload.live_id);
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
-        return Ok(());
+        return Ok(OpenOutcome::Focused);
+    }
+    if windows.count() >= MAX_FLOAT_WINDOWS {
+        eprintln!(
+            "[float-window] 已有 {} 个独立播放窗，达到上限 {MAX_FLOAT_WINDOWS}",
+            windows.count()
+        );
+        return Ok(OpenOutcome::Limit(MAX_FLOAT_WINDOWS));
     }
 
     let area = anchor_area(app);
@@ -580,7 +597,7 @@ pub fn open(
         "[float] 已创建独立播放窗: {label} {}×{} (source={source_label})",
         size.w, size.h
     ));
-    Ok(())
+    Ok(OpenOutcome::Opened)
 }
 
 /// 渲染层 hash：`/float?kind=live&liveId=xxx`（liveId 做 percent 编码）。

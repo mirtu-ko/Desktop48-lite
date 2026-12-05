@@ -302,6 +302,10 @@ pub fn run() {
             context.danmaku().cleanup();
             context.room_qchat().cleanup();
             context.bilibili_danmaku().cleanup();
+            // 名单类写入是 300ms 防抖的：退出前必须补最后一笔。
+            if let Err(err) = context.db().with(|db| db.flush()) {
+                eprintln!("[database] 退出前落盘失败: {err}");
+            }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
 

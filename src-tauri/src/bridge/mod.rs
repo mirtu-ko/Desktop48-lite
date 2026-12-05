@@ -89,6 +89,7 @@ pub const CHANNELS: &[&str] = &[
     // 账号域（发码 / 登录 / 校验 / 签到 / 关注同步）
     "pocketSendSms",
     "pocketLoginByCode",
+    "pocketLoginByPassword",
     "pocketLoginByToken",
     "pocketGetAuthState",
     "pocketLogout",
@@ -337,6 +338,11 @@ impl BridgeContext {
     /// 后台装载凭证（钥匙串可能阻塞，只交给阻塞线程池）。
     pub fn pocket_handle(&self) -> Arc<pocket::PocketAccount> {
         Arc::clone(&self.pocket)
+    }
+
+    /// 成员库句柄（退出前 flush 防抖写入）。
+    pub fn db(&self) -> &crate::db_slot::DatabaseSlot {
+        &self.db
     }
 
     pub fn media(&self) -> &media::MediaServer {
@@ -706,6 +712,7 @@ impl BridgeContext {
             | "allowSleep"
             | "pocketSendSms"
             | "pocketLoginByCode"
+            | "pocketLoginByPassword"
             | "pocketLoginByToken"
             | "pocketGetAuthState"
             | "pocketGetLinkedAccounts"
@@ -958,6 +965,7 @@ mod tests {
             "pocketGetAuthState",
             "pocketSendSms",
             "pocketLoginByCode",
+            "pocketLoginByPassword",
             "pocketLoginByToken",
             "pocketLogout",
             "pocketVerifyLogin",
@@ -1032,6 +1040,7 @@ mod tests {
         for channel in [
             "pocketSendSms",
             "pocketLoginByCode",
+            "pocketLoginByPassword",
             "pocketLoginByToken",
             "pocketLogout",
             "pocketCheckIn",

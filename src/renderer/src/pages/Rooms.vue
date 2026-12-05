@@ -11,7 +11,7 @@
 // 数据与连接编排见 composables/use-pocket-rooms.ts（本页只做展示与交互）。
 
 import type { PocketRoom } from '@renderer/composables/use-pocket-rooms'
-import type { PocketRoomCopyKey, PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
+import type { PocketRoomCopyKey, PocketRoomMessageKind, PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
 import type { InputInstance } from 'element-plus'
 import type { Component, ComponentPublicInstance, VNode } from 'vue'
 import { ArrowRight, Calendar, ChatDotRound, Check, Close, Delete, DocumentCopy, Lock, Microphone, Picture, Refresh, StarFilled, VideoCamera } from '@element-plus/icons-vue'
@@ -63,6 +63,7 @@ const {
   selectedRoom,
   selectedUserId,
   messages,
+  messageTrimAllowed,
   messageScope,
   viewMode,
   smallChannel,
@@ -575,7 +576,7 @@ function onSmallAnswerInput() {
 }
 
 /**
- * 提交暗号。只有校验通过（含万能密码）才解锁并加载小房间消息；
+ * 提交暗号。只有服务端校验通过才解锁并加载小房间消息；
  * 未通过一律停留在锁定层，如实展示失败原因。
  */
 async function submitSmallAnswer() {
@@ -662,6 +663,10 @@ watch(chatStatus, (status) => {
 // 全被拦住，进房就停在了半空。onListScroll 只在 scrollTop 相对上次变小时退钉。
 const listRef = ref<HTMLElement | null>(null)
 const atBottom = ref(true)
+/** 消息窗口裁剪跟贴底状态联动：上翻浏览历史时裁掉头部会把视口拽跳，回底后下次追加再裁 */
+watch(atBottom, (value) => {
+  messageTrimAllowed.value = value
+}, { immediate: true })
 /** 上次滚动位置：-1 = 尚未建立基线（切房重置），用于识别用户上滚 */
 let lastSeenScrollTop = -1
 /** 翻历史中：抑制 length 监听的回底，改由 onLoadMore 显式保持视口 */
@@ -694,9 +699,38 @@ useUnreadSeenGuard({
   markRead: (userId, target) => void markRoomRead(userId, target),
 })
 
+/** 待处理的滚动回调：一帧只算一次（滚动事件在触控板/滚轮下可达 100+ Hz） */
+let scrollRaf = 0
+
+/**
+ * 滚动入口：按帧合并。判定逻辑每次都要读 scrollTop / scrollHeight / clientHeight 三个布局属性，
+ * 逐个事件同步读等于每帧多次强制 reflow；合并后取到的仍是本帧最后的滚动位置，判定口径不变。
+ */
 function onListScroll() {
+  if (scrollRaf !== 0)
+    return
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0
+    evaluateListScroll()
+  })
+}
+
+/**
+ * 丢掉未处理的滚动回调。keep-alive 切走时 Vue 先把子树搬进离线容器再跑 onDeactivated，
+ * 此时 listRef 已脱离文档，scrollHeight / clientHeight / scrollTop 全是 0——
+ * 补算会把 atBottom 强置为 true 并误触发 onLoadMore，所以这里只取消、不补算。
+ */
+function flushPendingScroll() {
+  if (scrollRaf === 0)
+    return
+  cancelAnimationFrame(scrollRaf)
+  scrollRaf = 0
+}
+
+function evaluateListScroll() {
   const el = listRef.value
-  if (!el)
+  // 离线 DOM（keep-alive 停用中）的布局属性全是 0，按它判定必然出错，直接跳过
+  if (!el || !el.isConnected)
     return
   const prevSeen = lastSeenScrollTop
   const wasAtBottom = atBottom.value
@@ -888,7 +922,12 @@ watch(selectedUserId, () => {
   resetCardState()
 })
 
-watch(() => messages.value.length, async (len, oldLen) => {
+// 监听数组引用而不是 length：消息窗口饱和后会一直钉在 MESSAGE_WINDOW_SIZE 条，每次 append 都是
+// 800 → 800，按 length 监听会被 Vue 判为「没变」整段跳过——贴底不再滚、长文不再折叠、未读不再标已读。
+// messages 是 shallowRef，增删都是整数组替换，引用变化就是内容变化的充分信号；同长度换内容（换口径）也该重测。
+watch(messages, async (list, prev) => {
+  const len = list.length
+  const oldLen = prev?.length
   // 内容增删都会改变折行与「是否超长」，统一在这条监听里重新测量长文
   // （含翻历史 prepend 的旧消息——它们同样可能触发折叠）
   void nextTick(measureLongText)
@@ -1496,9 +1535,21 @@ const menuItems = computed<RoomMenuItem[]>(() => {
 })
 
 /** hover 复制按钮的文案；空串 = 这条没有可复制内容，按钮不渲染（如系统通知、投票） */
+/**
+ * 每行的复制提示文案：模板里要读 3 次（v-if / title / aria-label），
+ * 而 pocketRoomCopyTargets 每次都会新建一个数组，逐次调用在 800 行列表上就是 2400 次分配。
+ * 消息对象归一化后不再修改（删除 / 合并都是整数组替换），所以按对象身份做 WeakMap 缓存恒不过期，
+ * 也不需要失效逻辑（对象被换掉即自动回收）。
+ */
+const copyHintCache = new WeakMap<PocketRoomMessageView, string>()
 function copyHint(message: PocketRoomMessageView): string {
+  const cached = copyHintCache.get(message)
+  if (cached !== undefined)
+    return cached
   const first = pocketRoomCopyTargets(message)[0]
-  return first ? COPY_ITEMS[first.key].label : ''
+  const label = first ? COPY_ITEMS[first.key].label : ''
+  copyHintCache.set(message, label)
+  return label
 }
 
 /** 复制并如实反馈：剪贴板被拒时静默会让人以为按钮坏了 */
@@ -1609,7 +1660,10 @@ function onRoomContextMenu(room: PocketRoom, event: MouseEvent) {
 }
 
 // 页面切走（keep-alive 只停用不销毁）：右键菜单挂在 body 上，不关会盖住别的页面
-onDeactivated(resetCardState)
+onDeactivated(() => {
+  flushPendingScroll()
+  resetCardState()
+})
 
 /**
  * 折叠 / 到达高亮 / 右键菜单的整块复位：换房与页面切走共用。
@@ -1646,8 +1700,20 @@ function videoBoxStyle(message: PocketRoomMessageView) {
 }
 
 /** 消息时刻（HH:mm:ss） */
+const timeTextCache = new Map<number, string>()
 function messageTime(msgTime: number) {
-  return msgTime ? dayjs(msgTime).format('HH:mm:ss') : ''
+  if (!msgTime)
+    return ''
+  // 列表每次追加都会重渲染全部行，同一条消息的格式化结果没必要重算（dayjs 解析 + 格式化都带分配）
+  const hit = timeTextCache.get(msgTime)
+  if (hit !== undefined)
+    return hit
+  const text = dayjs(msgTime).format('HH:mm:ss')
+  // 逐条消息的 msgTime 近乎唯一，缓存只用于“重渲染同一批行”，不必无界保留
+  if (timeTextCache.size > 2_000)
+    timeTextCache.clear()
+  timeTextCache.set(msgTime, text)
+  return text
 }
 
 /**
@@ -1736,6 +1802,14 @@ const dividerMap = computed(() => {
 const COMPACT_GAP_MS = 2 * 60 * 1000
 
 /**
+ * 可参与聚合的消息类别：只有普通内容消息（文字 / 图片 / 语音 / 视频）。
+ * 回复 / 翻牌自带引用块，礼物 / 投票 / 直播是事件卡片——这些消息的收发两侧都开新组：
+ * 回复若并入上一条，引用块会挂在上一条的昵称行下，读起来像上一条在引用；
+ * 卡片若被聚合则丢失发送者身份，且卡片本身自带视觉层级，不需要靠聚合省空间。
+ */
+const COMPACT_KINDS = new Set<PocketRoomMessageKind>(['text', 'image', 'audio', 'video'])
+
+/**
  * 可聚合的行下标集合：与上一条同发送者、同为成员/观众身份、不吃时间分隔与未读分隔，
  * 且间隔在 COMPACT_GAP_MS 内。一次性算好供模板 O(1) 查表。
  */
@@ -1748,7 +1822,10 @@ const compactSet = computed(() => {
       continue
     const curr = list[index]
     const prev = list[index - 1]
-    if (!curr || !prev || curr.kind === 'system' || prev.kind === 'system')
+    if (!curr || !prev)
+      continue
+    // 边界消息两侧都开新组：system（沿用原规则）与不可聚合类别
+    if (!COMPACT_KINDS.has(curr.kind) || !COMPACT_KINDS.has(prev.kind))
       continue
     if (curr.isMember !== prev.isMember)
       continue
@@ -3810,7 +3887,7 @@ onMounted(() => {
  * 规则放在礼物之后——成员发的礼物/翻牌同样按成员卡呈现（不再染金），
  * 系统通知走居中 pill，不经过这套样式 */
 .msg-row--member {
-  /* 成员身份色：房主走房间青，串门成员在下面覆写为成员蓝 */
+  /* 成员身份色：房主走房间青，串门成员在下面覆写为树莓 */
   --msg-accent: var(--color-rooms);
 
   .msg-nick {
@@ -3826,9 +3903,12 @@ onMounted(() => {
   }
 }
 
-/* 串门成员：身份色换成成员蓝，房间青留给房主本人 */
+/* 串门成员（roleId>1 但不是本房间房主）：身份色换成树莓，房间青留给房主本人。
+ * 树莓与青接近互补，冷暖分层比蓝/青更稳；撞直播玫红是刻意的，亮度对齐房主青
+ * （白底 2.54:1，房主 2.49:1），不抢视觉也不比房主更重。
+ * 只改取色变量——昵称 / 气泡底色与描边 / 「成员」徽标同步换色 */
 .msg-row--member-visitor {
-  --msg-accent: var(--color-members);
+  --msg-accent: var(--color-member-guest);
 }
 
 /* 成员回复/引用类消息：顺着别人话题回的次要消息，比成员原创、也比普通用户发言弱一档

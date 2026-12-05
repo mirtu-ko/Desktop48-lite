@@ -174,6 +174,11 @@ export type FloatPlayerKind = 'live' | 'playback'
  * 独立播放窗载荷：渲染端组装（stores/float-players.ts），主进程窗口管理器持有，
  * 播放窗渲染进程再经 floatPlayerGetPayload 回取。必须可结构化克隆。
  */
+/** 开独立播放窗结果：limit 表示已达同时打开上限 */
+export type FloatWindowOpenResult =
+  | { ok: true, focused?: boolean }
+  | { ok: false, reason: 'limit', limit: number }
+
 export interface FloatPlayerPayload {
   liveId: string
   /** 主播名称：有值时标题栏展示为 nickname + title */
@@ -322,6 +327,10 @@ export interface PocketVerifyResult {
   fans: string
   likes: string
   signature: string
+  /** 是否已实名（user/info/reload 的 verification）；发言闸门依赖它 */
+  verified: boolean
+  /** 当前账号能否发言：commentStatus + verification 换算（reason/message 可直接展示） */
+  speak: PocketSpeakPermission
   message: string
 }
 
@@ -389,8 +398,8 @@ export interface PocketRoomGate {
 /** 暗号提交结果（主进程对端：pocket-auth.checkRoomAnswer） */
 export interface PocketRoomAnswerResult {
   ok: boolean
-  /** ok 时：master = 万能密码客户端直通，server = 服务端校验通过 */
-  via?: 'master' | 'server'
+  /** ok 时：只可能是服务端校验通过 */
+  via?: 'server'
   /**
    * !ok 时：wrong = 服务端明确判错（含未取到题面），unverified = 校验接口不可达。
    * 校验走 `im/api/v1/team/channel/question/answer/verify`（实测见
@@ -609,7 +618,7 @@ interface StaticIpcInvokeMap {
   /** 返回 false 表示握手失败（房间号取不到 / WBI 被拒 / 网络异常），渲染层据此提示一次 */
   danmakuStart: InvokeSpec<[roomId: number], boolean>
   danmakuStop: InvokeSpec<[roomId: number], void>
-  openFloatWindow: InvokeSpec<[kind: FloatPlayerKind, payload: FloatPlayerPayload], void>
+  openFloatWindow: InvokeSpec<[kind: FloatPlayerKind, payload: FloatPlayerPayload], FloatWindowOpenResult>
   floatPlayerGetPayload: InvokeSpec<[kind: FloatPlayerKind, liveId: string], FloatPlayerPayload | null>
   floatWindowFitAspect: InvokeSpec<[aspect: number], void>
   floatWindowSetPlaying: InvokeSpec<[playing: boolean], void>
@@ -642,6 +651,8 @@ interface StaticIpcInvokeMap {
   pocketSendSms: InvokeSpec<[mobile: string, area?: string, answer?: string, clientProfile?: PocketClientProfileId], PocketSmsResult>
   /** 验证码登录；clientProfile 为本轮选定的身份档位，随凭证保存；失败以 reject 报错 */
   pocketLoginByCode: InvokeSpec<[mobile: string, code: string, area?: string, clientProfile?: PocketClientProfileId], PocketAuthState>
+  /** 密码登录（仅大陆 11 位手机号）：主进程按官方 AES 加密后提交；失败以 reject 报错 */
+  pocketLoginByPassword: InvokeSpec<[mobile: string, password: string], PocketAuthState>
   /** 粘贴 token 登录：主进程校验有效后落盘；无效以 reject 报错 */
   pocketLoginByToken: InvokeSpec<[token: string, mobile?: string, clientProfile?: PocketClientProfileId], PocketAuthState>
   /** 当前登录态（读本地凭证，不做网络校验） */
@@ -723,7 +734,7 @@ interface StaticIpcInvokeMap {
   pocketGetRoomGate: InvokeSpec<[channelId: string], PocketRoomGate | null>
   /**
    * 提交小房间暗号：走服务端校验端点，success 才算通过（via=server）；
-   * 万能密码为开发者自用通道（via=master，不发起请求）；接口不可达时 reason=unverified。
+   * 接口不可达时 reason=unverified。
    */
   pocketCheckRoomAnswer: InvokeSpec<[channelId: string, questionId: string, answer: string], PocketRoomAnswerResult>
   /**

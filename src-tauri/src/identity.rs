@@ -146,9 +146,54 @@ pub fn identity_headers(device_id: &str) -> Vec<(&'static str, String)> {
         ),
         ("user-agent", user_agent()),
         ("appinfo", app_info_json_for(device_id)),
-        ("accept-language", "zh-Hans-CN;q=1".to_string()),
+        // 口袋48 Android OkHttp 不带 iOS 风格的 Accept-Language，改带固定 source_from。
+        ("source_from", "pocket".to_string()),
         ("pa", POCKET_PA.to_string()),
     ]
+}
+
+/// `im/api/seine/*` 专用头：该服务只认塞纳河48 客户端特征。
+///
+/// 主 App 身份已切到口袋48，但 seine 频道详情混用口袋48 UA/appInfo 会被拒，
+/// 故只对 `server/detail` 覆盖这一组头（含专属 `X-Custom-Device-Type`）。
+pub fn seine_identity_headers(device_id: &str) -> Vec<(&'static str, String)> {
+    let app_info = serde_json::json!({
+        "appVersion": "1.3.4",
+        "appBuild": 26092001,
+        "osType": "android",
+        "appName": "seine48",
+        "deviceId": device_id,
+        "deviceName": DEVICE_MODEL,
+        "osVersion": DEVICE_OS_VERSION,
+        "vendor": DEVICE_BRAND,
+        "IMEI": device_id,
+        "phoneName": DEVICE_MODEL,
+        "phoneSystemVersion": DEVICE_OS_VERSION,
+    })
+    .to_string();
+    vec![
+        (
+            "user-agent",
+            format!(
+                "PocketFans201807/1.3.4_26092001 ({DEVICE_MODEL}:Android {DEVICE_OS_VERSION};{DEVICE_BRAND} {DEVICE_BUILD_ID} {DEVICE_BUILD_TAGS})"
+            ),
+        ),
+        ("appinfo", app_info),
+        ("x-custom-device-type", "ANDROID".to_string()),
+    ]
+}
+
+/// 机型 / 品牌 / Android 版本：云信登录属性与 APK 身份保持同源。
+pub fn device_model() -> &'static str {
+    DEVICE_MODEL
+}
+
+pub fn device_brand() -> &'static str {
+    DEVICE_BRAND
+}
+
+pub fn device_os_version() -> &'static str {
+    DEVICE_OS_VERSION
 }
 
 /// 机型串，`get_app_info` 展示用。
@@ -186,6 +231,13 @@ mod tests {
             "seine48 专属头不应再发送"
         );
         assert!(headers.iter().any(|(name, _)| *name == "pa"));
+        assert!(headers.iter().any(|(name, _)| *name == "source_from"));
+        assert!(
+            !headers
+                .iter()
+                .any(|(name, _)| *name == "accept-language"),
+            "口袋48 Android 身份不带 Accept-Language"
+        );
     }
 
     #[test]

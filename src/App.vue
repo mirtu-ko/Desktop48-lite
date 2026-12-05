@@ -99,7 +99,7 @@ function onDockRevisit(path: string) {
         <div class="app-layout">
           <div class="app-content">
             <router-view v-slot="{ Component }">
-              <KeepAlive>
+              <KeepAlive :max="5">
                 <component :is="Component" />
               </KeepAlive>
             </router-view>

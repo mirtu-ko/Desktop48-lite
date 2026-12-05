@@ -33,8 +33,14 @@ pub(crate) async fn dispatch(
                 .ok()
                 .and_then(|value| value.as_str().map(str::to_string))
                 .unwrap_or_else(|| "playing".to_string());
-            crate::float_window::open(&app, &ctx.floats, &kind, payload, &preference)?;
-            Ok(Value::Null)
+            match crate::float_window::open(&app, &ctx.floats, &kind, payload, &preference)? {
+                crate::float_window::OpenOutcome::Limit(limit) => Ok(json!({
+                    "ok": false,
+                    "reason": "limit",
+                    "limit": limit,
+                })),
+                _ => Ok(json!({ "ok": true })),
+            }
         }
         // 播放窗 reload 后仍可用（按 kind:liveId 查表）
         "floatPlayerGetPayload" => {

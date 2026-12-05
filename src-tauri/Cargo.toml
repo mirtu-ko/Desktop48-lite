@@ -40,6 +40,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "io-util", "sync", "fs"] }
 httpdate = "1"
 base64 = "0.22"
+# 口袋48 密码登录：官方 AES/ECB/PKCS5 加密（见 pocket.rs 的 encrypt_password）
+aes = "0.8"
 flate2 = "1"
 rand = "0.8"
 rsa = "0.9"

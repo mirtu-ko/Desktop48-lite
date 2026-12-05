@@ -44,7 +44,13 @@ pub fn new_msg_id_client() -> String {
 /// `ext`：发言者资料快照（`channelRole` / `bubbleId` 恒默认）。
 pub fn build_sender_ext(profile: &RoomSenderProfile) -> String {
     let mut user = serde_json::Map::new();
-    user.insert("userId".into(), serde_json::json!(profile.user_id));
+    // 官方客户端把 userId 当 long 发（QChat 里是数字）；纯数字才转，异常值原样保留。
+    let user_id = profile
+        .user_id
+        .parse::<i64>()
+        .map(|id| serde_json::json!(id))
+        .unwrap_or_else(|_| serde_json::json!(profile.user_id));
+    user.insert("userId".into(), user_id);
     user.insert("nickName".into(), serde_json::json!(profile.nickname));
     user.insert("teamLogo".into(), serde_json::json!(profile.team_logo));
     user.insert("avatar".into(), serde_json::json!(profile.avatar));
@@ -52,12 +58,11 @@ pub fn build_sender_ext(profile: &RoomSenderProfile) -> String {
     user.insert("roleId".into(), serde_json::json!(profile.role_id));
     user.insert("vip".into(), serde_json::json!(profile.vip));
     user.insert("pfUrl".into(), serde_json::json!(profile.pf_url));
-    if !profile.badge.is_empty() {
-        user.insert("badge".into(), serde_json::json!(profile.badge));
-    }
+    // 徽章恒为数组（没有徽章也发 []），与 7.1.44 客户端一致。
+    user.insert("badge".into(), serde_json::json!(profile.badge));
     serde_json::json!({
         "module": "QCHAT",
-        "channelRole": "0",
+        "channelRole": 0,
         "user": user,
         "bubbleId": "0",
     })

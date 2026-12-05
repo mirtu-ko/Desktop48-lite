@@ -44,14 +44,17 @@ const {
   loginTab,
   areaOptions,
   smsForm,
+  passwordForm,
   tokenForm,
   smsSendable,
   smsLoginable,
+  passwordLoginable,
   tokenLoginable,
   captchaPending,
   openLoginDialog,
   sendCode,
   submitSmsLogin,
+  submitPasswordLogin,
   submitTokenLogin,
   confirmLogout,
   verifying,
@@ -66,6 +69,49 @@ const {
 
 /** 验证成功时的资料快照：模板据此收窄非空，避免满屏非空断言 */
 const verifiedInfo = computed(() => (verifyResult.value?.valid ? verifyResult.value : null))
+
+/** 发言闸门原因 → 中文标签 */
+const SPEAK_LABELS: Record<string, string> = {
+  realname: '未实名',
+  muted: '已禁言',
+  profile: '待完善',
+  teen: '青少年模式',
+}
+
+function speakLabel(speak: { allowed: boolean, reason: string, commentStatus: number }): string {
+  if (!speak.allowed)
+    return SPEAK_LABELS[speak.reason] ?? '不可用'
+  return speak.commentStatus === -1 ? '未知' : '正常'
+}
+
+/**
+ * 实名认证行三态。`verification` 与「能不能发言」无关：发言闸门只看 commentStatus
+ * （99 = 放行，此时不读 verification），verification 仅用于 44 分支区分「未实名」与「真禁言」。
+ * 未实名账号服务端不下发该字段，拿不到只能报「未返回」，真正限制以 commentStatus 为准。
+ */
+const realnameState = computed(() => {
+  const verified = verifiedInfo.value?.verified
+  if (verified)
+    return { label: '已实名', desc: '发翻牌需实名认证', cls: 'is-ok' }
+  // 未实名是硬限制：Android 的 /memberflipcard/ask 路由拦截器直接看 verification
+  return { label: '未实名', desc: '发翻牌需实名认证', cls: 'is-bad' }
+})
+
+/** 发言状态行：状态未知或仅因未实名受官方端限制时用中性色；真正禁言 / 缺资料才标红 */
+const speakState = computed(() => {
+  const speak = verifiedInfo.value?.speak
+  if (!speak)
+    return { label: '—', desc: '校验后显示发言状态', cls: 'is-muted' }
+  if (!speak.allowed) {
+    // 本应用不拦发言（由服务端兜底），未实名只提示去官方 App，别用红色吓人
+    if (speak.reason === 'realname')
+      return { label: speakLabel(speak), desc: '此应用暂不拦房间消息 / 弹幕，但口袋48 App需实名才能发！', cls: 'is-muted' }
+    return { label: speakLabel(speak), desc: speak.message, cls: 'is-bad' }
+  }
+  if (speak.commentStatus === -1)
+    return { label: '未知', desc: '服务端未返回发言状态，提交时以服务端返回为准', cls: 'is-muted' }
+  return { label: '正常', desc: '房间消息 / 直播弹幕', cls: 'is-ok' }
+})
 
 /** 短信登录手机号输入框：弹窗打开后自动聚焦，省一次点击 */
 const smsMobileRef = ref<InputInstance>()
@@ -281,7 +327,7 @@ async function selectLinkedAccount(userId: string) {
             登录口袋48账号
           </h3>
           <p class="login-head-sub">
-            短信验证码或 Token 均可登录
+            密码、短信验证码或 Token 均可
           </p>
         </div>
       </div>
@@ -364,6 +410,42 @@ async function selectLinkedAccount(userId: string) {
           >
             登录
           </el-button>
+        </div>
+      </el-tab-pane>
+      <el-tab-pane
+        label="密码登录"
+        name="password"
+      >
+        <div class="login-form">
+          <el-input
+            v-model="passwordForm.mobile"
+            placeholder="手机号（大陆 11 位）"
+            maxlength="11"
+            autocomplete="username"
+            :disabled="passwordForm.loggingIn"
+            @keyup.enter="passwordLoginable && submitPasswordLogin()"
+          />
+          <el-input
+            v-model="passwordForm.password"
+            type="password"
+            show-password
+            placeholder="登录密码"
+            autocomplete="current-password"
+            :disabled="passwordForm.loggingIn"
+            @keyup.enter="passwordLoginable && submitPasswordLogin()"
+          />
+          <el-button
+            type="primary"
+            class="login-submit"
+            :disabled="!passwordLoginable"
+            :loading="passwordForm.loggingIn"
+            @click="submitPasswordLogin"
+          >
+            登录
+          </el-button>
+          <p class="login-password-tip">
+            密码按官方客户端同款 AES 加密后提交，不会保存在本机。
+          </p>
         </div>
       </el-tab-pane>
       <el-tab-pane
@@ -489,6 +571,20 @@ async function selectLinkedAccount(userId: string) {
       </div>
 
       <div class="verify-links">
+        <div class="verify-link">
+          <span class="verify-link-name">实名认证</span>
+          <span class="verify-link-desc">{{ realnameState.desc }}</span>
+          <span class="verify-link-state" :class="realnameState.cls">
+            {{ realnameState.label }}
+          </span>
+        </div>
+        <div class="verify-link">
+          <span class="verify-link-name">发言状态</span>
+          <span class="verify-link-desc">{{ speakState.desc }}</span>
+          <span class="verify-link-state" :class="speakState.cls">
+            {{ speakState.label }}
+          </span>
+        </div>
         <div class="verify-link">
           <span class="verify-link-name">互动消息</span>
           <span class="verify-link-desc">直播弹幕 / 房间功能 / 签到</span>
@@ -645,6 +741,13 @@ async function selectLinkedAccount(userId: string) {
   margin-top: 2px;
   font-size: 14px;
   font-weight: 500;
+}
+
+.login-password-tip {
+  margin: -6px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary);
 }
 
 .login-token-input {
@@ -948,6 +1051,11 @@ async function selectLinkedAccount(userId: string) {
 
     &.is-bad {
       color: var(--el-color-danger);
+    }
+
+    /* 中性：状态未知 / 仅官方 App 实名限制，不暗示账号异常 */
+    &.is-muted {
+      color: var(--el-text-color-secondary);
     }
   }
 }

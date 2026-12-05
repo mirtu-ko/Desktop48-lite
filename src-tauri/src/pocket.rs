@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+use base64::Engine as _;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tauri::{AppHandle, Emitter};
@@ -45,6 +48,16 @@ const TOKEN_INVALID_STATUSES: [i64; 3] = [401003, 401004, 401005];
 /// 反爬问答题：`message` 为内嵌 JSON `{question, answer:[...]}`。
 const CAPTCHA_STATUS: i64 = 2001;
 const FOLLOW_TO_TYPE_MEMBER: i64 = 1;
+
+/// 写入请求头：同名覆盖，非法头名/值忽略（都是代码内常量，正常不会走到忽略分支）。
+fn insert_header(headers: &mut HeaderMap, name: &str, value: String) {
+    if let (Ok(name), Ok(value)) = (
+        HeaderName::from_bytes(name.as_bytes()),
+        HeaderValue::from_str(&value),
+    ) {
+        headers.insert(name, value);
+    }
+}
 
 // ===== 钥匙串抽象：生产走系统钥匙串，单测走内存，避免触摸真实钥匙串 =====
 
@@ -203,6 +216,10 @@ pub struct PocketVerifyResult {
     pub level: String,
     pub im_ok: bool,
     pub im_accid: String,
+    /// 是否已实名（user/info/reload 的 verification）；发言闸门依赖它
+    pub verified: bool,
+    /// 当前账号能否发言：commentStatus + verification 换算（reason/message 可直接展示）
+    pub speak: crate::pocket_fanpai::SpeakPermission,
     pub money_ok: bool,
     pub money_pay: f64,
     pub money_free: f64,
@@ -390,6 +407,11 @@ impl PocketAccount {
         self.dir.join(AUTH_FILE_NAME)
     }
 
+    /// 设备 ID：seine 等特殊接口需要单独覆盖身份头时用。
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
     pub fn auth_state(&self) -> PocketAuthState {
         let inner = self.inner();
         let stored = inner.stored.as_ref();
@@ -570,20 +592,24 @@ impl PocketAccount {
         if !url.starts_with(ORIGIN) {
             return Err("账号接口地址越界".to_string());
         }
-        let mut request = self.http.post(url);
+        let request = self.http.post(url);
         let _ = profile; // 身份已收敛为单档，保留形参只为不改调用点
+        // 先收进 HeaderMap 再一次性写入：extra 需要覆盖同名公共头（如 seine 的 UA / appInfo），
+        // 直接逐个 append 会发出两个同名头，服务端取到哪一个不确定。
+        let mut headers = HeaderMap::new();
         for (name, value) in identity::identity_headers(&self.device_id) {
-            request = request.header(name, value);
+            insert_header(&mut headers, name, value);
         }
         if let Some(token) = token {
-            request = request.header("token", token);
+            insert_header(&mut headers, "token", token.to_string());
         }
         for (name, value) in extra {
-            request = request.header(*name, *value);
+            insert_header(&mut headers, name, (*value).to_string());
         }
         let payload =
             serde_json::to_string(body).map_err(|err| format!("请求序列化失败: {err}"))?;
         let response = request
+            .headers(headers)
             .body(payload)
             .timeout(REQUEST_TIMEOUT)
             .send()
@@ -623,6 +649,25 @@ impl PocketAccount {
         Ok(Some(envelope))
     }
 
+    /// 房间域 POST；`extra` 覆盖同名公共头（seine 接口要用塞纳河48 特征）。
+    pub async fn post_room_with_headers(
+        &self,
+        url: &str,
+        body: &Value,
+        extra: &[(&str, &str)],
+    ) -> Result<Option<Envelope>, String> {
+        let Some(token) = self.token() else {
+            return Ok(None);
+        };
+        let profile = self.current_profile();
+        let envelope = self.post(url, body, Some(&token), profile, extra).await?;
+        if self.check_invalid(&envelope) {
+            self.expire();
+            return Err("登录已过期，请重新登录".to_string());
+        }
+        Ok(Some(envelope))
+    }
+
     pub(crate) fn check_invalid(&self, envelope: &Envelope) -> bool {
         envelope
             .status
@@ -631,6 +676,91 @@ impl PocketAccount {
     }
 
     // ===== 发码 / 登录 =====
+
+    /// 密码加密：官方客户端（APK 7.1.44）用 AES/ECB/PKCS5Padding + Base64(NO_WRAP)，
+    /// 密钥是硬编码的 16 字节串，不是哈希。桌面端照抄协议，别改成 MD5/bcrypt。
+    fn encrypt_password(password: &str) -> String {
+        const KEY: &[u8; 16] = b"7yy4tjcw12aipo2c";
+        let cipher = aes::Aes128::new(GenericArray::from_slice(KEY));
+        let mut data = password.as_bytes().to_vec();
+        // PKCS#7：整块时补满一整块（与官方 PKCS5Padding 等价）
+        let pad = 16 - data.len() % 16;
+        data.extend(std::iter::repeat_n(pad as u8, pad));
+        for chunk in data.chunks_mut(16) {
+            cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+        }
+        base64::engine::general_purpose::STANDARD.encode(data)
+    }
+
+    /// 登录成功后的共用收尾：拉资料（失败不阻断）→ 落盘 → 回读登录态。
+    async fn finalize_login(
+        &self,
+        mobile: &str,
+        token: &str,
+        area: &str,
+        profile: &str,
+    ) -> Result<PocketAuthState, String> {
+        let info = match self
+            .post(
+                TOKEN_CHECK_URL,
+                &json!({ "from": "appstart" }),
+                Some(token),
+                profile,
+                &[],
+            )
+            .await
+        {
+            Ok(check) if check.success == Some(true) => pick_user_info(check.content.as_ref()),
+            Ok(_) => PocketUserInfo::default(),
+            Err(err) => {
+                eprintln!("[pocket] 登录后拉取资料失败（不阻断登录）: {err}");
+                PocketUserInfo::default()
+            }
+        };
+        self.save_auth(mobile, token, &info, area, profile, None)?;
+        Ok(self.auth_state())
+    }
+
+    /// 密码登录：官方密码页没有区号选择，仅支持大陆 11 位手机号。
+    /// 密码按官方实现加密后提交；intelligenceToken / deviceToken 对应顶象风控与设备指纹，
+    /// 桌面端无法复现，留空（实测可到账号密码校验阶段）。
+    pub async fn login_by_password(
+        &self,
+        mobile: &str,
+        password: &str,
+        profile: Option<String>,
+    ) -> Result<PocketAuthState, String> {
+        let mobile = mobile.trim();
+        let password = password.trim();
+        if !is_valid_mobile(mobile, "86") {
+            return Err("请输入 11 位手机号".to_string());
+        }
+        if password.is_empty() {
+            return Err("请输入密码".to_string());
+        }
+        let profile = identity::resolve_client_profile(profile.as_deref());
+        let body = json!({
+            "loginType": "MOBILE_PWD",
+            "loginMobile": {
+                "mobile": mobile,
+                "pwd": Self::encrypt_password(password),
+            },
+            "intelligenceToken": "",
+            "deviceToken": "",
+        });
+        let envelope = self.post(SMS_LOGIN_URL, &body, None, profile, &[]).await?;
+        let token = envelope
+            .content
+            .as_ref()
+            .and_then(|content| content.get("token"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !envelope.is_ok() || token.is_empty() {
+            return Err(envelope.message_or("手机号不存在或密码不正确"));
+        }
+        self.finalize_login(mobile, &token, "86", profile).await
+    }
 
     pub async fn send_sms(
         &self,
@@ -733,26 +863,7 @@ impl PocketAccount {
         if !envelope.is_ok() || token.is_empty() {
             return Err(envelope.message_or("验证码错误或已过期"));
         }
-        // 登录响应未必带资料：再打一次 reload 取昵称/头像，失败不阻断登录。
-        let info = match self
-            .post(
-                TOKEN_CHECK_URL,
-                &json!({ "from": "appstart" }),
-                Some(&token),
-                profile,
-                &[],
-            )
-            .await
-        {
-            Ok(check) if check.success == Some(true) => pick_user_info(check.content.as_ref()),
-            Ok(_) => PocketUserInfo::default(),
-            Err(err) => {
-                eprintln!("[pocket] 登录后拉取资料失败（不阻断登录）: {err}");
-                PocketUserInfo::default()
-            }
-        };
-        self.save_auth(mobile, &token, &info, &area, profile, None)?;
-        Ok(self.auth_state())
+        self.finalize_login(mobile, &token, &area, profile).await
     }
 
     pub async fn login_by_token(
@@ -828,6 +939,12 @@ impl PocketAccount {
         let user = user_object(&content);
         let social = pick_social_stats(&user);
         let support = pick_number(&user, &["support"]);
+        let verified = user.get("verification") == Some(&Value::Bool(true))
+            || optional_int(user.get("verification")) == Some(1);
+        let speak = crate::pocket_fanpai::speak_permission(
+            optional_int(user.get("commentStatus")),
+            verified,
+        );
         // 校验通过即回写服务端最新资料（头像/昵称可能已改），token 不动。
         self.update_profile(&info);
 
@@ -869,6 +986,8 @@ impl PocketAccount {
             level: pick_number(&user, &["level"]),
             im_ok,
             im_accid,
+            verified,
+            speak,
             money_ok,
             money_pay: money.money_pay,
             money_free: money.money_free,
@@ -985,7 +1104,7 @@ impl PocketAccount {
                 &json!({}),
                 Some(&token),
                 profile,
-                &[("P-Sign-Type", "V0")],
+                &[],
             )
             .await?;
         if self.check_invalid(&envelope) {
@@ -1477,6 +1596,16 @@ fn first_string(object: &Map<String, Value>, keys: &[&str]) -> String {
 
 fn pick_number(object: &Map<String, Value>, keys: &[&str]) -> String {
     first_string(object, keys)
+}
+
+/// 服务端数字字段有时是字符串：统一取 i64（布尔 true 视作 1）。
+fn optional_int(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        Value::Bool(flag) => Some(i64::from(*flag)),
+        _ => None,
+    }
 }
 
 struct SocialStats {

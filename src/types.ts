@@ -255,6 +255,10 @@ export interface PocketVerifyResult {
   fans: string
   likes: string
   signature: string
+  /** 是否已实名；发言闸门依赖它 */
+  verified: boolean
+  /** 当前账号能否发言 */
+  speak: PocketSpeakPermission
   message: string
 }
 

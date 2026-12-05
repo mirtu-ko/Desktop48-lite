@@ -136,21 +136,36 @@ pub fn sdk_human_version(sdk_version: u32) -> String {
     )
 }
 
+/// 云信 Android SDK 9.20.12 的原生 UA 带构建号 `.13893`（来自 nimlib/push/a.smali & qchat/c/a.smali）。
+fn nim_sdk_user_agent(sdk_version: u32) -> String {
+    let human = sdk_human_version(sdk_version);
+    if sdk_version == 92012 {
+        format!("Native/{human}.13893")
+    } else {
+        format!("Native/{human}")
+    }
+}
+
 /// NIM 登录包（2/2）。属性 3=终端类型（恒 1 = AOS）、6=SDK 版本、25=包名。
 fn build_nim_login_body(options: &QChatOptions) -> Vec<u8> {
     let human = sdk_human_version(options.sdk_version);
     encode_properties(&[
         (3, "1".to_string()),
-        (4, "8.0.0".to_string()),
+        (4, crate::identity::device_os_version().to_string()),
         (6, options.sdk_version.to_string()),
         (8, "1".to_string()),
         (9, "1".to_string()),
         (13, options.device_id.clone()),
+        (14, "WIFI".to_string()),
+        (16, "4".to_string()),
         (18, options.app_key.clone()),
         (19, options.account.clone()),
         (25, options.package_name.clone()),
+        (27, crate::identity::device_model().to_string()),
+        (28, crate::identity::device_brand().to_string()),
         (40, human.clone()),
-        (42, format!("Native/{human}")),
+        (41, "1".to_string()),
+        (42, nim_sdk_user_agent(options.sdk_version)),
         (1000, options.token.clone()),
     ])
 }
@@ -167,8 +182,14 @@ fn build_qchat_login_body(options: &QChatOptions) -> Vec<u8> {
         (8, options.device_id.clone()),
         (9, options.sdk_version.to_string()),
         (10, "1".to_string()),
-        (11, format!("Native/{human}")),
+        (11, nim_sdk_user_agent(options.sdk_version)),
         (14, human),
+        (30, crate::identity::device_os_version().to_string()),
+        (32, options.package_name.clone()),
+        (33, "WIFI".to_string()),
+        (35, "4".to_string()),
+        (37, crate::identity::device_model().to_string()),
+        (38, crate::identity::device_brand().to_string()),
     ])
 }
 

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::identity;
 use crate::pocket::PocketAccount;
 
 const ORIGIN: &str = "https://pocketapi.48.cn";
@@ -598,12 +599,6 @@ pub async fn room_gate(pocket: &PocketAccount, channel_id: &str) -> Result<Value
     Ok(classify_room_gate(envelope.status, &message).to_value())
 }
 
-/// 万能暗号：客户端直通，不发起任何请求。
-///
-/// 自用通道——真实暗号由服务端校验，但并非每个房间的暗号都已知。
-/// **界面不公开它的存在**，只在渲染层的输入框里当普通口令处理。
-pub const MASTER_PASSCODE: &str = "18951002";
-
 /// 暗号提交结果（结构对齐 `ipc-contract.d.ts` 的 `PocketRoomAnswerResult`）。
 pub fn answer_result_ok(via: &str) -> Value {
     json!({ "ok": true, "via": via })
@@ -626,10 +621,6 @@ pub async fn check_room_answer(
     let trimmed = answer.trim();
     if trimmed.is_empty() {
         return Ok(answer_result_fail("wrong", "请输入暗号"));
-    }
-    // 万能密码：客户端直通，不打接口
-    if trimmed == MASTER_PASSCODE {
-        return Ok(answer_result_ok("master"));
     }
     if question_id.trim().is_empty() {
         return Ok(answer_result_fail("wrong", "未取到暗号问题，请稍后重试"));
@@ -731,10 +722,17 @@ pub async fn server_channels(
     {
         return Ok(cached);
     }
+    // seine 服务不认口袋48 身份：只对这条请求覆盖整套塞纳河48 特征头。
+    let seine_headers = identity::seine_identity_headers(pocket.device_id());
+    let seine_extra: Vec<(&str, &str)> = seine_headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
     let Some(envelope) = pocket
-        .post_room(
+        .post_room_with_headers(
             SEINE_SERVER_DETAIL_URL,
             &json!({ "serverId": api_id(server_id) }),
+            &seine_extra,
         )
         .await?
     else {

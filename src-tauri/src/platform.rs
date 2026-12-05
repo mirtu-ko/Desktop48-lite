@@ -7,7 +7,7 @@
 //! 旧 Electron 版的数据目录、窗口未读角标同步。
 
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::Command;
 #[cfg(target_os = "windows")]
 use std::sync::OnceLock;
 
@@ -78,11 +78,11 @@ fn red_dot_badge_rgba(size: u32) -> Vec<u8> {
     rgba
 }
 
-/// 防休眠句柄：Unix 是外部命令子进程，Windows 是持有系统状态的专用线程。
+/// 防休眠句柄：Unix 是带租约的外部命令（见 `unix_sleep`），Windows 是持有系统状态的专用线程。
 #[cfg(target_os = "windows")]
 pub type SleepBlockerHandle = windows_sleep::Guard;
 #[cfg(not(target_os = "windows"))]
-pub type SleepBlockerHandle = Child;
+pub type SleepBlockerHandle = unix_sleep::Guard;
 
 /// 请求系统保持唤醒；返回的句柄必须交给 [`release_sleep_blocker`]。
 pub fn acquire_sleep_blocker() -> Result<SleepBlockerHandle, String> {
@@ -92,12 +92,7 @@ pub fn acquire_sleep_blocker() -> Result<SleepBlockerHandle, String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let mut child = spawn_sleep_blocker()?;
-        // 命令立刻退出（缺 caffeinate / systemd-inhibit）不该被当成成功。
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("防休眠命令提前退出: {status}"));
-        }
-        Ok(child)
+        unix_sleep::acquire()
     }
 }
 
@@ -109,9 +104,7 @@ pub fn release_sleep_blocker(handle: SleepBlockerHandle) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let mut child = handle;
-        let _ = child.kill();
-        let _ = child.wait();
+        unix_sleep::release(handle);
     }
 }
 
@@ -161,36 +154,113 @@ mod windows_sleep {
     }
 }
 
-/// 启动一个外部防休眠进程（Unix 路径，由 [`acquire_sleep_blocker`] 调用）。
+/// 外部命令形式的防休眠（Unix）。
 ///
-/// - macOS：`caffeinate -d`（阻止显示器休眠；系统自带）
-/// - Linux：`systemd-inhibit` 阻塞 idle
-/// - 其它平台：明确返回不支持，而不是悄悄放行
-pub fn spawn_sleep_blocker() -> Result<Child, String> {
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("caffeinate")
-            .arg("-d")
-            .spawn()
-            .map_err(|err| format!("启动 caffeinate 失败: {err}"))
+/// 命令带租约时长：宿主进程被强杀时断言会自行到期，不会留下永久孤儿进程
+/// （裸 `Child` 的 Drop 不杀子进程，靠显式 kill 兜不住 SIGKILL）。
+/// 存活期间由本模块的线程在租约到期前换新，保持断言不断档。
+#[cfg(not(target_os = "windows"))]
+mod unix_sleep {
+    use std::process::{Child, Command};
+    use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// 单条断言租约时长：到点后 `caffeinate -t` / 被包裹的 `sleep` 自行退出。
+    const LEASE_SECS: u64 = 300;
+    /// 续期检查间隔，需小于租约时长。
+    const REFRESH: Duration = Duration::from_secs(60);
+    /// 换新时点（租约 300s − 检查间隔 60s）：早于旧断言失效，保证不断档。
+    const RENEW_AFTER: Duration = Duration::from_secs(240);
+
+    pub struct Guard(Sender<()>);
+
+    pub fn acquire() -> Result<Guard, String> {
+        let (stop_tx, stop_rx) = channel::<()>();
+        let (ready_tx, ready_rx) = channel::<Result<(), String>>();
+        thread::Builder::new()
+            .name("D48 sleep blocker".into())
+            .spawn(move || {
+                let mut child = match spawn() {
+                    Ok(child) => child,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                let mut renewed_at = Instant::now();
+                loop {
+                    // 停止信号与「句柄被丢弃」都要收掉子进程再退出
+                    match stop_rx.recv_timeout(REFRESH) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    // 到期换新；命令被外部杀掉也立即补一条。
+                    // 换新失败就留到下一轮，不能先把旧断言扔掉。
+                    let stale = renewed_at.elapsed() >= RENEW_AFTER
+                        || matches!(child.try_wait(), Ok(Some(_)));
+                    if stale && let Ok(fresh) = spawn() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        child = fresh;
+                        renewed_at = Instant::now();
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            })
+            .map_err(|err| format!("启动防休眠线程失败: {err}"))?;
+        ready_rx
+            .recv()
+            .map_err(|_| "防休眠线程未返回结果".to_string())??;
+        Ok(Guard(stop_tx))
     }
-    #[cfg(target_os = "linux")]
-    {
-        Command::new("systemd-inhibit")
-            .args([
-                "--what=idle",
-                "--who=Desktop48 lite",
-                "--why=正在播放",
-                "--mode=block",
-                "sleep",
-                "2147483647",
-            ])
-            .spawn()
-            .map_err(|err| format!("启动 systemd-inhibit 失败: {err}"))
+
+    pub fn release(guard: Guard) {
+        let _ = guard.0.send(());
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err("当前平台不支持防休眠".to_string())
+
+    /// 启动一条带租约的防休眠命令。
+    fn spawn() -> Result<Child, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let lease = LEASE_SECS.to_string();
+            let child = Command::new("caffeinate")
+                .args(["-d", "-t", lease.as_str()])
+                .spawn()
+                .map_err(|err| format!("启动 caffeinate 失败: {err}"))?;
+            ensure_running(child)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // systemd-inhibit 的锁跟随被包裹命令的生命周期：`sleep` 到点退出，锁随之释放。
+            let lease = LEASE_SECS.to_string();
+            let child = Command::new("systemd-inhibit")
+                .args([
+                    "--what=idle",
+                    "--who=Desktop48 lite",
+                    "--why=正在播放",
+                    "--mode=block",
+                    "sleep",
+                    lease.as_str(),
+                ])
+                .spawn()
+                .map_err(|err| format!("启动 systemd-inhibit 失败: {err}"))?;
+            ensure_running(child)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Err("当前平台不支持防休眠".to_string())
+        }
+    }
+
+    /// 命令立刻退出（缺 caffeinate / systemd-inhibit）不该被当成成功。
+    fn ensure_running(mut child: Child) -> Result<Child, String> {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("防休眠命令提前退出: {status}"));
+        }
+        Ok(child)
     }
 }
 

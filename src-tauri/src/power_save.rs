@@ -1,8 +1,8 @@
-//! 播放防休眠：持有系统级断言，直到显式释放或进程退出。
+//! 播放防休眠：持有系统级断言，直到显式释放或持有者消失。
 //!
 //! Electron 版用 `powerSaveBlocker.start('prevent-display-sleep')`；Tauri 没有等价 API，
 //! 这里按平台持有系统断言（实现统一在 `platform`）：
-//! - macOS：`caffeinate -d`（阻止显示器休眠，与 Electron 语义一致）
+//! - macOS：`caffeinate -d -t`（阻止显示器休眠；带租约，持有者被强杀后自行到期）
 //! - Linux：`systemd-inhibit --what=idle ... sleep`（阻止空闲休眠）
 //! - Windows：`SetThreadExecutionState`（专用线程持有，释放时在同一线程清除）。
 
