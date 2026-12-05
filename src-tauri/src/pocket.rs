@@ -262,6 +262,11 @@ struct StoredAuth {
     user_id: String,
     #[serde(default)]
     saved_at: u64,
+    /// 服务端最近一次下发的 `klbrsk` 密钥 / 版本；旧凭证文件没有这两项。
+    #[serde(default)]
+    post_key: String,
+    #[serde(default)]
+    post_key_version: String,
 }
 
 fn default_profile() -> String {
@@ -362,11 +367,17 @@ impl PocketAccount {
                 }
             }
         }
+        let saved_post_key = stored
+            .as_ref()
+            .map(|auth| (auth.post_key.clone(), auth.post_key_version.clone()));
         {
             let mut inner = self.inner();
             inner.stored = stored;
             inner.token = token;
             inner.loaded = true;
+        }
+        if let Some((key, version)) = saved_post_key {
+            identity::restore_post_key(&key, &version);
         }
         crate::app_log::log_line(&format!(
             "[pocket] 凭证已就绪（{}）：{}ms",
@@ -495,6 +506,7 @@ impl PocketAccount {
                 (true, token.to_string())
             }
         };
+        let (post_key, post_key_version) = identity::current_pa_key();
         let stored = StoredAuth {
             mobile: mobile.trim().to_string(),
             area: normalize_area(area),
@@ -504,6 +516,8 @@ impl PocketAccount {
             avatar: info.avatar.clone(),
             user_id: info.user_id.clone(),
             saved_at: now_ms(),
+            post_key,
+            post_key_version,
         };
         if let Err(err) = write_auth(&self.auth_path(), &stored) {
             if !plain_fallback {
@@ -573,6 +587,7 @@ impl PocketAccount {
         inner.loaded = true;
         drop(inner);
         self.reset_sender_profile();
+        crate::identity::clear_post_key();
         if let Err(err) = self.vault.delete() {
             eprintln!("[pocket] {err}");
         }
@@ -580,6 +595,26 @@ impl PocketAccount {
     }
 
     // ===== HTTP =====
+
+    /// 动态 `klbrsk` 变化后回写凭证文件；未登录（还没有凭证）时什么都不做。
+    fn persist_post_key(&self) {
+        let (post_key, post_key_version) = crate::identity::current_pa_key();
+        let snapshot = {
+            let mut inner = self.inner();
+            let Some(stored) = inner.stored.as_mut() else {
+                return;
+            };
+            if stored.post_key == post_key && stored.post_key_version == post_key_version {
+                return;
+            }
+            stored.post_key = post_key;
+            stored.post_key_version = post_key_version;
+            stored.clone()
+        };
+        if let Err(err) = write_auth(&self.auth_path(), &snapshot) {
+            eprintln!("[pocket] 回写 postKey 失败（不影响本次请求）: {err}");
+        }
+    }
 
     async fn post(
         &self,
@@ -621,6 +656,17 @@ impl PocketAccount {
                     format!("网络请求失败: {err}")
                 }
             })?;
+        // 服务端可能在任何响应里刷新 `klbrsk`（`postKey|postKeyVersion`），
+        // 后续请求的 `pa` 要用最新值；缺失时沿用上一次 / wasm 快照。
+        // `klbrmk` 是聊天室 imKey，别混用。
+        if let Some(raw) = response
+            .headers()
+            .get("klbrsk")
+            .and_then(|value| value.to_str().ok())
+            && crate::identity::update_post_key(raw)
+        {
+            self.persist_post_key();
+        }
         let status = response.status();
         if !status.is_success() {
             return Err(format!("接口异常（HTTP {}）", status.as_u16()));
@@ -1099,13 +1145,7 @@ impl PocketAccount {
     pub async fn im_credentials(&self) -> Result<(String, String), String> {
         let (token, profile) = self.session()?;
         let envelope = self
-            .post(
-                IM_USER_INFO_URL,
-                &json!({}),
-                Some(&token),
-                profile,
-                &[],
-            )
+            .post(IM_USER_INFO_URL, &json!({}), Some(&token), profile, &[])
             .await?;
         if self.check_invalid(&envelope) {
             self.expire();
@@ -1926,6 +1966,8 @@ mod tests {
             avatar: String::new(),
             user_id: "42".to_string(),
             saved_at: 1,
+            post_key: String::new(),
+            post_key_version: String::new(),
         };
         write_auth(&dir.join(AUTH_FILE_NAME), &stored).unwrap();
 
@@ -1967,6 +2009,8 @@ mod tests {
             avatar: String::new(),
             user_id: "42".to_string(),
             saved_at: 1,
+            post_key: String::new(),
+            post_key_version: String::new(),
         };
         write_auth(&dir.join(AUTH_FILE_NAME), &stored).unwrap();
 
@@ -1995,6 +2039,39 @@ mod tests {
         assert!(!dir.join(AUTH_FILE_NAME).exists());
         assert!(!pocket.auth_state().logged_in);
         assert!(pocket.token().is_none());
+    }
+
+    #[test]
+    fn post_key_roundtrips_through_auth_file() {
+        struct ClearPostKey;
+        impl Drop for ClearPostKey {
+            fn drop(&mut self) {
+                crate::identity::clear_post_key();
+            }
+        }
+        let _guard = ClearPostKey;
+
+        let dir = temp_dir("post-key");
+        let pocket = account(&dir, Box::new(MemoryVault::default()));
+        pocket
+            .save_auth("13912345678", "token-5", &info(), "86", "pocket48", None)
+            .unwrap();
+        assert!(crate::identity::update_post_key("dynamic-key|2024010101"));
+        pocket.persist_post_key();
+
+        let stored = read_auth(&dir).expect("凭证文件应存在");
+        assert_eq!(stored.post_key, "dynamic-key");
+        assert_eq!(stored.post_key_version, "2024010101");
+
+        // 重新装载凭证时应把动态密钥恢复到进程内
+        crate::identity::clear_post_key();
+        let _reloaded = account(&dir, Box::new(MemoryVault::default()));
+        assert_eq!(
+            crate::identity::current_pa_key(),
+            ("dynamic-key".to_string(), "2024010101".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

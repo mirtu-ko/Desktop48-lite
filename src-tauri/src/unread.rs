@@ -1227,7 +1227,8 @@ impl UnreadTracker {
                         channel_id,
                         server_id,
                         preview_key: msg_key.clone(),
-                        preview_time: item.get("msgTime").and_then(Value::as_f64).unwrap_or(0.0) as i64,
+                        preview_time: item.get("msgTime").and_then(Value::as_f64).unwrap_or(0.0)
+                            as i64,
                     }),
                 }
             }
@@ -1250,9 +1251,7 @@ impl UnreadTracker {
                 }
             }
             for (channel_id, entry) in &guard.unread_channels {
-                if entry.count <= 0
-                    || pending.iter().any(|item| item.channel_id == *channel_id)
-                {
+                if entry.count <= 0 || pending.iter().any(|item| item.channel_id == *channel_id) {
                     continue;
                 }
                 let stale = self
@@ -1385,9 +1384,8 @@ impl UnreadTracker {
         } else {
             PROBE_CONCURRENCY
         };
-        let (probe_changed, probe_dirty) = self
-            .probe_candidates(pocket, &pending, concurrency)
-            .await?;
+        let (probe_changed, probe_dirty) =
+            self.probe_candidates(pocket, &pending, concurrency).await?;
         changed |= probe_changed;
         dirty |= probe_dirty;
 
