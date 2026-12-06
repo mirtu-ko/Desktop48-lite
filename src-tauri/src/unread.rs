@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use crate::app_log::log_line;
 use crate::pocket::PocketAccount;
 use crate::room::{
-    ROOM_MESSAGE_LIMIT, loose_text, room_channel, room_last_messages, room_messages,
+    ROOM_MESSAGE_LIMIT, RoomGateKind, RoomInfoError, loose_text, room_channel, room_last_messages,
+    room_messages,
 };
 
 /// 轮询间隔：低频检测（每轮一次批量预览），又不至于让角标迟滞超过一分钟。
@@ -348,6 +349,16 @@ impl UnreadTracker {
                     if err.is_login_expired() {
                         return Err(err.to_string());
                     }
+                    // 房间还在、只是打不开（门禁 / 暂无权限）：这不是「已关闭」的证据。
+                    // 早期把这类结果当成关闭登记过（例如小房间后来加了权限），
+                    // 不清掉的话渲染层会把该成员的房间一直标成「已关闭」。
+                    if is_access_denied(&err) && self.forget_closed(&channel_id) {
+                        dirty = true;
+                        log_line(&format!(
+                            "[pocket-unread] 频道 {channel_id} 只是打不开（{}），清掉关闭登记",
+                            err.message
+                        ));
+                    }
                     if let Some(gate) = err.small_room_gate() {
                         // 门禁拦下 = 成员的小房间（拿不到 ownerId 的不只暗号：
                         // 赠送鸡腿 / 贡献 / 守护同样拦）：
@@ -422,6 +433,11 @@ impl UnreadTracker {
             self.persist();
         }
         Ok(dirty)
+    }
+
+    /// 作废某频道的关闭登记（反查证明它只是打不开、不是关闭）。返回是否真的删掉了。
+    fn forget_closed(&self, channel_id: &str) -> bool {
+        self.lock().closed_channel_map.remove(channel_id).is_some()
     }
 
     /// 用实时解析结果校正大房间频道缓存（`server/jump` 才是权威，缓存只为省重解析）。
@@ -1572,6 +1588,19 @@ impl UnreadTracker {
     }
 }
 
+/// 反查失败是否说明「房间还在、只是进不去」。
+///
+/// 门禁（暗号 / 鸡腿 / 贡献 / 守护）与「暂无权限」都说明频道本身还在——房间真的关闭时
+/// `room/info` 回的是「关闭」原文。这种失败不能算关闭，历史登记必须作废，否则「已关闭」
+/// 标签会跟着成员一直显示（重启也不消失，因为关闭记录是落盘的）。
+fn is_access_denied(err: &RoomInfoError) -> bool {
+    if !matches!(err.gate.kind, RoomGateKind::Unknown) {
+        return true;
+    }
+    let message = err.message.trim();
+    message.contains("权限") || message.contains("无权")
+}
+
 /// 关闭频道的快照形态（渲染层据此标记左列并恢复按日期查看）。
 fn closed_channel_list(state: &StoredUnread) -> Vec<Value> {
     state
@@ -2127,6 +2156,66 @@ mod tests {
         std::fs::write(dir.join(UNREAD_FILE), "{ broken").unwrap();
         let tracker = UnreadTracker::load(&dir);
         assert!(tracker.snapshot().rooms.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn info_error(message: &str, kind: RoomGateKind, status: Option<i64>) -> RoomInfoError {
+        RoomInfoError {
+            message: message.to_string(),
+            gate: crate::room::RoomGate {
+                kind,
+                status,
+                message: message.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn access_denied_does_not_count_as_closed() {
+        // 「暂无权限」和各类门禁都证明房间还在，不能当「已关闭」
+        for err in [
+            info_error("暂无权限访问该频道", RoomGateKind::Unknown, None),
+            info_error("", RoomGateKind::Question, None),
+            info_error("需赠送鸡腿", RoomGateKind::ChickenLeg, None),
+            info_error("获取房间归属失败", RoomGateKind::Contribution, Some(2002)),
+        ] {
+            assert!(is_access_denied(&err), "{} 不该算关闭", err.message);
+        }
+    }
+
+    #[test]
+    fn real_closure_and_network_errors_keep_the_record() {
+        for err in [
+            info_error("该房间已关闭", RoomGateKind::Unknown, None),
+            info_error("频道不存在", RoomGateKind::Unknown, None),
+            info_error("请求超时", RoomGateKind::Unknown, None),
+        ] {
+            assert!(!is_access_denied(&err), "{} 不该被当成无权限", err.message);
+        }
+    }
+
+    #[test]
+    fn forget_closed_drops_the_stale_record() {
+        let dir = std::env::temp_dir().join(format!(
+            "d48-unread-forget-{}-{}",
+            std::process::id(),
+            rand::random::<u16>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracker = UnreadTracker::load(&dir);
+        {
+            let mut guard = tracker.lock();
+            guard.closed_channel_map.insert(
+                "41128503".to_string(),
+                json!({ "serverId": "28889369", "resolvedAt": 1 }),
+            );
+        }
+        assert!(tracker.forget_closed("41128503"));
+        assert!(
+            tracker.lock().closed_channel_map.is_empty(),
+            "无权限的脏登记要清掉"
+        );
+        assert!(!tracker.forget_closed("41128503"), "重复清理是幂等的");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

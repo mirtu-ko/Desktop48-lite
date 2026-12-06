@@ -43,6 +43,7 @@ import type { PocketRoomFollowSource } from '@common/pocket-rooms'
 import type { PocketRoomBatch, PocketRoomChannel, PocketRoomGate, PocketRoomLastMessage, PocketRoomPermission, PocketRoomQChatStatus, PocketRoomQuestion, PocketRoomReplyTarget } from '@preload/ipc-contract'
 import type { LiveListItem } from '@renderer/services/api-types'
 import type { PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
+import type { RoomClosureVerdict } from '@renderer/utils/room-closure'
 import { mergeFollowedIds, OFFICIAL_POCKET_USER_ID } from '@common/pocket-rooms'
 import EventBus from '@renderer/services/event-bus'
 import { resolveMemberRoomChannel } from '@renderer/services/room-channel'
@@ -55,7 +56,7 @@ import { latestUnreadTimeOf, unreadCountOf, usePocketUnreadStore } from '@render
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { debugLog } from '@renderer/utils/debug'
 import { isPlaceholderText, liveShareTitle, normalizePocketRoomMessage, normalizePocketRoomPreview, normalizePocketRoomQChatMessage } from '@renderer/utils/pocket-room-message'
-
+import { pickClosureHints, resolveRoomClosure } from '@renderer/utils/room-closure'
 import { isRoomClosed } from '@renderer/utils/room-status'
 import { isSmallRoomUnlocked, markSmallRoomUnlocked } from '@renderer/utils/small-room-unlock'
 import { useIntervalFn } from '@vueuse/core'
@@ -228,23 +229,74 @@ export function usePocketRooms() {
    */
   const closureOverrides = ref<Record<number, 'open' | 'closed'>>({})
   /**
-   * 主进程关闭频道快照 → userId → 关闭前的留言频道。同一 server 取首个（主进程已按
-   * lastMsgList 顺序排好）；与当前 jump 频道重合的不算存档——那是关闭后退到的直播频道。
+   * 主进程关闭频道快照 → userId → 关闭前的留言频道（线索，未经复核）。
+   * 归属只到 server 一级：同一 server 下的旧房间 / 小房间关闭时也会落到成员头上，
+   * 所以它不能直接当关闭判据（见 verifyClosureHints 与 resolveRoomClosure）。
    */
-  const snapshotClosed = computed(() => {
-    const byServer = new Map<string, PocketRoomChannel>()
-    for (const item of closedChannels.value) {
-      if (!byServer.has(item.serverId))
-        byServer.set(item.serverId, { serverId: item.serverId, channelId: item.channelId })
-    }
-    const byUser = new Map<number, PocketRoomChannel>()
+  const snapshotClosed = computed(() => pickClosureHints(closedChannels.value, rooms.value))
+  /** 左列每个成员的当前频道：复核结论按 channelId 记，需要 userId → channelId 的反查 */
+  const currentChannelIds = computed(() => {
+    const map = new Map<number, string>()
     for (const room of rooms.value) {
-      const archive = byServer.get(room.serverId)
-      if (archive && archive.channelId !== room.channelId)
-        byUser.set(room.userId, archive)
+      if (room.channelId)
+        map.set(room.userId, room.channelId)
     }
-    return byUser
+    return map
   })
+  /**
+   * 关闭线索的复核结论：channelId → 当前频道是否确实关闭（room/info 的 hasMsgBoard）。
+   * 快照只按 serverId 归属，同一 server 下的旧房间 / 小房间频道关闭时同样会被登记，
+   * 单凭它标「已关闭」会把还活着的房间一起误标（柳雨呈 35967261 与已关闭的小房间 41128503 同 server）。
+   */
+  const closureVerdicts = ref<Record<string, RoomClosureVerdict>>({})
+  /** 已复核过的频道：同一频道每次启动只复核一次，不随未读广播重复打接口（'failed' 也算已复核） */
+  const closureChecked = new Set<string>()
+  /** 复核在途：快照连续更新时不并发打同一频道 */
+  const closureChecking = new Set<string>()
+  /** 该成员是否有「同 server 别的频道已关闭」的快照线索（可能误归属，需复核） */
+  function hasClosureHint(room: PocketRoom): boolean {
+    return !!snapshotClosed.value.get(room.userId) && closureOverrides.value[room.userId] !== 'open'
+  }
+  /**
+   * 用当前频道的 room/info 复核关闭线索：房间里有没有留言板才是判据，
+   * 不能凭同一 server 下别的频道（旧房间 / 小房间）的关闭记录就标「已关闭」。
+   * 只复核带线索的房间——没有线索的本来就按未关闭展示，全量复核等于首灌多打 40 个请求。
+   */
+  async function verifyClosureHints(): Promise<void> {
+    const pending = rooms.value.filter(room => !!room.channelId
+      && hasClosureHint(room)
+      && !closureVerdicts.value[room.channelId]
+      && !closureChecked.has(room.channelId))
+    if (!pending.length)
+      return
+    let settled = false
+    for (const room of pending) {
+      const channelId = room.channelId
+      if (closureChecking.has(channelId))
+        continue
+      closureChecking.add(channelId)
+      try {
+        const permission = await window.mainAPI.pocketGetRoomPermissions(channelId)
+        closureVerdicts.value[channelId] = isRoomClosed(permission?.hasMsgBoard ?? null) ? 'closed' : 'open'
+      }
+      catch (error) {
+        // 服务端直说关闭：本身就是结论；其余（网络 / 协议异常）只记复核失败，线索照旧兜底
+        const message = error instanceof Error ? error.message : String(error)
+        closureVerdicts.value[channelId] = message.includes('关闭') ? 'closed' : 'failed'
+      }
+      finally {
+        closureChecking.delete(channelId)
+        closureChecked.add(channelId)
+        settled = true
+      }
+    }
+    // 结论落地后：沉底规则与左列预览都要按新结论重算（预览取回当前频道那条）
+    if (settled) {
+      sortRooms(rooms.value)
+      applyMirrorPreviews()
+    }
+  }
+
   /** 官方账号（officialInfo）的 userId：袋王 / 各团官方号没有留言板，jump 退到的直播频道 hasMsgBoard=0，会被通用关闭判据误标「已关闭」 */
   const officialIds = ref<Set<number>>(new Set())
   async function loadOfficialIds() {
@@ -272,13 +324,12 @@ export function usePocketRooms() {
   function closureOf(userId: number | null): PocketRoomChannel | null | undefined {
     if (userId === null || isOfficialAccount(userId))
       return undefined
-    const override = closureOverrides.value[userId]
-    if (override === 'open')
-      return undefined
-    const archive = snapshotClosed.value.get(userId)
-    if (archive)
-      return archive
-    return override === 'closed' ? null : undefined
+    const channelId = currentChannelIds.value.get(userId)
+    return resolveRoomClosure({
+      archive: snapshotClosed.value.get(userId) ?? null,
+      verdict: channelId ? closureVerdicts.value[channelId] : undefined,
+      override: closureOverrides.value[userId],
+    })
   }
   /** 当前选中房间是否已关闭 */
   const roomClosed = computed(() => closureOf(selectedUserId.value) !== undefined)
@@ -697,7 +748,17 @@ export function usePocketRooms() {
       if (rooms.value.length)
         sortRooms(rooms.value)
       applyMirrorPreviews()
+      void verifyClosureHints()
     },
+  )
+
+  /**
+   * 频道变化（成员换房 / jump 重新解析）：新频道要重新复核，旧结论按 channelId 自然失效；
+   * 已复核过的频道在里面，所以排序、重进页面不会重复打接口。
+   */
+  watch(
+    () => rooms.value.map(room => `${room.userId}:${room.channelId}`).join(','),
+    () => void verifyClosureHints(),
   )
 
   /**
@@ -736,6 +797,9 @@ export function usePocketRooms() {
     smallChannelCache.clear()
     sameRoomRecheckAt.clear()
     closureOverrides.value = {}
+    // 复核结论与账号的可见性有关（小房间门禁按账号算），换号一并清掉
+    closureVerdicts.value = {}
+    closureChecked.clear()
   }
 
   /**
@@ -829,6 +893,9 @@ export function usePocketRooms() {
       // 临时房间不在关注名单里，重建列表会把它的条目一起冲掉：这里重新并入。
       // 必须早于下面的选中复核 —— 用户正看着的可能就是它
       insertTemporaryRoom()
+      // 关闭线索复核：快照按 serverId 归属，可能来自同 server 的旧房间 / 小房间，
+      // 要用当前频道的 room/info 确认（不阻塞首屏，回包后自行修正标记与预览）
+      void verifyClosureHints()
       // 选中项已不在列表（取关/刷新/房间被过滤）时清空右侧；仍在则保持选中（消息流不动）
       const stillSelected = rooms.value.some(room => room.userId === selectedUserId.value)
       if (!stillSelected && selectedUserId.value !== null) {
