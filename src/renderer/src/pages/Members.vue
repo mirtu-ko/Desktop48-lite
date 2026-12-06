@@ -27,9 +27,9 @@ import { applyElectionRanks } from '@renderer/utils/member-ranking'
 import { SORT_OPTIONS } from '@renderer/utils/member-sort'
 import { STATS_ALL_SCOPE } from '@renderer/utils/member-stats'
 import { trackEvent } from '@renderer/utils/umami'
-import { useEventListener } from '@vueuse/core'
+import { useDebounceFn, useEventListener } from '@vueuse/core'
 import { ElMessage } from 'element-plus'
-import { computed, onActivated, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, ref, shallowRef, TransitionGroup, watch } from 'vue'
 
 /** 成员库页面：分团 tab + 工具条 + 分区卡片网格 + 详情抽屉。本文件只留布局与交互 */
 
@@ -63,8 +63,9 @@ const STATS_SCOPES: StatsScope[] = Constants.GroupTabs.map(tab => ({
 
 const statsScope = ref(STATS_ALL_SCOPE)
 
-/** 合并后的成员列表：成员树（starInfo）为骨架，allmembers 补官网字段，见 utils/member-merge.ts */
-const members = ref<MemberDetail[]>([])
+/** 合并后的成员列表：成员树（starInfo）为骨架，allmembers 补官网字段，见 utils/member-merge.ts。
+ * 整体替换不就地修改，用 shallowRef 避免为千条 30+ 字段对象建深层 Proxy */
+const members = shallowRef<MemberDetail[]>([])
 const loading = ref(true)
 
 /** 当前查看详情的成员（null = 抽屉关闭） */
@@ -93,11 +94,28 @@ const { loadTree } = useMemberTreeStore()
 // ===== 搜索 =====
 
 const keyword = ref('')
+/** 防抖后的搜索词（120 ms）：输入即时回显，过滤与千卡高亮合并成一次重算；清空时立即生效 */
+const debouncedKeyword = ref('')
+const syncDebouncedKeyword = useDebounceFn((value: string) => {
+  // 防抖窗口内输入已被改写或清空时丢弃这次过期写入：清空路径（Esc / X 按钮）是直接赋值 debouncedKeyword 的，
+  // 不会取消已排队的定时器，不拦截就会把旧关键词回写进 debouncedKeyword——搜索框空了列表却还在过滤
+  if (keyword.value !== value)
+    return
+  debouncedKeyword.value = value
+}, 120)
+watch(keyword, (value) => {
+  if (!value) {
+    debouncedKeyword.value = ''
+    return
+  }
+  syncDebouncedKeyword(value)
+})
 const searchInputRef = ref<HTMLInputElement>()
 const searchFocused = ref(false)
 
 function clearKeyword() {
   keyword.value = ''
+  debouncedKeyword.value = ''
   searchInputRef.value?.focus()
 }
 
@@ -136,9 +154,15 @@ const { normalizedKeyword, sections, activeCount, inactiveCount, memberCount } =
   members,
   activeKey,
   isLibrary,
-  keyword,
+  keyword: debouncedKeyword,
   sortKey,
 })
+
+/** 仅在中小分区且非搜索态启用 FLIP 动画：大列表（成员库/退团数百张卡）或打字过滤时关闭 TransitionGroup 避免全量 getBoundingClientRect 回流 */
+const FLIP_MAX_ITEMS = 60
+function shouldUseFlip(section: MemberSection): boolean {
+  return !normalizedKeyword.value && section.members.length <= FLIP_MAX_ITEMS
+}
 
 /** 工具条 / 列表末尾共用的计数文案：搜索中改说「命中」，避免和总人数混淆 */
 const countText = computed(() => {
@@ -446,10 +470,15 @@ useEventListener(window, 'keydown', onKeydown)
               </span>
             </h2>
 
-            <!-- 卡片列表：TransitionGroup 只负责排序 / 密度 / 搜索变化时的 FLIP 位移。
+            <!-- 中小分区用 TransitionGroup 做 FLIP 排序归位；大分区或搜索过滤切普通 div 跳过全量布局测量。
                  入场动画交给 CSS animation（见样式里的 .member-list > *）—— 见那里的注释：
                  transition 只在元素新增时跑一次，keep-alive 切回本页不会重播 -->
-            <TransitionGroup name="card" tag="div" class="member-list" :class="{ 'is-compact': compact }">
+            <component
+              :is="shouldUseFlip(section) ? TransitionGroup : 'div'"
+              v-bind="shouldUseFlip(section) ? { name: 'card', tag: 'div' } : {}"
+              class="member-list"
+              :class="{ 'is-compact': compact }"
+            >
               <!-- key 见 memberCardKey：兼任记录走档案主键，官网独有的补充成员走 sid 兜底 -->
               <MemberCard
                 v-for="(member, index) in section.members"
@@ -457,14 +486,14 @@ useEventListener(window, 'keydown', onKeydown)
                 :member="member"
                 :index="index"
                 :compact="compact"
-                :keyword="keyword"
+                :keyword="debouncedKeyword"
                 :blocked="!!member.userId && isBlocked(member.userId)"
                 :followed="!!member.userId && isFollowed(member.userId)"
                 @select="openMemberDetail(member)"
                 @toggle-follow="toggleFollowMember"
                 @toggle-block="toggleBlockMember"
               />
-            </TransitionGroup>
+            </component>
           </section>
 
           <el-empty

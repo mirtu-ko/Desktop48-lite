@@ -335,7 +335,7 @@ async function selectLinkedAccount(userId: string) {
   <el-dialog
     v-model="loginDialogVisible"
     title="登录口袋48账号"
-    class="detail-card-dialog detail-dialog"
+    class="detail-card-dialog detail-dialog login-dialog"
     modal-class="detail-card-overlay"
     :show-close="false"
     :close-on-click-modal="false"

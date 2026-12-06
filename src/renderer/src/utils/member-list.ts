@@ -2,7 +2,6 @@ import type { MemberDetail } from '@renderer/utils/member-merge'
 import type { SortKey } from '@renderer/utils/member-sort'
 import Constants from '@renderer/utils/constants'
 import { sortMembers } from '@renderer/utils/member-sort'
-import { normalizeKeyword } from '@renderer/utils/text-highlight'
 import Tools from '@renderer/utils/tools'
 
 /** 成员列表的命中判定 + 分区组织（纯函数，可脱离 Electron 单测）。分区内部排序见 utils/member-sort.ts */
@@ -22,21 +21,29 @@ export interface MemberSection {
   members: MemberDetail[]
 }
 
-/** 命中判定：姓名 / 昵称 / 拼音缩写任一包含关键词即命中；成员 ID 仅作为隐藏检索条件，不显示在搜索提示里 */
-export function memberMatches(member: MemberDetail, keyword: string): boolean {
-  const kw = normalizeKeyword(keyword)
-  if (!kw)
+/** 分团 id → logoPng 查表索引，避免分组时对每个新分区线性扫 GroupTabs */
+const GROUP_LOGO_BY_KEY = new Map(
+  Constants.GroupTabs.map(item => [item.key, item.logoPng]),
+)
+
+/**
+ * 命中判定：姓名 / 昵称 / 拼音缩写任一包含关键词即命中；成员 ID 仅作为隐藏检索条件，不显示在搜索提示里。
+ * 入参关键词需已过 normalizeKeyword（trim + 小写）——过滤循环里每条成员都重算一遍算是白做，
+ * 归一化交给调用方做一次（见 composables/use-member-sections.ts）。
+ */
+export function memberMatchesNormalized(member: MemberDetail, normalizedKw: string): boolean {
+  if (!normalizedKw)
     return true
-  return [member.realName, member.nickname, member.abbr, member.userId, member.sid]
-    .some(field => String(field ?? '').toLowerCase().includes(kw))
+  return (member.realName ? member.realName.toLowerCase().includes(normalizedKw) : false)
+    || (member.nickname ? member.nickname.toLowerCase().includes(normalizedKw) : false)
+    || (member.abbr ? member.abbr.toLowerCase().includes(normalizedKw) : false)
+    || (member.userId !== undefined && String(member.userId).includes(normalizedKw))
+    || (member.sid ? member.sid.toLowerCase().includes(normalizedKw) : false)
 }
 
 /** 按队伍分区：入参已按树的顺序（团体 → teamSort）排好，用 Map 保住首现顺序；徽章缺失时用分团 logo 兜底 */
 export function groupByTeam(list: MemberDetail[], withGroup: boolean): MemberSection[] {
   const sections = new Map<string, MemberSection>()
-  const groupLogoOf = (member: MemberDetail) =>
-    Constants.GroupTabs.find(item => item.key === String(member.groupId))?.logoPng
-    || Constants.GroupLogoFallback
   for (const member of list) {
     const key = `${member.groupName}/${member.teamName}`
     const existing = sections.get(key)
@@ -49,7 +56,7 @@ export function groupByTeam(list: MemberDetail[], withGroup: boolean): MemberSec
       title: withGroup ? `${member.groupName} · ${member.teamName}` : member.teamName,
       teamBadge: member.teamBadge,
       accent: Tools.toHex(member.teamColor),
-      groupLogo: groupLogoOf(member),
+      groupLogo: GROUP_LOGO_BY_KEY.get(String(member.groupId)) || Constants.GroupLogoFallback,
       members: [member],
     })
   }
