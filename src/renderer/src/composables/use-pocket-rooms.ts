@@ -57,6 +57,7 @@ import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { debugLog } from '@renderer/utils/debug'
 import { isPlaceholderText, liveShareTitle, normalizePocketRoomMessage, normalizePocketRoomPreview, normalizePocketRoomQChatMessage } from '@renderer/utils/pocket-room-message'
 import { pickClosureHints, resolveRoomClosure } from '@renderer/utils/room-closure'
+import { MESSAGE_POLL_MS, shouldSkipMessagePoll } from '@renderer/utils/room-message-poll'
 import { isRoomClosed } from '@renderer/utils/room-status'
 import { isSmallRoomUnlocked, markSmallRoomUnlocked } from '@renderer/utils/small-room-unlock'
 import { useIntervalFn } from '@vueuse/core'
@@ -93,8 +94,6 @@ export interface PocketRoom {
 /** 右侧消息区状态 */
 export type PocketRoomChatStatus = 'idle' | 'loading' | 'ready' | 'error'
 
-/** 房间新消息轮询间隔：参考实现通知轮询 2s，这里取 5s 平衡实时性与接口压力 */
-const MESSAGE_POLL_MS = 5_000
 /** 同房重选时强制重枚举小房间的最小间隔（同一成员） */
 const SAME_ROOM_RECHECK_MS = 60_000
 /** 昵称排序用的中文 Collator（与 localeCompare(x, 'zh') 同口径，但只构造一次） */
@@ -2052,15 +2051,47 @@ export function usePocketRooms() {
     }
   }
 
+  /** 上次轮询时刻（ms）与所属频道：QChat 健康时据此放宽到 MESSAGE_POLL_QCHAT_MS；换频道重新起算 */
+  let lastMessagePollAt = 0
+  let lastMessagePollChannel = ''
+
+  /** 当前房间是否由 QChat 推送覆盖：订阅的正是当前频道且已连接（只认 qchatChannel，enter 成功后才写入） */
+  function qchatCoversActiveChannel(): boolean {
+    const channel = activeChannel
+    const subscribed = qchatChannel
+    return !!channel && !!subscribed
+      && subscribed.serverId === channel.serverId
+      && subscribed.channelId === channel.channelId
+      && qchatStatus.value === 'connected'
+  }
+
   /** 轮询用：拉最新一页，只追加新消息（无新消息零开销） */
-  async function pollRoomMessages() {
+  async function pollRoomMessages(force = false) {
     // 已关闭房间的当前频道恒空；判定后停掉空转轮询，历史由按日期入口走旧频道
     if (!activeChannel || chatStatus.value !== 'ready' || roomClosed.value)
       return
+    // 换频道重新起算，不借上一个房间的时间戳
+    const channelKey = `${activeChannel.serverId}:${activeChannel.channelId}`
+    if (channelKey !== lastMessagePollChannel) {
+      lastMessagePollChannel = channelKey
+      lastMessagePollAt = 0
+    }
+    // QChat 健康时放宽到 30s；断开后下一个 5s tick 即补拉；force（切回页面）绕过节流
+    if (shouldSkipMessagePoll({
+      force,
+      qchatCovered: qchatCoversActiveChannel(),
+      sinceLastPollMs: Date.now() - lastMessagePollAt,
+    })) {
+      return
+    }
+    lastMessagePollAt = Date.now()
     try {
       await fetchRoomPage(activeChannel, 0, 'append')
     }
     catch (error) {
+      // 失败不占降频窗口，按 5s 重试
+      if (lastMessagePollChannel === channelKey)
+        lastMessagePollAt = 0
       debugLog('pocket-rooms', '房间新消息轮询失败', error)
     }
   }
@@ -2126,7 +2157,7 @@ export function usePocketRooms() {
       if (listNeedsReload())
         void load()
       if (activeChannel)
-        void pollRoomMessages()
+        void pollRoomMessages(true)
       resumeMessagePoll()
     })
     onDeactivated(() => {

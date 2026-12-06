@@ -41,8 +41,11 @@ const CHANNEL_RECHECK_PER_TICK: usize = 2;
 const CHANNEL_FAIL_LIMIT: u32 = 3;
 /// 「暂无权限」/ 门禁拒绝的频道：冷却期内跳过探测（频道活着但当前账号进不去）
 const ACCESS_DENIED_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+/// 小房间探测的轮次间隔：每 N 轮（≈5 分钟）才探一次，大房间每轮照常；跳过的不推进触发锚，下轮补上。
+/// 小房间（暗号 / 赠送门槛）大多是死频道，每轮参与名额竞争会白花一半接口预算。
+const SMALL_PROBE_EVERY_ROUNDS: usize = 5;
 /// 小房间主动发现的间隔：同一成员 server 两次「拉频道列表 + 试暗号」之间的最小间隔
-const SMALL_DISCOVER_TTL_MS: i64 = 5 * 60 * 1000;
+const SMALL_DISCOVER_TTL_MS: i64 = 30 * 60 * 1000;
 /// 官方系统账号：不计入未读（与 Electron `OFFICIAL_POCKET_USER_ID` 同值）。
 const OFFICIAL_POCKET_USER_ID: &str = "121569667";
 const UNREAD_FILE: &str = "pocket48-unread.json";
@@ -1365,7 +1368,39 @@ impl UnreadTracker {
         // 5) 计数：首轮 60 个（并发 6），常态 12 个（并发 3）
         // 暂无权限的频道先排掉：探测必然失败，冷却期内白花一轮接口预算
         pending.retain(|item| !self.access_denied(&item.channel_id));
-        let boot_round = self.probe_round.load(Ordering::Relaxed) == 0;
+        let round = self.probe_round.load(Ordering::Relaxed);
+        let boot_round = round == 0;
+        // 小房间降频：非小房间轮次把已探过的小房间从队列摘掉（不推进 seen_key，留给下轮）。
+        // 从没探过（刚发现）或水位对齐挂起的小房间不降频：它们要尽快锚定 / 补对齐。
+        if !round.is_multiple_of(SMALL_PROBE_EVERY_ROUNDS) {
+            let (small_ids, align_pending): (HashSet<String>, BTreeSet<String>) = {
+                let guard = self.lock();
+                (
+                    guard
+                        .small_channels
+                        .values()
+                        .map(|channel| channel.channel_id.clone())
+                        .filter(|channel_id| !channel_id.is_empty())
+                        .collect(),
+                    guard.pending_align.clone(),
+                )
+            };
+            if !small_ids.is_empty() {
+                let probed: HashSet<String> = self
+                    .probe_at
+                    .lock()
+                    .map(|map| map.keys().cloned().collect())
+                    .unwrap_or_default();
+                pending.retain(|item| {
+                    !small_ids.contains(&item.channel_id)
+                        || should_probe_small(
+                            round,
+                            probed.contains(&item.channel_id),
+                            align_pending.contains(&item.channel_id),
+                        )
+                });
+            }
+        }
         self.probe_round.fetch_add(1, Ordering::Relaxed);
         let probe_limit = if boot_round {
             BOOT_MAX_MESSAGE_PROBES
@@ -1599,6 +1634,14 @@ fn is_access_denied(err: &RoomInfoError) -> bool {
     }
     let message = err.message.trim();
     message.contains("权限") || message.contains("无权")
+}
+
+/// 小房间降频的判据：本轮要不要探一个小房间。
+///
+/// 只在「小房间轮次」（每 `SMALL_PROBE_EVERY_ROUNDS` 轮一个）才探；但从没探过（刚发现，
+/// 还没有触发锚可依靠）或水位对齐挂起的例外——它们要尽快锚定，不能陪跑 4 轮。
+fn should_probe_small(round: usize, probed_before: bool, align_pending: bool) -> bool {
+    round.is_multiple_of(SMALL_PROBE_EVERY_ROUNDS) || align_pending || !probed_before
 }
 
 /// 关闭频道的快照形态（渲染层据此标记左列并恢复按日期查看）。
@@ -2157,6 +2200,25 @@ mod tests {
         let tracker = UnreadTracker::load(&dir);
         assert!(tracker.snapshot().rooms.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn small_rooms_probe_only_on_small_rounds() {
+        // 已探过的小房间：小房间轮次探，其余轮次跳过
+        assert!(should_probe_small(0, true, false), "首轮就是小房间轮次");
+        assert!(should_probe_small(5, true, false));
+        for round in 1..5 {
+            assert!(!should_probe_small(round, true, false), "第 {round} 轮降频");
+        }
+        // 从没探过（刚发现）/ 水位对齐挂起：不降频，马上要锚定
+        assert!(
+            should_probe_small(3, false, false),
+            "刚发现的小房间不等 5 轮"
+        );
+        assert!(
+            should_probe_small(3, true, true),
+            "挂起对齐的小房间要尽快补"
+        );
     }
 
     fn info_error(message: &str, kind: RoomGateKind, status: Option<i64>) -> RoomInfoError {
