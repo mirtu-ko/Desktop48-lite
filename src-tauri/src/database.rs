@@ -1,8 +1,12 @@
-//! `database.json` 读写门面：成员数据、屏蔽/关注名单、配置与成员树。
+//! 冷热双文件读写门面：`database.json`（成员数据 / 配置 / 成员树）+ `user-flags.json`（屏蔽 / 关注名单）。
 //!
 //! 对应 Electron `main/database.ts`。读路径不写盘；写路径为原子写（tmp + fsync + rename），
 //! 写前把当前主文件备份为 `.bak`，从 `.bak` 恢复后的首次写入不得备份损坏文件。
 //! 读改写都在同一把 RwLock 内完成，写盘失败时内存保持旧值。
+//!
+//! 冷热分离的动机与 Electron 版一致：`database.json` 约 1.6 MB，改一次名单不该重写整库；
+//! 名单只有 KB 级，落在同目录的 `user-flags.json`，300 ms 防抖写。旧库把名单存在
+//! `database.json` 里，`load()` 一次性迁移并清理旧字段（先写新文件成功，再删旧字段）。
 
 use std::cmp::Ordering;
 use std::fs::{self, File};
@@ -41,7 +45,11 @@ const MEMBER_SECTIONS: &[&str] = &[
 
 pub struct Database {
     path: PathBuf,
+    /// 用户标记（屏蔽 / 关注）的落盘文件：与主库同目录的 `user-flags.json`。空路径 = 内存模式。
+    flags_path: PathBuf,
     data: RwLock<Value>,
+    /// 用户标记：`{ blockedMemberIds, followedMemberIds }`，与主库分开读写。
+    flags: RwLock<Value>,
     /// 主文件损坏、本次从 .bak 恢复：首次写入前不能备份损坏的主文件。
     restored_from_bak: AtomicBool,
     /// 延时落盘：成员名单同步会连续写多次，300ms 内只落一次盘（退出前必须 `flush`）。
@@ -53,10 +61,13 @@ pub struct Database {
 const WRITE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 impl Database {
-    /// 读主库；损坏/缺失时回退 `database.json.bak`，再不行用空库。
-    /// 全程只读，不会创建任何文件。
+    /// 读主库与用户标记库；主库损坏/缺失时回退 `database.json.bak`，再不行用空库。
+    ///
+    /// 旧库（名单还在 `database.json` 里）在这一步一次性迁移：先落 `user-flags.json`，
+    /// 成功后才从主库删掉旧字段并回写。新库已就绪时不再写任何文件。
     pub fn load(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
+        let flags_path = flags_path_of(&path);
         let main_exists = path.exists();
         let main = read_json(&path);
         let (data, restored_from_bak) = match main {
@@ -70,21 +81,65 @@ impl Database {
                 false,
             ),
         };
-        Self {
+        let mut data = normalize_root(data);
+        let raw_flags = if flags_path.as_os_str().is_empty() {
+            None
+        } else {
+            read_json(&flags_path)
+        };
+        let (flags, flags_dirty) = merge_flags(&data, raw_flags.as_ref());
+        // 迁移安全顺序：先确保 user-flags.json 落盘成功，再从主库删除旧字段。
+        // 全新安装（主库、新文件、备份里都没有名单）不在这里创建文件：等第一次改名单时再落盘。
+        // 只看主库与新文件「不存在」是不够的：主库被删、备份里还留着名单时会走到下面先 strip
+        // 再回写主库，而新文件从未写过 —— 这条路径走错，旧字段就没有第二次机会。
+        let fresh_install = !main_exists && raw_flags.is_none() && !has_legacy_flags(&data);
+        if flags_dirty
+            && !fresh_install
+            && !flags_path.as_os_str().is_empty()
+            && write_json_atomic(&flags_path, &flags, "user-flags.json", true).is_err()
+        {
+            // 写不出新文件时保留旧字段：宁可继续读旧库，也不能把名单丢掉。
+            // 内存里仍是合并结果（新文件里已有的字段不能丢），脏位留给 flush / 退出前重试。
+            return Self {
+                path,
+                flags_path,
+                data: RwLock::new(data),
+                flags: RwLock::new(flags),
+                restored_from_bak: AtomicBool::new(restored_from_bak),
+                dirty: AtomicBool::new(true),
+                last_write: Mutex::new(Instant::now() - WRITE_DEBOUNCE),
+            };
+        }
+        let db_dirty = strip_legacy_flags(&mut data);
+        let db = Self {
             path,
-            data: RwLock::new(normalize_root(data)),
+            flags_path,
+            data: RwLock::new(data),
+            flags: RwLock::new(flags),
             restored_from_bak: AtomicBool::new(restored_from_bak),
             dirty: AtomicBool::new(false),
             // 首写立即落盘：把上次写入时刻推到防抖窗口之外。
             last_write: Mutex::new(Instant::now() - WRITE_DEBOUNCE),
+        };
+        if db_dirty && let Err(err) = db.persist(&db.read().clone()) {
+            // 旧字段已从内存里删掉但仍留在磁盘上：名单本身是安全的（新文件已落盘），
+            // 下次 load 会再 strip 一次；这里只保证不留静默失败。
+            eprintln!("[database] 清理主库旧名单字段失败: {err}");
         }
+        db
     }
 
     /// 测试/探针注入内存数据，避免触碰真实库。
+    ///
+    /// 旧格式里的名单字段仍可读：`merge_flags` 会按迁移口径把它们搬进内存标志位。
     pub fn from_value(value: Value) -> Self {
+        let data = normalize_root(value);
+        let (flags, _) = merge_flags(&data, None);
         Self {
             path: PathBuf::new(),
-            data: RwLock::new(normalize_root(value)),
+            flags_path: PathBuf::new(),
+            data: RwLock::new(data),
+            flags: RwLock::new(flags),
             restored_from_bak: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             last_write: Mutex::new(Instant::now() - WRITE_DEBOUNCE),
@@ -107,6 +162,23 @@ impl Database {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn read_flags(&self) -> RwLockReadGuard<'_, Value> {
+        self.flags
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_flags(&self) -> RwLockWriteGuard<'_, Value> {
+        self.flags
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 用户标记文件路径（与主库同目录的 `user-flags.json`）。
+    pub fn flags_path(&self) -> &Path {
+        &self.flags_path
+    }
+
     /// 读改写事务：先在副本上变更，落盘成功后才替换内存；写盘失败时内存保持旧值。
     /// 闭包返回 `false` 表示无变化，不写盘（名单增删幂等）。
     fn mutate<F>(&self, change: F) -> Result<bool, String>
@@ -123,14 +195,16 @@ impl Database {
         Ok(true)
     }
 
-    /// 防抖写：内存立即生效，磁盘最多每 300ms 落一次（退出前调 `flush` 补最后一笔）。
+    /// 名单防抖写：内存立即生效，磁盘最多每 300ms 落一次（退出前调 `flush` 补最后一笔）。
     /// 语义与 [`Self::mutate`] 的差别只在「写盘失败不再回滚内存」——名单类写入可重建，
     /// 下次同步会再写一遍；这样连续 add/remove 不会每次都 fsync。
+    ///
+    /// 与 Electron 版一致，只写 KB 级的 `user-flags.json`，`database.json`（1.6 MB+）不动。
     fn mutate_deferred<F>(&self, change: F) -> Result<bool, String>
     where
         F: FnOnce(&mut Value) -> Result<bool, String>,
     {
-        let mut guard = self.write_guard();
+        let mut guard = self.write_flags();
         let mut next = guard.clone();
         if !change(&mut next)? {
             return Ok(false);
@@ -149,13 +223,13 @@ impl Database {
         Ok(true)
     }
 
-    /// 把内存里的脏数据立刻落盘；无脏数据时是空操作。退出前必须调用。
+    /// 把内存里脏的名单立刻落盘（只写 `user-flags.json`）；无脏数据时是空操作。退出前必须调用。
     pub fn flush(&self) -> Result<(), String> {
         if !self.dirty.swap(false, AtomicOrdering::SeqCst) {
             return Ok(());
         }
-        let data = self.read().clone();
-        match self.persist(&data) {
+        let flags = self.read_flags().clone();
+        match self.persist_flags(&flags) {
             Ok(()) => {
                 if let Ok(mut last) = self.last_write.lock() {
                     *last = Instant::now();
@@ -170,41 +244,25 @@ impl Database {
         }
     }
 
-    /// 原子写：备份当前主文件 → tmp 写入 + fsync → rename。
+    /// 原子写主库：备份当前主文件 → tmp 写入 + fsync → rename。
     /// 与 Electron `SafeJSONFileSync` 同语义，但加载阶段不隔离 `.corrupt`（保持只读）。
     fn persist(&self, data: &Value) -> Result<(), String> {
         if self.path.as_os_str().is_empty() {
             return Err("内存数据库不支持写入".to_string());
         }
-        let serialized = serde_json::to_string(data)
-            .map_err(|err| format!("database.json 序列化失败: {err}"))?;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|err| format!("创建数据目录失败: {err}"))?;
-        }
-        let bak = backup_path(&self.path);
-        let restored = self.restored_from_bak.load(AtomicOrdering::Relaxed);
-        if !restored && self.path.exists() {
-            fs::copy(&self.path, &bak).map_err(|err| format!("备份 database.json 失败: {err}"))?;
-        }
-        let tmp = PathBuf::from(format!(
-            "{}.{}.tmp",
-            self.path.display(),
-            std::process::id()
-        ));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = File::create(&tmp)?;
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &self.path)?;
-            Ok(())
-        })();
-        if let Err(err) = result {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("写入 database.json 失败: {err}"));
-        }
+        let backup = !self.restored_from_bak.load(AtomicOrdering::Relaxed);
+        // 从 .bak 恢复后首次写入不得把损坏的主文件备份覆盖掉好的 .bak
+        write_json_atomic(&self.path, data, "database.json", backup)?;
         self.restored_from_bak.store(false, AtomicOrdering::Relaxed);
         Ok(())
+    }
+
+    /// 原子写用户标记：KB 级文件，同样走「备份 → tmp → rename」。
+    fn persist_flags(&self, flags: &Value) -> Result<(), String> {
+        if self.flags_path.as_os_str().is_empty() {
+            return Err("内存数据库不支持写入".to_string());
+        }
+        write_json_atomic(&self.flags_path, flags, "user-flags.json", true)
     }
 
     pub fn has_members(&self) -> bool {
@@ -249,13 +307,9 @@ impl Database {
     pub fn member_flags(&self, kind: &str) -> Result<Value, String> {
         let key = flag_key(kind)?;
         let data = self.read();
-        // 旧库只有 hiddenMemberIds 时按 Electron init() 的迁移规则只读映射；
-        // 字段存在但为空数组表示「确实没有屏蔽」，不能误用旧字段。
-        let ids = if key == "blockedMemberIds" && data.get(key).is_none() {
-            section(&data, "hiddenMemberIds")
-        } else {
-            section(&data, key)
-        };
+        // 名单已拆到 user-flags.json（load() 完成迁移），这里只读标记库
+        let flags = self.read_flags();
+        let ids = section(&flags, key);
         let mut resolved = Vec::new();
         for id in ids {
             let Some(member) = star_info(&data)
@@ -294,12 +348,8 @@ impl Database {
     /// 名单 id 轻量读法（未读检测等只需要数字 id，不必解析成员详情）。
     pub fn member_flag_ids(&self, kind: &str) -> Result<Vec<i64>, String> {
         let key = flag_key(kind)?;
-        let data = self.read();
-        let ids = if key == "blockedMemberIds" && data.get(key).is_none() {
-            section(&data, "hiddenMemberIds")
-        } else {
-            section(&data, key)
-        };
+        let flags = self.read_flags();
+        let ids = section(&flags, key);
         Ok(ids
             .iter()
             .filter_map(id_num)
@@ -364,7 +414,7 @@ impl Database {
         self.mutate_deferred(|data| {
             let object = data
                 .as_object_mut()
-                .ok_or_else(|| "database.json 根节点不是对象".to_string())?;
+                .ok_or_else(|| "user-flags.json 根节点不是对象".to_string())?;
             object.insert(key.to_string(), Value::Array(ids.to_vec()));
             Ok(true)
         })?;
@@ -377,7 +427,7 @@ impl Database {
         self.mutate_deferred(|data| {
             let object = data
                 .as_object_mut()
-                .ok_or_else(|| "database.json 根节点不是对象".to_string())?;
+                .ok_or_else(|| "user-flags.json 根节点不是对象".to_string())?;
             let list = object
                 .entry(key)
                 .or_insert_with(|| json!([]))
@@ -404,7 +454,7 @@ impl Database {
         self.mutate_deferred(|data| {
             let object = data
                 .as_object_mut()
-                .ok_or_else(|| "database.json 根节点不是对象".to_string())?;
+                .ok_or_else(|| "user-flags.json 根节点不是对象".to_string())?;
             let Some(list) = object.get_mut(key).and_then(Value::as_array_mut) else {
                 return Ok(false);
             };
@@ -609,6 +659,137 @@ struct TeamAcc {
     team_id: Option<Value>,
     team_name: String,
     members: Vec<Value>,
+}
+
+/// 用户标记文件名：与主库同目录，热数据（名单）冷热分离。
+const FLAGS_FILE_NAME: &str = "user-flags.json";
+
+fn flags_path_of(db_path: &Path) -> PathBuf {
+    match db_path.parent() {
+        Some(parent) => parent.join(FLAGS_FILE_NAME),
+        None => PathBuf::new(),
+    }
+}
+
+/// 旧库里可作为名单来源的分节：`blockedMemberIds` 缺字段时映射 `hiddenMemberIds`。
+fn legacy_flag_section<'a>(data: &'a Value, key: &str) -> Option<&'a [Value]> {
+    if let Some(list) = data.get(key).and_then(Value::as_array) {
+        return Some(list);
+    }
+    if key == "blockedMemberIds" {
+        return data
+            .get("hiddenMemberIds")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice);
+    }
+    None
+}
+
+/// 合并出内存中的标记对象，并说明是否需要回写 `user-flags.json`。
+///
+/// 逐字段判定（对照 Electron 315f722）：新文件存在但缺字段（手改 / 半写 / 旧版遗留）时，
+/// 该字段回退到主库旧值，而不是当成空名单——旧字段随后会被清理，一旦当空就无从恢复。
+fn merge_flags(data: &Value, raw: Option<&Value>) -> (Value, bool) {
+    let mut flags = Map::new();
+    let mut dirty = raw.is_none();
+    for key in ["blockedMemberIds", "followedMemberIds"] {
+        let stored = raw
+            .and_then(|value| value.get(key))
+            .and_then(Value::as_array);
+        let list = match stored {
+            Some(list) => list.clone(),
+            None => {
+                dirty = true;
+                legacy_flag_section(data, key)
+                    .map(<[Value]>::to_vec)
+                    .unwrap_or_default()
+            }
+        };
+        flags.insert(key.to_string(), Value::Array(list));
+    }
+    // 队伍升格记录（Electron 有、lite 暂无界面）：只做数据保全，原样透传。
+    // 不搬就只有「strip 删掉」一条路——用户换了客户端再换回去，数据已经没了。
+    match raw
+        .and_then(|value| value.get("memberTeamPromotions"))
+        .and_then(Value::as_array)
+    {
+        Some(stored) => {
+            flags.insert(
+                "memberTeamPromotions".to_string(),
+                Value::Array(stored.clone()),
+            );
+        }
+        None => {
+            if let Some(legacy) = data.get("memberTeamPromotions").and_then(Value::as_array) {
+                dirty = true;
+                flags.insert(
+                    "memberTeamPromotions".to_string(),
+                    Value::Array(legacy.clone()),
+                );
+            }
+        }
+    }
+    (Value::Object(flags), dirty)
+}
+
+/// 旧库里是否还留着可迁移的名单字段：决定「全新安装」能否跳过写 user-flags.json。
+fn has_legacy_flags(data: &Value) -> bool {
+    [
+        "blockedMemberIds",
+        "followedMemberIds",
+        "hiddenMemberIds",
+        "memberTeamPromotions",
+    ]
+    .iter()
+    .any(|key| data.get(*key).and_then(Value::as_array).is_some())
+}
+
+/// 删掉主库里已迁往 `user-flags.json` 的热字段，返回是否真的删过。
+fn strip_legacy_flags(data: &mut Value) -> bool {
+    let Some(object) = data.as_object_mut() else {
+        return false;
+    };
+    let mut removed = false;
+    for key in [
+        "blockedMemberIds",
+        "followedMemberIds",
+        "hiddenMemberIds",
+        "memberTeamPromotions",
+    ] {
+        if object.remove(key).is_some() {
+            removed = true;
+        }
+    }
+    removed
+}
+
+/// 原子写：备份现有文件（可选）→ tmp 写入 + fsync → rename。
+fn write_json_atomic(path: &Path, data: &Value, label: &str, backup: bool) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("内存数据库不支持写入".to_string());
+    }
+    let serialized =
+        serde_json::to_string(data).map_err(|err| format!("{label} 序列化失败: {err}"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("创建数据目录失败: {err}"))?;
+    }
+    if backup && path.exists() {
+        fs::copy(path, backup_path(path)).map_err(|err| format!("备份 {label} 失败: {err}"))?;
+    }
+    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入 {label} 失败: {err}"));
+    }
+    Ok(())
 }
 
 fn normalize_root(value: Value) -> Value {
@@ -980,6 +1161,83 @@ mod tests {
         let bak: Value =
             serde_json::from_str(&fs::read_to_string(backup_path(&path)).unwrap()).unwrap();
         assert_eq!(bak["starInfo"].as_array().map(Vec::len), Some(3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_are_stored_in_separate_file() {
+        let (dir, path) = temp_db("flags-split");
+        fs::write(&path, fixture().to_string()).unwrap();
+        let db = Database::load(&path);
+
+        // 迁移后旧字段应已从主库清掉，名单落在 user-flags.json。
+        let main: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(main.get("blockedMemberIds").is_none());
+        assert!(main.get("followedMemberIds").is_none());
+        assert!(main.get("hiddenMemberIds").is_none());
+        let flags_path = db.flags_path().to_path_buf();
+        let flags: Value = serde_json::from_str(&fs::read_to_string(&flags_path).unwrap()).unwrap();
+        assert_eq!(flags["blockedMemberIds"], json!([1, "3", 999]));
+        assert_eq!(flags["followedMemberIds"], json!([2]));
+
+        // 改名单只写 KB 级标记文件，主库字节不变。
+        let before = fs::read_to_string(&path).unwrap();
+        db.add_member_flags("blocked", &[4]).unwrap();
+        db.flush().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        let flags: Value = serde_json::from_str(&fs::read_to_string(&flags_path).unwrap()).unwrap();
+        assert_eq!(flags["blockedMemberIds"], json!([1, "3", 999, 4]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_survive_when_only_backup_has_them() {
+        // 主库被删、名单只剩在 database.json.bak 里：这条路径必须先落 user-flags.json 再 strip，
+        // 否则旧字段被删掉而新文件从未写过，名单永久丢失。
+        let (dir, path) = temp_db("flags-backup-only");
+        let mut legacy = fixture();
+        legacy["memberTeamPromotions"] = json!([{ "userId": 1, "teamId": 1008, "at": 1 }]);
+        fs::write(backup_path(&path), legacy.to_string()).unwrap();
+
+        let db = Database::load(&path);
+        assert_eq!(db.member_flag_ids("blocked").unwrap(), vec![1, 3, 999]);
+        assert!(dir.join("user-flags.json").exists());
+        let flags: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("user-flags.json")).unwrap())
+                .unwrap();
+        assert_eq!(flags["blockedMemberIds"], json!([1, "3", 999]));
+        // 升格记录没有界面也照样保全，别在迁移里删掉用户数据
+        assert_eq!(
+            flags["memberTeamPromotions"],
+            legacy["memberTeamPromotions"]
+        );
+        let main: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(main.get("blockedMemberIds").is_none());
+        assert!(main.get("memberTeamPromotions").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_field_falls_back_to_legacy_database() {
+        let (dir, path) = temp_db("flags-fallback");
+        let mut legacy = fixture();
+        // 只有 blocked 留在旧库；新文件缺这个字段（手改 / 半写），必须逐字段回退
+        legacy["followedMemberIds"] = json!([]);
+        fs::write(&path, legacy.to_string()).unwrap();
+        fs::write(
+            dir.join("user-flags.json"),
+            json!({ "followedMemberIds": [2] }).to_string(),
+        )
+        .unwrap();
+        let db = Database::load(&path);
+        assert_eq!(db.member_flag_ids("blocked").unwrap(), vec![1, 3, 999]);
+        assert_eq!(db.member_flag_ids("followed").unwrap(), vec![2]);
+        let flags: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("user-flags.json")).unwrap())
+                .unwrap();
+        assert_eq!(flags["blockedMemberIds"], json!([1, "3", 999]));
         let _ = fs::remove_dir_all(&dir);
     }
 

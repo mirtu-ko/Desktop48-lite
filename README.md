@@ -50,6 +50,10 @@ src-tauri/src/
   examples/probe.rs   无 GUI 端到端探针（走同一个桥）
 ```
 
+数据落盘分冷热两个文件：`database.json` 存成员库与配置，`user-flags.json` 存关注 / 屏蔽 / 隐藏
+名单——改名单只重写 KB 级标记文件（300ms 防抖），启动时逐字段合并：新文件缺字段就回退旧库，
+并把旧库里的名单字段迁出清理。（算法与凭证口径见 `docs/pocket-pa-sign.md`。）
+
 Rust 模块按域划分：`net`（出口闸门）、`identity`、`database` / `db_slot`、`migrate`、
 `pocket`（账号与凭证）、`media` / `ffmpeg` / `download` / `tasks`（转流与任务）、
 `nim*` / `danmaku` / `room*` / `unread`（弹幕与房间）、`bilibili*`、`float_window` /
