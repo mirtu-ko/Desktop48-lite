@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "desktop48-lite"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "aes",
  "axum",
