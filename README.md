@@ -30,6 +30,23 @@ npm run check      # CI 等价：前端单测 + typecheck + build:web + fmt + cl
 首次启动会导入旧版 Electron 数据（成员库、关注名单、配置、设备 ID），幂等且只读源目录。
 凭证不导入（旧版用 `safeStorage` 加密，跨实现解不开），需要重新登录。
 
+## 安装包大小
+
+以 v0.2.5 的 Release 资产为例（四舍五入到 0.1 MB），最后一列是 Electron 原版 v0.3.2 的同平台安装包：
+
+| 平台 | 安装包 | 大小 | Electron 原版 |
+| --- | --- | --- | --- |
+| Windows x64 | `.exe`（NSIS） | 4.8 MB | 110 MB |
+| Windows x64 | `.msi` | 6.7 MB | / |
+| macOS arm64 | `.dmg` | 7.3 MB | 106 MB |
+| macOS x64 | `.dmg` | 7.8 MB | 112 MB |
+| Linux x64 | `.deb` / `.rpm` | 8.7 MB | 96.9 MB（`.deb`） |
+| Linux x64 | `.AppImage` | 82.9 MB | 112 MB |
+
+macOS 的体积是应用本体，Linux 的 `.deb` / `.rpm` 只带二进制、WebKitGTK 用系统的；
+`.AppImage` 为了免安装把整套 WebKitGTK 运行时打了进去，所以大一个数量级，
+但即便如此仍比 Electron 原版小。
+
 ## 结构
 
 ```
