@@ -169,6 +169,8 @@ async function selectLinkedAccount(userId: string) {
     const state = await switchPocketAccount(userId)
     linkedAccounts.value.activeUserId = state.userId
     ElMessage.success(state.nickname ? `已切换到 ${state.nickname}` : '已切换账号')
+    // 切换成功即关弹窗：用户目的已达成，留着只会挡住宿主页面
+    accountDialogVisible.value = false
   }
   catch (error) {
     ElMessage.error(pocketAuthErrorMessage(error))

@@ -4,8 +4,10 @@ import {
   isEndedLiveDetail,
   isLiveEndedMessage,
   isLiveRemovedMessage,
+  isPlaybackStarving,
   pickPreferredStream,
   pickPreferredVodStream,
+  readPlaybackProgress,
 } from '@renderer/utils/live-stream'
 import { formatMediaTime } from '@renderer/utils/time-format'
 import { isRoomClosed } from '@renderer/utils/room-status'
@@ -121,5 +123,66 @@ describe('formatMediaTime', () => {
     expect(formatMediaTime(-5)).toBe('00:00')
     expect(formatMediaTime(Number.NaN)).toBe('00:00')
     expect(formatMediaTime(Number.POSITIVE_INFINITY)).toBe('00:00')
+  })
+})
+
+describe('readPlaybackProgress（播放饥饿采样）', () => {
+  const ranges = (...pairs: [number, number][]) => ({
+    length: pairs.length,
+    end: (index: number) => pairs[index][1],
+  })
+
+  it('取最后一段缓冲的结束时刻（多段时不能取第一段）', () => {
+    const sample = readPlaybackProgress({
+      paused: false,
+      ended: false,
+      currentTime: 12,
+      buffered: ranges([0, 10], [10.5, 14]),
+    })
+    expect(sample.bufferedEnd).toBe(14)
+  })
+
+  it('无缓冲区间时 bufferedEnd 为 0', () => {
+    const sample = readPlaybackProgress({
+      paused: false,
+      ended: false,
+      currentTime: 0,
+      buffered: ranges(),
+    })
+    expect(sample.bufferedEnd).toBe(0)
+  })
+})
+
+describe('isPlaybackStarving（播放冻结判定）', () => {
+  const sample = (over: Partial<{ paused: boolean, ended: boolean, currentTime: number, bufferedEnd: number }> = {}) => ({
+    paused: false,
+    ended: false,
+    currentTime: 30,
+    bufferedEnd: 31.5,
+    ...over,
+  })
+
+  it('位置正常前进不算饥饿', () => {
+    expect(isPlaybackStarving(sample({ currentTime: 30 }), sample({ currentTime: 31 }))).toBe(false)
+  })
+
+  it('位置原地不动即为饥饿（无论缓冲是否还有余量）', () => {
+    expect(isPlaybackStarving(sample({ currentTime: 30 }), sample({ currentTime: 30 }))).toBe(true)
+    expect(isPlaybackStarving(sample({ currentTime: 30 }), sample({ currentTime: 30, bufferedEnd: 40 }))).toBe(true)
+  })
+
+  it('用户暂停、已 ended、尚未起播都不上报', () => {
+    expect(isPlaybackStarving(sample({ currentTime: 0 }), sample({ paused: true }))).toBe(false)
+    expect(isPlaybackStarving(sample({ currentTime: 0 }), sample({ ended: true }))).toBe(false)
+    expect(isPlaybackStarving(sample({ currentTime: 0 }), sample({ currentTime: 0 }))).toBe(false)
+  })
+
+  it('追帧（1.1x）造成的超量推进也算前进，不误判', () => {
+    expect(isPlaybackStarving(sample({ currentTime: 30 }), sample({ currentTime: 31.1 }))).toBe(false)
+  })
+
+  it('epsilon 边界：差值恰为 0.05 不算冻结（严格小于），差 0.049 算', () => {
+    expect(isPlaybackStarving(sample({ currentTime: 0 }), sample({ currentTime: 0.05 }))).toBe(false)
+    expect(isPlaybackStarving(sample({ currentTime: 0 }), sample({ currentTime: 0.049 }))).toBe(true)
   })
 })

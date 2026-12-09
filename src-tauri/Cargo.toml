@@ -16,8 +16,23 @@ crate-type = ["rlib"]
 [profile.dev]
 # dev 产物曾堆到 8.7 GB。主因是「带完整调试信息 + 不做依赖级优化」：
 # linker 每次都要在 target/debug/build/<crate>/<hash>/out/ 里摊一份上千个 .rcgu.o。
-# 关调试信息、只保留必要的行号，体积能掉一个量级，编译也更快。
-debug = 0
+# 现在只给本 crate 留行号（panic / backtrace 里能定位到 file:line），体积比 full debug 小一个量级。
+# 真需要完整局部变量挂调试器时，用环境变量临时覆盖，不要改这里：
+#   CARGO_PROFILE_DEV_DEBUG=2 cargo build
+# 注意：不要在这里写 split-debuginfo（会波及 Windows MSVC 等交叉编译），也不要在全局
+# ~/.cargo/config.toml 里写 profile —— 全局配置会覆盖本文件同名字段。
+debug = "line-tables-only"
+
+# 第三方依赖完全不带调试信息：它们占 dev 产物的绝大多数，且我们不会去 step into 它们。
+# 只影响依赖，本 crate 仍然按上面的 line-tables-only 走。
+[profile.dev.package."*"]
+debug = false
+
+# build script 与 proc-macro（tauri-macros / serde_derive 等）单独设置：
+# 只关调试信息。实测把 opt-level 抬到 1 会让全量冷编译从 32s 涨到 58s，
+# 而热编译（0–2s）没有任何收益，所以不抬 opt-level。
+[profile.dev.build-override]
+debug = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

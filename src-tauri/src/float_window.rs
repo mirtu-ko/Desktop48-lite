@@ -310,10 +310,10 @@ pub fn float_bar_height(window_width: f64) -> f64 {
 
 /// 电台窗（`liveType == 2`）的初始尺寸对普通播放窗的缩放。
 /// 电台没有视频轨，窗口里只是一张轮播图 + 播放控制，按视频窗的尺寸开窗显得空得慌；
-/// 缩到 75% 后仍高于最小尺寸，轮播图与控制条都还放得下。
-pub const FLOAT_RADIO_WINDOW_SCALE: f64 = 0.75;
+/// 缩到 80% 后仍明显小于视频窗，轮播图、控制条与弹幕都放得下。
+pub const FLOAT_RADIO_WINDOW_SCALE: f64 = 0.8;
 
-/// 建窗缩放：电台（`liveType == 2`）缩到 75%，其余比例不变（回放与直播同一条判据）。
+/// 建窗缩放：电台（`liveType == 2`）缩到 80%，其余比例不变（回放与直播同一条判据）。
 pub fn resolve_float_window_scale(live_type: Option<i64>) -> f64 {
     if live_type == Some(2) {
         FLOAT_RADIO_WINDOW_SCALE
@@ -322,12 +322,19 @@ pub fn resolve_float_window_scale(live_type: Option<i64>) -> f64 {
     }
 }
 
-/// 建窗初始宽高比：公演（`source === "open"`）直接开 16:9 横屏窗，
-/// 个人直播 / 回放与电台默认 9:16 兜底。
+/// 电台窗（`liveType == 2`）的初始宽高比。
+/// 9:16 是为了容纳竖屏画面，电台窗里却没有画面 —— 只有一张轮播封面加弹幕层，
+/// 窄长窗把弹幕挤在一条里。7:10 让短边够到窗口态的字号上限。
+pub const FLOAT_RADIO_ASPECT: f64 = 7.0 / 10.0;
+
+/// 建窗初始宽高比：电台（`liveType == 2`）取 7:10，公演（`source === "open"`）直接开
+/// 16:9 横屏窗，个人直播 / 回放默认 9:16 兜底。电台优先于 source：电台恒无画面，与来源无关。
 /// 对照 Electron `resolveInitialFloatAspect`；lite 的工作区几何整体搬到了主进程侧，
 /// 所以判定只在这里做一份，渲染层不参与建窗尺寸。
-pub fn resolve_initial_float_aspect(source: Option<&str>) -> f64 {
-    if source == Some("open") {
+pub fn resolve_initial_float_aspect(source: Option<&str>, live_type: Option<i64>) -> f64 {
+    if live_type == Some(2) {
+        FLOAT_RADIO_ASPECT
+    } else if source == Some("open") {
         FLOAT_LANDSCAPE_ASPECT
     } else {
         FLOAT_DEFAULT_ASPECT
@@ -516,8 +523,8 @@ pub fn open(
 
     let area = anchor_area(app);
     // 公演横屏、个人直播竖屏：建窗即定形，别等首帧元数据回来再跳一次
-    let aspect = resolve_initial_float_aspect(payload.source.as_deref());
-    // 电台窗口里没有视频轨，按 75% 开窗；其余类型保持原尺寸
+    let aspect = resolve_initial_float_aspect(payload.source.as_deref(), payload.live_type);
+    // 电台窗口里没有视频轨，按 80% 开窗；其余类型保持原尺寸
     let size =
         compute_initial_window_size(aspect, area, resolve_float_window_scale(payload.live_type));
     // 载荷随后交给 record（会被 move），先把日志要用的来源留一份
@@ -693,12 +700,21 @@ mod tests {
         assert!(landscape.h <= 400.0);
     }
 
-    /// 建窗比例按载荷来源分档：公演横屏，其余一律竖屏兜底。
+    /// 建窗比例按载荷来源分档：电台 7:10，公演横屏，其余一律竖屏兜底。
     #[test]
     fn initial_aspect_follows_payload_source() {
-        assert_eq!(resolve_initial_float_aspect(Some("open")), 16.0 / 9.0);
-        assert_eq!(resolve_initial_float_aspect(Some("user")), 9.0 / 16.0);
-        assert_eq!(resolve_initial_float_aspect(None), 9.0 / 16.0);
+        assert_eq!(resolve_initial_float_aspect(Some("open"), None), 16.0 / 9.0);
+        assert_eq!(resolve_initial_float_aspect(Some("user"), None), 9.0 / 16.0);
+        assert_eq!(resolve_initial_float_aspect(None, None), 9.0 / 16.0);
+        assert_eq!(
+            resolve_initial_float_aspect(Some("user"), Some(2)),
+            FLOAT_RADIO_ASPECT
+        );
+        // 电台优先于来源：电台恒无画面，公演来源也按 7:10
+        assert_eq!(
+            resolve_initial_float_aspect(Some("open"), Some(2)),
+            FLOAT_RADIO_ASPECT
+        );
     }
 
     /// 渲染层真的把 `source: 'open'` 送到建窗这一层：字段名走 camelCase，
@@ -713,7 +729,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            resolve_initial_float_aspect(payload.source.as_deref()),
+            resolve_initial_float_aspect(payload.source.as_deref(), payload.live_type),
             16.0 / 9.0
         );
     }
@@ -728,10 +744,13 @@ mod tests {
             width: 1440.0,
             height: 900.0,
         };
-        let show =
-            compute_initial_window_size(resolve_initial_float_aspect(Some("open")), area, 1.0);
+        let show = compute_initial_window_size(
+            resolve_initial_float_aspect(Some("open"), None),
+            area,
+            1.0,
+        );
         assert!(show.w > show.h, "公演窗应横屏: {}×{}", show.w, show.h);
-        let live = compute_initial_window_size(resolve_initial_float_aspect(None), area, 1.0);
+        let live = compute_initial_window_size(resolve_initial_float_aspect(None, None), area, 1.0);
         assert!(live.w < live.h, "个人直播窗应竖屏: {}×{}", live.w, live.h);
         // 两档都要装得下，别为了比例把窗口顶出工作区
         for size in [show, live] {

@@ -38,8 +38,8 @@ export function floatBarHeight(windowWidth: number): number {
 }
 
 /**
- * 视频元数据未就绪时的兜底宽高比（多数直播为竖屏）；
- * 电台窗（liveType===2）无视频轨、永不上报 aspect，恒用此比例，随工作区按比例缩放。
+ * 视频元数据未就绪时的兜底宽高比（多数直播为竖屏）。
+ * 电台窗（liveType===2）不走这里：它无视频轨、永不上报 aspect，用 7:10 单独开窗。
  */
 export const FLOAT_DEFAULT_ASPECT = 9 / 16
 
@@ -50,11 +50,12 @@ export const FLOAT_MIN_HEIGHT = 160
 /**
  * 电台窗（`liveType === 2`）的初始尺寸对普通播放窗的缩放。
  * 电台没有视频轨，窗口里只是一张轮播图 + 播放控制，按视频窗的尺寸开窗显得空得慌；
- * 缩到 75% 后仍高于最小尺寸，轮播图与控制条都还放得下。
+ * 缩到 80% 后仍明显小于视频窗，轮播图、控制条与弹幕都放得下。
+ * 与 7:10 的比例搭配时窗口高度与 9:16 的旧窗持平，只往右侧长一截。
  */
-export const FLOAT_RADIO_WINDOW_SCALE = 0.75
+export const FLOAT_RADIO_WINDOW_SCALE = 0.8
 
-/** 建窗缩放：电台（`liveType === 2`）缩到 75%，其余比例不变（回放与直播同一条判据）。 */
+/** 建窗缩放：电台（`liveType === 2`）缩到 80%，其余比例不变（回放与直播同一条判据）。 */
 export function resolveFloatWindowScale(liveType?: number): number {
   return liveType === 2 ? FLOAT_RADIO_WINDOW_SCALE : 1
 }

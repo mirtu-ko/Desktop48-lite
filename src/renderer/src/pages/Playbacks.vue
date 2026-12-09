@@ -16,6 +16,7 @@ import useFloatPlayersStore from '@renderer/stores/float-players'
 import { useFollowedMembersStore } from '@renderer/stores/member-flags'
 import { useMemberTreeStore } from '@renderer/stores/member-tree'
 import Constants from '@renderer/utils/constants'
+import { memberOptionMatches } from '@renderer/utils/member-list'
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
@@ -125,18 +126,8 @@ const showSkeleton = computed(() => loading.value && playbackList.value.length =
 // 空态文案区分「真的没有回放」与「筛的这个人没有回放」
 const emptyText = computed(() => (activeQuickUserId.value ? '该成员暂无回放' : '暂无回放'))
 
-const whitespaceRegex = /\s+/g
-
 function filterMethod(node: any, keyword: string) {
-  const label = node.text || node.label
-  const pinyin = node.data?.pinyin?.replace(whitespaceRegex, '') || ''
-  const abbr = node.data?.abbr?.replace(whitespaceRegex, '') || ''
-  const searchText = keyword.toLowerCase()
-  return (
-    (label && label.toLowerCase().includes(searchText))
-    || (pinyin && pinyin.toLowerCase().includes(searchText))
-    || (abbr && abbr.toLowerCase().includes(searchText))
-  )
+  return memberOptionMatches(node, keyword)
 }
 
 // 只刷新当前可见列表

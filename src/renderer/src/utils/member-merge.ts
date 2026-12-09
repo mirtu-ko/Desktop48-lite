@@ -18,6 +18,7 @@
  * 它以合并结果里的本人档案为底、只覆盖队伍定位字段。
  */
 import type { AllMemberItem, StarAdjunctItem } from '@preload/ipc-contract'
+import { MEMBER_FIXES } from '@renderer/data/member-fixes'
 import Constants from '@renderer/utils/constants'
 import Tools from '@renderer/utils/tools'
 
@@ -31,6 +32,8 @@ export interface MemberDetail {
   nickname: string
   /** 姓名拼音缩写（如 zyg） */
   abbr: string
+  /** 姓名拼音原始值（源数据大小写 / 分词并不统一，展示前过 formatPinyin）；缺失时卡片回退 abbr */
+  pinyin: string
   /** 已归一化（相对路径 → source.48.cn） */
   avatar: string
   groupId?: number | string
@@ -194,13 +197,16 @@ function buildMember(
   const groupId = row ? row.groupId : GID_TO_GROUP_ID[text(extra.gid)]
   // userId 是屏蔽与回放筛选的唯一键，只有树里的成员才有
   const userId = text(member.userId) ? Number(member.userId) : undefined
+  // 上游写错的 abbr / pinyin 按 userId 覆盖（见 data/member-fixes.ts）
+  const fix = userId === undefined ? undefined : MEMBER_FIXES[userId]
 
   return {
     userId: Number.isFinite(userId) ? userId : undefined,
     sid,
     realName: text(member.realName) || text(extra.sname),
     nickname: text(member.nickname) || text(extra.nickname),
-    abbr: text(member.abbr) || text(extra.abbr),
+    abbr: fix?.abbr || text(member.abbr) || text(extra.abbr),
+    pinyin: fix?.pinyin || text(member.pinyin) || text(extra.pinyin),
     avatar: Tools.sourceUrl(text(member.avatar)) || (sid ? `${SNH48_AVATAR_PREFIX}${sid}.jpg` : ''),
     groupId,
     groupName: row?.groupName || groupNames.get(String(groupId)) || text(extra.gname),
@@ -369,6 +375,7 @@ export function buildAdjuncts(
       // 本人（主队）档案：详情字段的来源；库里查不到这个人时，下面逐项退回兼职档案
       const own = byUserId.get(Number(a.userId))
       const ownUserId = Number(a.userId)
+      const fix = MEMBER_FIXES[ownUserId]
       return {
         // 本人档案打底：与普通卡片同一份数据，抽屉里资料是齐的
         ...own,
@@ -384,7 +391,9 @@ export function buildAdjuncts(
         status: Constants.MemberStatus.Active,
         realName: own?.realName || text(a.starName),
         nickname: own?.nickname || text(a.nickname),
-        abbr: own?.abbr || text(a.abbr),
+        abbr: own?.abbr || fix?.abbr || text(a.abbr),
+        // 兼职档案自身没有 pinyin 字段，只能取本人档案
+        pinyin: own?.pinyin || fix?.pinyin || '',
         avatar: own?.avatar || Tools.sourceUrl(text(a.headImg)),
         sid: own?.sid || '',
         ranking: own?.ranking || '',

@@ -15,3 +15,28 @@ export function toTags(value: string | undefined): string[] {
 export function toExperienceLines(value: string | undefined): string[] {
   return (value || '').split(EXPERIENCE_BREAK_REGEX).map(line => line.trim()).filter(Boolean)
 }
+
+/**
+ * 姓名拼音 → 展示文本：
+ * 源数据三种写法混用，只有「整串全小写」（`zhang yuge`）与全大写需要补词首大写；
+ * 已带大写的（`Ju JingYi` / `Zhang Yuge`）原样保留，不压平原有的驼峰。
+ * 另收掉多余空白；不含拉丁字母的值当脏数据处理成空串 → 调用方回退 abbr。
+ * 幂等：formatPinyin(formatPinyin(x)) === formatPinyin(x)，搜索与展示共用结果依赖这条性质。
+ */
+export function formatPinyin(raw: string | undefined): string {
+  const value = (raw || '').replace(/\s+/g, ' ').trim()
+  if (!/[a-z]/i.test(value))
+    return ''
+  if (value === value.toLowerCase() || value === value.toUpperCase())
+    return value.toLowerCase().split(' ').map(toTitleWord).join(' ')
+  return value
+}
+
+function toTitleWord(word: string): string {
+  return word.charAt(0).toUpperCase() + word.slice(1)
+}
+
+/** 卡片第二行与搜索共用的拼音文本：拼音优先，缺失回退缩写 */
+export function pinyinLine(member: Pick<{ pinyin: string, abbr: string }, 'pinyin' | 'abbr'>): string {
+  return formatPinyin(member.pinyin) || member.abbr
+}

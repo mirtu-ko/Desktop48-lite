@@ -20,7 +20,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
  * 只读页面：没有输入条（口袋接口没有可用的私信发送），「发翻牌」是唯一写操作，
  * 且只在会话带 targetUserId（成员 / 官方号）时才给入口。
  */
-const { selected, conversations, history, selectConversation, reset } = usePocketMessages()
+const { selected, conversations, history, selectConversation, clearConversationUnread, reset } = usePocketMessages()
 const { openSettings } = useSettingsNav()
 const ready = ref(pocketAuthState.value.loggedIn)
 const active = ref(false)
@@ -86,7 +86,7 @@ watch(sessions, (rows) => {
  * - 加载更早：记住加载前的 scrollHeight 与 scrollTop，回包后按增量把视口平移，
  *   让原本读的那条消息停在原位——否则用户每次「加载更早」都会跳回顶部。
  */
-async function loadHistory(load: () => Promise<boolean>, older = false) {
+async function loadHistory(load: () => Promise<boolean>, older = false): Promise<boolean> {
   const conversation = selected.value
   let position: { height: number, top: number } | undefined
   // 回包后、Vue 更新 DOM 前读取位置，保留用户在等待期间滚动到的消息。
@@ -99,24 +99,36 @@ async function loadHistory(load: () => Promise<boolean>, older = false) {
   if (stop)
     stop()
   if (!applied)
-    return
+    return false
   await nextTick()
   if (selected.value?.id !== conversation?.id || selected.value?.targetUserId !== conversation?.targetUserId || !historyList.value)
-    return
+    return applied
 
   const nextHeight = historyList.value.scrollHeight
   historyList.value.scrollTop = position ? position.top + nextHeight - position.height : nextHeight
+  return applied
+}
+
+/** 看过新消息后清掉该会话的未读角标（服务端拉记录时已同步已读，本地不必等切页重拉列表） */
+function clearUnreadAfterLoad(conversation: PocketConversation, load: () => Promise<boolean>) {
+  void loadHistory(load).then((applied) => {
+    if (applied && selected.value?.id === conversation.id)
+      clearConversationUnread(conversation.id)
+  })
 }
 
 function openConversation(conversation: PocketConversation) {
   if (conversation.id === selected.value?.id && conversation.targetUserId === selected.value.targetUserId) {
     selected.value = conversation
+    // 同一会话又来新消息（列表刷新带回未读）：补拉最新记录并清角标，用户已在看它
+    if (conversation.targetUserId && conversation.unreadCount > 0)
+      clearUnreadAfterLoad(conversation, history.load)
     return
   }
   composerOpen.value = false
   selectConversation(conversation)
   if (conversation.targetUserId)
-    void loadHistory(history.load)
+    clearUnreadAfterLoad(conversation, history.load)
 }
 
 function conversationTime(timestamp: number) {
