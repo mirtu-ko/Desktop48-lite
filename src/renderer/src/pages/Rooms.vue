@@ -10,10 +10,12 @@
 // 口袋「房间」页：左栏关注成员房间列表，右栏房间消息流（成员在房间频道的留言，非直播间弹幕）。
 // 数据与连接编排见 composables/use-pocket-rooms.ts（本页只做展示与交互）。
 
+import type { MessageFontSize } from '@common/app-config'
 import type { PocketRoom } from '@renderer/composables/use-pocket-rooms'
 import type { PocketRoomCopyKey, PocketRoomMessageKind, PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
 import type { InputInstance } from 'element-plus'
 import type { Component, ComponentPublicInstance, VNode } from 'vue'
+import { MESSAGE_FONT_TIERS } from '@common/app-config'
 import { ArrowRight, Calendar, ChatDotRound, Check, Close, Delete, DocumentCopy, Lock, Microphone, Picture, Refresh, StarFilled, VideoCamera } from '@element-plus/icons-vue'
 import RoomAlbum from '@renderer/components/rooms/RoomAlbum.vue'
 import RoomDateDialog from '@renderer/components/rooms/RoomDateDialog.vue'
@@ -34,12 +36,14 @@ import MemberDetailCard from '@renderer/components/ui/MemberDetailCard.vue'
 import { useMemberDetail } from '@renderer/composables/use-member-detail'
 import { useMemberDirectoryStore } from '@renderer/stores/member-directory'
 import { useFollowedMembersStore } from '@renderer/stores/member-flags'
+import { ensureMessageFontSize, messageFontSize, setMessageFontSize } from '@renderer/stores/message-font'
 import { markRoomRead, unreadChannelOf, unreadCountOf } from '@renderer/stores/pocket-unread'
 import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { copyText } from '@renderer/utils/clipboard'
 import { debugLog } from '@renderer/utils/debug'
 import { isPlaceholderText, liveShareTitle, pocketRoomCopyTargets } from '@renderer/utils/pocket-room-message'
+import { arrivalIdsAfter } from '@renderer/utils/room-arrivals'
 import { resolveDateChannel, resolveRoomArchiveStart } from '@renderer/utils/room-date-jump'
 import { shouldTrackRoomEnter } from '@renderer/utils/room-enter-tracker'
 import { computeMessageDividers, EMPTY_IMAGE_LIST_STATE, formatClockTime, formatShortTime, syncMessageImageList } from '@renderer/utils/room-message-layout'
@@ -63,6 +67,7 @@ const {
   selectedRoom,
   selectedUserId,
   messages,
+  chatEpoch,
   messageTrimAllowed,
   messageScope,
   viewMode,
@@ -219,6 +224,14 @@ const essenceSummary = computed(() => {
   if (!message)
     return ''
   return message.text || '[消息]'
+})
+
+/** 精华条悬停提示：列窄时昵称与正文会被收起，全文只能从这里读到 */
+const essenceBarTitle = computed(() => {
+  const message = newestEssence.value
+  if (!message)
+    return '查看房间精华消息'
+  return `查看精华 · ${message.nick}：${essenceSummary.value}`
 })
 
 /** 左列房间未读角标文案：v-if 与插值共用同一出口，计数语义与封顶规则见 utils/room-unread */
@@ -1331,6 +1344,29 @@ function measureLongText(forceAll = false) {
 const measureLongTextDebounced = useDebounceFn(() => measureLongText(true), 150)
 useEventListener(window, 'resize', measureLongTextDebounced)
 
+// 字号变了等于列宽变了：折行数跟着变，已有的高度测量全部作废，必须全量重测，
+// 否则长文折叠按旧字号的高度判，会出现「明明超长却不折叠」。
+// 同时高度变了，原本贴底的列表会飘到半空，按 atBottom 补一次贴底（同 scrollToBottom 的语义）
+watch(messageFontSize, () => {
+  measuredTextIds.clear()
+  void nextTick(() => {
+    measureLongText(true)
+    if (atBottom.value)
+      scrollToBottom()
+  })
+})
+void ensureMessageFontSize()
+
+/** 当前档位的中文名：按钮上直接显示，不用点开才知道现在是哪一档 */
+const messageFontLabel = computed(
+  () => MESSAGE_FONT_TIERS.find(tier => tier.value === messageFontSize.value)?.label ?? '标准',
+)
+
+/** 就地切档：与设置页共用同一个 store，写盘失败会回滚（埋点也在 store 里） */
+function pickMessageFont(value: MessageFontSize) {
+  void setMessageFontSize(value)
+}
+
 // ===== 新消息到达高亮（只贴底时）=====
 /** 时长同时注入 CSS 变量：动画与类移除同一节拍，不会闪到一半被掐 */
 const ARRIVE_FLASH_MS = 1200
@@ -1352,23 +1388,21 @@ function flashArrivals(ids: string[]) {
 }
 
 /**
- * 上一条消息 id：只有「它仍在列表里」才把其后的消息当作新到。
- * 切房与换消息范围都先 clearChat（列表清空 → 记为 null），翻更早历史插在头部，
- * 三者都不会误判成「新到」；上翻浏览历史时不打扰阅读，交给浮标计数。
+ * 上一条消息 id：新到判定见 utils/room-arrivals。换消息范围是整批替换，
+ * 旧尾条仍在新列表里（房主发言在前、粉丝发言在后），必须靠 chatEpoch 排除，否则整屏闪绿。
  */
 let tailMessageId: string | null = null
+/** 上一轮看到的换批代号：不等 = 这次 messages 变化是整批替换 */
+let seenChatEpoch = chatEpoch.value
 
 watch(messages, (list) => {
   const prevTail = tailMessageId
+  const replaced = chatEpoch.value !== seenChatEpoch
+  seenChatEpoch = chatEpoch.value
   tailMessageId = list.length ? list[list.length - 1].id : null
-  if (!prevTail || !atBottom.value)
-    return
-  const index = list.findIndex(item => item.id === prevTail)
-  if (index < 0)
-    return
-  const appended = list.slice(index + 1)
-  if (appended.length)
-    flashArrivals(appended.map(item => item.id))
+  const arrivals = arrivalIdsAfter(prevTail, list, { replaced, atBottom: atBottom.value })
+  if (arrivals.length)
+    flashArrivals(arrivals)
 }, { flush: 'post' })
 
 // ===== 发言输入条（确认连接后在消息区底部常驻）=====
@@ -2303,7 +2337,7 @@ onMounted(() => {
                   v-if="newestEssence"
                   type="button"
                   class="essence-bar"
-                  title="查看房间精华消息"
+                  :title="essenceBarTitle"
                   @click="essenceOpen = true"
                 >
                   <span class="essence-tag">
@@ -2317,14 +2351,51 @@ onMounted(() => {
                 <button
                   type="button"
                   class="date-jump-btn"
+                  aria-label="按日期查看历史消息"
                   title="按日期查看历史消息"
                   @click="openDateDialog"
                 >
                   <el-icon :size="12">
                     <Calendar />
                   </el-icon>
-                  按日期
+                  <span class="tool-label">按日期</span>
                 </button>
+                <!-- 消息字号：与设置页「内容与可见性」同一个配置项，就地可试。
+                     popover 内容会 teleport 到 body，样式在文件末尾的非 scoped 块里 -->
+                <el-popover
+                  placement="bottom-end"
+                  :width="168"
+                  trigger="click"
+                  popper-class="msg-font-popper"
+                >
+                  <template #reference>
+                    <button
+                      type="button"
+                      class="font-btn"
+                      :aria-label="`消息字号：${messageFontLabel}`"
+                      :title="`消息字号：${messageFontLabel}，点击切换`"
+                    >
+                      <span class="font-btn-sample">Aa</span>
+                      <span class="tool-label">{{ messageFontLabel }}</span>
+                    </button>
+                  </template>
+                  <div class="msg-font-menu" role="radiogroup" aria-label="消息字号">
+                    <button
+                      v-for="tier in MESSAGE_FONT_TIERS"
+                      :key="tier.value"
+                      type="button"
+                      role="radio"
+                      class="msg-font-item"
+                      :class="{ 'is-active': messageFontSize === tier.value }"
+                      :aria-checked="messageFontSize === tier.value"
+                      @click="pickMessageFont(tier.value)"
+                    >
+                      <span class="msg-font-sample" :style="{ fontSize: `${tier.px}px` }">Aa</span>
+                      <span class="msg-font-name">{{ tier.label }}</span>
+                      <span class="msg-font-px">{{ tier.px }}px</span>
+                    </button>
+                  </div>
+                </el-popover>
                 <div class="scope-tabs" role="tablist" aria-label="消息范围">
                   <button
                     type="button"
@@ -2836,7 +2907,7 @@ onMounted(() => {
                 @open-fanpai="fanpaiOpen = true"
                 @open-detail="openMemberDetail(selectedRoom.userId, 'room')"
               />
-              <RoomAlbum :messages="messages" />
+              <RoomAlbum :messages="messages" :owner-name="selectedRoom?.nickname ?? ''" />
             </aside>
           </div>
 
@@ -2862,6 +2933,7 @@ onMounted(() => {
           <!-- 精华消息弹层：完整列表（数据与翻页在 use-pocket-rooms，展示收在组件内） -->
           <RoomEssenceDialog
             v-model="essenceOpen"
+            :room-name="selectedRoom?.nickname ?? ''"
             :messages="essenceMessages"
             :loading="essenceLoading"
             :exhausted="essenceExhausted"
@@ -3580,6 +3652,51 @@ onMounted(() => {
   }
 }
 
+/* 消息字号入口：与「按日期」同一套药丸，左侧的 Aa 样例字跟随当前档位 */
+.font-btn {
+  @extend %pill-tab;
+
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  background: var(--el-fill-color-light);
+
+  &:hover {
+    color: var(--el-text-color-primary);
+    background: color-mix(in srgb, var(--color-rooms) 12%, transparent);
+  }
+}
+
+.font-btn-sample {
+  font-size: var(--msg-font-sm);
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* 工具条两段降级：先收按钮，再收精华条 —— 两件事不同时发生，否则窄窗一眼看去全是残骸。
+ * 阈值按列宽量出：文字版按钮约 350、图标版约 265；精华条完整约 262 */
+@container (max-width: 620px) {
+  .tool-label {
+    display: none;
+  }
+
+  /* 只有图标时左右内距不必留 12px：省下的 8px 全给精华条 */
+  .date-jump-btn,
+  .font-btn {
+    padding: 3px 8px;
+  }
+}
+
+@container (max-width: 520px) {
+  /* 昵称与正文让位，只留「精华 + 计数」：悬停 title 里有全文（见 essenceBarTitle） */
+  .essence-bar-nick,
+  .essence-bar-text {
+    display: none;
+  }
+}
+
 .main-avatar {
   flex: none;
   width: fluid(38px, 44px);
@@ -3649,6 +3766,9 @@ onMounted(() => {
   flex: 1;
   flex-direction: column;
   min-width: 0;
+  /* 工具条按「列宽」而非「窗口宽」降级：右侧信息栏在 960px 出进，两者不是一条线。
+   * layout containment 会让这里成为 absolute 的包含块，列内浮层需 Teleport 到 body */
+  container-type: inline-size;
 }
 
 /* 频道页签（大房间 / 小房间）：落在头部右侧，显示服务端真实频道名。
@@ -3867,7 +3987,7 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 12px;
+  font-size: var(--msg-font-sm);
   color: var(--el-text-color-placeholder);
 }
 
@@ -3914,7 +4034,7 @@ onMounted(() => {
 .msg-nick {
   flex: none;
   max-width: 50%;
-  font-size: 12px;
+  font-size: var(--msg-font-sm);
   font-weight: 600;
   color: var(--brand-primary);
 }
@@ -3942,7 +4062,7 @@ onMounted(() => {
 .msg-time {
   flex: none;
   margin-left: auto;
-  font-size: 10px;
+  font-size: var(--msg-font-2xs);
   font-variant-numeric: tabular-nums;
   color: var(--el-text-color-placeholder);
 }
@@ -3958,7 +4078,7 @@ onMounted(() => {
 }
 
 .msg-compact-time {
-  font-size: 10px;
+  font-size: var(--msg-font-2xs);
   line-height: 1;
   font-variant-numeric: tabular-nums;
   color: var(--el-text-color-placeholder);
@@ -4035,7 +4155,7 @@ onMounted(() => {
   max-width: min(760px, 100%);
   padding: 7px 12px;
   border-radius: var(--radius-xs) var(--msg-radius) var(--msg-radius) var(--msg-radius);
-  font-size: 13px;
+  font-size: var(--msg-font);
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
@@ -4106,7 +4226,7 @@ onMounted(() => {
   padding: 2px 0 0;
   border: none;
   font-family: inherit;
-  font-size: 12px;
+  font-size: var(--msg-font-sm);
   line-height: 1.5;
   /* 房间青在浅底上太浅，压深才够读（与礼物金同一套处理） */
   color: color-mix(in srgb, var(--color-rooms) 60%, #000);
@@ -4130,7 +4250,7 @@ onMounted(() => {
   /* 左侧竖线是引用块的视觉锚点（聊天软件通用语），颜色随房间色 */
   border-left: 2px solid color-mix(in srgb, var(--color-rooms) 45%, transparent);
   border-radius: var(--radius-xs) var(--msg-radius-sm) var(--msg-radius-sm) var(--radius-xs);
-  font-size: 12px;
+  font-size: var(--msg-font-sm);
   line-height: 1.5;
   text-align: left;
   color: var(--el-text-color-secondary);
@@ -4171,7 +4291,7 @@ onMounted(() => {
   overflow: hidden;
   /* 收角一侧与头像同向，其余三面取气泡大档——与同层级的消息气泡对齐 */
   border-radius: var(--radius-xs) var(--msg-radius) var(--msg-radius) var(--msg-radius);
-  font-size: 13px;
+  font-size: var(--msg-font);
   line-height: 1.6;
   text-align: left;
   background: var(--el-fill-color-lighter);
@@ -4339,7 +4459,7 @@ onMounted(() => {
   z-index: 2;
   padding: 1px 7px;
   border-radius: var(--msg-radius-sm);
-  font-size: 11px;
+  font-size: var(--msg-font-xs);
   font-weight: 600;
   line-height: 17px;
   color: #fff;
@@ -4376,7 +4496,7 @@ onMounted(() => {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   line-clamp: 2;
-  font-size: 13px;
+  font-size: var(--msg-font);
   line-height: 1.5;
   word-break: break-word;
   color: var(--el-text-color-primary);
@@ -4387,7 +4507,7 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--msg-font-xs);
   line-height: 1.4;
   font-variant-numeric: tabular-nums;
   color: var(--el-text-color-placeholder);
@@ -4434,7 +4554,7 @@ onMounted(() => {
 
 .msg-media-text {
   margin: 6px 0 0;
-  font-size: 13px;
+  font-size: var(--msg-font);
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
@@ -4450,7 +4570,7 @@ onMounted(() => {
 .msg-system-pill {
   padding: 3px 10px;
   border-radius: var(--radius-xs);
-  font-size: 11px;
+  font-size: var(--msg-font-xs);
   color: var(--el-text-color-placeholder);
   background: var(--el-fill-color-lighter);
 }
@@ -4461,7 +4581,7 @@ onMounted(() => {
   padding: 2px 10px;
   margin: fluid(8px, 10px) auto fluid(3px, 4px);
   border-radius: var(--radius-xs);
-  font-size: 11px;
+  font-size: var(--msg-font-xs);
   color: var(--el-text-color-placeholder);
 }
 
@@ -4472,7 +4592,7 @@ onMounted(() => {
   align-items: center;
   gap: 8px;
   margin: fluid(10px, 14px) 0 fluid(5px, 6px);
-  font-size: 11px;
+  font-size: var(--msg-font-xs);
   line-height: 1;
   color: var(--brand-primary, var(--el-color-primary));
 
@@ -4561,7 +4681,7 @@ onMounted(() => {
   padding: 6px 13px;
   border: none;
   border-radius: var(--radius-pill);
-  font-size: 12px;
+  font-size: var(--msg-font-sm);
   font-weight: 500;
   color: #fff;
   background: var(--gradient-brand);
@@ -4717,5 +4837,66 @@ onMounted(() => {
 .composer-send {
   flex: none;
   min-width: 64px;
+}
+</style>
+
+<style lang="scss">
+/* 消息字号弹层：内容由 el-popover teleport 到 body，scoped 规则够不着，故放非 scoped 块。
+   每档的 Aa 直接按该档 px 渲染，点之前就能看出差别 */
+.msg-font-popper.el-popover.el-popper {
+  padding: 6px;
+}
+
+.msg-font-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.msg-font-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--radius-xs);
+  font-family: inherit;
+  font-size: var(--msg-font-2xs);
+  color: var(--el-text-color-regular);
+  text-align: left;
+  background: none;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--el-fill-color-light);
+  }
+
+  &.is-active {
+    color: var(--color-rooms);
+    background: color-mix(in srgb, var(--color-rooms) 12%, transparent);
+  }
+}
+
+/* 样例字：固定列宽让三档的文字起始对齐，字重拉开一眼可辨 */
+.msg-font-sample {
+  flex: none;
+  width: 26px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.msg-font-name {
+  flex: 1;
+}
+
+.msg-font-px {
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 弹层里的样例字不受当前档位影响：它们要展示的是「选了会变成多大」 */
+.msg-font-item.is-active .msg-font-px {
+  color: inherit;
 }
 </style>

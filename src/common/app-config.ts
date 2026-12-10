@@ -4,13 +4,28 @@
  */
 
 /** 配置的合法键（固定集合，IPC 侧以运行时校验防渲染端乱传） */
-export type ConfigKey = 'downloadDirectory' | 'ffmpegDirectory' | 'danmakuPlacement' | 'floatTopmost'
+export type ConfigKey = 'downloadDirectory' | 'ffmpegDirectory' | 'danmakuPlacement' | 'floatTopmost' | 'messageFontSize'
 
 /** 弹幕摆放：video = 画面内；left = 移到左侧黑边（黑边不够宽会自动回落 video） */
 export type DanmakuPlacement = 'video' | 'left'
 
 /** 独立播放窗置顶策略：always = 始终置顶；playing = 仅播放时置顶；never = 从不置顶 */
 export type FloatTopmost = 'always' | 'playing' | 'never'
+
+/** 房间消息字号档位：compact = 紧凑；normal = 标准；large = 大 */
+export type MessageFontSize = 'compact' | 'normal' | 'large'
+
+/** 三档的像素值与中文名：正文 --msg-font 取 px，其余刻度在 app.scss 里按档位派生 */
+export const MESSAGE_FONT_TIERS: ReadonlyArray<{ value: MessageFontSize, label: string, px: number }> = [
+  { value: 'compact', label: '紧凑', px: 12 },
+  { value: 'normal', label: '标准', px: 13 },
+  { value: 'large', label: '大', px: 15 },
+]
+
+/** 档位 → 正文 px；未知值按标准档（与改造前的硬编码 13px 一致） */
+export function messageFontPx(value: unknown): number {
+  return MESSAGE_FONT_TIERS.find(tier => tier.value === value)?.px ?? 13
+}
 
 /** 取值收窄：跨 IPC 传来的裸字符串与旧配置都靠它兜住 */
 export function isFloatTopmost(value: unknown): value is FloatTopmost {
@@ -21,6 +36,7 @@ export function isFloatTopmost(value: unknown): value is FloatTopmost {
 export const CONFIG_ENUMS: Partial<Record<ConfigKey, readonly string[]>> = {
   danmakuPlacement: ['video', 'left'],
   floatTopmost: ['always', 'playing', 'never'],
+  messageFontSize: ['compact', 'normal', 'large'],
 }
 
 /** 配置生效值类型：init() 补齐默认值后读取不会缺键 */
@@ -36,4 +52,6 @@ export const CONFIG_DEFAULTS: AppConfig = {
   danmakuPlacement: 'video',
   /** 独立播放窗置顶策略：默认沿用「播放中置顶、暂停让出层级」 */
   floatTopmost: 'playing',
+  /** 房间消息字号：默认标准档，保持重构前 13px 观感 */
+  messageFontSize: 'normal',
 }

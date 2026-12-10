@@ -10,6 +10,8 @@ import { computed, h, onMounted, onUnmounted, reactive, ref } from 'vue'
 
 const props = defineProps<{
   messages: PocketRoomMessageView[]
+  /** 房主名，仅用于图片下载埋点 */
+  ownerName?: string
 }>()
 
 /** 消息流里的图片消息（保持时间序）；图片 id 序列未变时复用旧数组，避免纯文字消息触发相册整块重渲染 */
@@ -310,6 +312,7 @@ async function downloadAll() {
             :active-index="activeIndex"
             :name-metas="nameMetas"
             from="album"
+            :star-name="props.ownerName ?? ''"
           />
         </template>
       </el-image>

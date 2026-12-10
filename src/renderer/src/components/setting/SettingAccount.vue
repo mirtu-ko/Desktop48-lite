@@ -12,7 +12,7 @@ import { Close, Lock, Switch, User, WarningFilled } from '@element-plus/icons-vu
 import { pocketAuthErrorMessage, pocketAuthState, switchPocketAccount } from '@renderer/stores/pocket-auth'
 import Tools from '@renderer/utils/tools'
 import { ElMessage } from 'element-plus'
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 
 /**
  * 账号组：口袋48账号卡 + 登录弹窗 + 登录状态验证弹窗。
@@ -126,6 +126,40 @@ function formatCount(value: string): string {
 function focusSmsMobile() {
   smsMobileRef.value?.focus()
 }
+
+/** 密码登录默认隐藏：连点登录框标题图标 5 次（间隔 < 2.5s）才出现，解锁状态不落盘 */
+const passwordTabVisible = ref(false)
+const PASSWORD_TAB_CLICKS = 5
+const PASSWORD_TAB_CLICK_WINDOW = 2500
+let passwordTabClicks = 0
+let passwordTabClickTimer: ReturnType<typeof setTimeout> | null = null
+
+function resetPasswordTabClicks() {
+  passwordTabClicks = 0
+  if (passwordTabClickTimer) {
+    clearTimeout(passwordTabClickTimer)
+    passwordTabClickTimer = null
+  }
+}
+
+function handlePasswordTabTrigger() {
+  if (passwordTabVisible.value)
+    return
+
+  passwordTabClicks += 1
+  if (passwordTabClickTimer)
+    clearTimeout(passwordTabClickTimer)
+  passwordTabClickTimer = setTimeout(resetPasswordTabClicks, PASSWORD_TAB_CLICK_WINDOW)
+
+  if (passwordTabClicks < PASSWORD_TAB_CLICKS)
+    return
+
+  resetPasswordTabClicks()
+  passwordTabVisible.value = true
+  ElMessage.success('已显示密码登录')
+}
+
+onBeforeUnmount(resetPasswordTabClicks)
 
 // ===== 大小号切换 =====
 /** 同一口袋48账号下绑定的主号 / 小号（服务端 bigSmallInfo）；空列表 = 没有可切的号 */
@@ -348,7 +382,11 @@ async function selectLinkedAccount(userId: string) {
     <div class="detail-card">
       <div class="detail-pane">
         <div class="detail-pane-head">
-          <span class="icon-tile" :style="{ '--tile-color': 'var(--brand-primary)' }">
+          <span
+            class="icon-tile login-head-icon"
+            :style="{ '--tile-color': 'var(--brand-primary)' }"
+            @click="handlePasswordTabTrigger"
+          >
             <el-icon :size="16"><Lock /></el-icon>
           </span>
           <span class="detail-pane-title">登录口袋48账号</span>
@@ -437,6 +475,7 @@ async function selectLinkedAccount(userId: string) {
             </div>
           </el-tab-pane>
           <el-tab-pane
+            v-if="passwordTabVisible"
             label="密码登录"
             name="password"
           >
@@ -674,6 +713,11 @@ async function selectLinkedAccount(userId: string) {
 /* 品牌渐变主按钮已全局统一，见 app.scss */
 
 /* ===== 口袋48登录弹窗 ===== */
+/* 连点 5 次解锁密码登录；不可选中，避免拖选 */
+.login-head-icon {
+  cursor: pointer;
+  user-select: none;
+}
 /* 头部：品牌色图标磁贴 + 主副标题，替代默认的单行标题 */
 
 

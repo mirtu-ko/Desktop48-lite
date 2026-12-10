@@ -318,7 +318,6 @@ function onVisibilityChange(value: boolean) {
   :deep(.el-button) {
     flex: 1;
     margin-left: 0;
-    border-radius: var(--el-border-radius-base);
   }
 }
 

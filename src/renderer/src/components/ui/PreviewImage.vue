@@ -36,11 +36,14 @@ const props = withDefaults(defineProps<{
   nameMetas?: Array<ImageNameMeta | undefined>
   /** 来源，仅用于埋点区分入口；缺省按消息流计 */
   from?: 'room' | 'essence' | 'date' | 'album'
+  /** 房主名，仅用于埋点 */
+  ownerName?: string
 }>(), {
   maxWidth: 240,
   maxHeight: 280,
   lazy: false,
   from: 'room',
+  ownerName: '',
 })
 
 const emit = defineEmits<{ load: [], error: [] }>()
@@ -84,7 +87,7 @@ const boxStyle = computed<CSSProperties>(() => {
     referrerpolicy="no-referrer"
     @load="emit('load')"
     @error="emit('error')"
-    @click="trackEvent('image:view', { from })"
+    @click="trackEvent('image:view', { from, starName: ownerName })"
   >
     <!-- 预览工具条：整排自绘后追加下载一项 -->
     <template #toolbar="{ actions, reset, activeIndex }">
@@ -95,6 +98,7 @@ const boxStyle = computed<CSSProperties>(() => {
         :active-index="activeIndex"
         :name-metas="nameMetas"
         :from="from"
+        :star-name="ownerName"
       />
     </template>
   </el-image>

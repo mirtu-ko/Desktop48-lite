@@ -38,6 +38,20 @@
   --radius-card: 18px;
   --radius-pill: 999px;
 
+  /* ===== 消息字号体系：房间聊天流与私信页共用 =====
+   * 基准 --msg-font 由设置项 messageFontSize 决定（stores/message-font.ts 写到 html 行内 style），
+   * 这里只声明默认值与派生刻度：三档 12 / 13 / 15 分别派生出 11·10·10、12·11·10、14·13·12，
+   * 即标准档与重构前散落在各处硬编码的 13 / 12 / 11 / 10 逐像素一致。
+   * 派生用减法而非百分比：px 差在字号越大时越不明显，恰好抵消「大档下副信息不该跟着膨胀」的直觉。
+   * 下行各带 max() 兜底，紧凑档不会把时刻文字压到看不清 */
+  --msg-font: 13px;
+  /* 副信息一档：昵称、引用、摘要、会话标题 */
+  --msg-font-sm: max(11px, calc(var(--msg-font) - 1px));
+  /* 副信息二档：系统 / 日期 / 未读 pill、状态行 */
+  --msg-font-xs: max(10px, calc(var(--msg-font) - 2px));
+  /* 最小一档：时刻与房主徽标 */
+  --msg-font-2xs: max(10px, calc(var(--msg-font) - 3px));
+
   /* ===== 窗口外壳 ===== */
   --window-rim: rgba(255, 255, 255, 0.82);
 
@@ -150,6 +164,11 @@
   .el-button:not(.is-circle):not(.el-button--small):not(.el-button--large):not(.is-link):not(.is-text) {
     height: 28px;
     padding: 6px 13px;
+  }
+
+  /* 分段单选跟按钮同呼吸：芯片收到 24px，加容器 2px 内距正好 28px */
+  .el-radio-group > .el-radio-button .el-radio-button__inner {
+    height: 24px;
   }
 
   /* 字号默认是台阶（连续缩放下会落在非整数字号上），
@@ -298,59 +317,83 @@ body {
   }
 }
 
-/* 单选分段控件（el-radio-group + el-radio-button，设置页「播放窗置顶」等处使用） */
-.el-radio-group:has(.el-radio-button) {
+/* 分段单选（el-radio-button）：白底胶囊容器 + 渐变芯片。
+ * 只覆盖「含 el-radio-button 的 .el-radio-group」：表单里的圆形 el-radio 语义不同，保持原生。 */
+.el-radio-group:has(> .el-radio-button) {
   display: inline-flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 2px;
-  padding: 3px;
+  padding: 2px;
   border-radius: var(--radius-pill);
+  background: var(--el-fill-color-blank);
+  /* 用内阴影而非 border：border 会多撑 2px，与同一行 32px 的按钮差一个像素级 */
+  box-shadow: inset 0 0 0 1px var(--el-border-color);
+  vertical-align: middle;
+}
+
+.el-radio-group > .el-radio-button {
+  /* 选中态由下面的渐变芯片表达，EP 的「实底 + 边框 + 白字」变量不再需要 */
+  --el-radio-button-checked-bg-color: transparent;
+  --el-radio-button-checked-border-color: transparent;
+  --el-radio-button-checked-text-color: #fff;
+}
+
+/* 芯片 28px + 容器 2px 内距 = 32px，与行内默认档 el-button / el-input 同高 */
+.el-radio-group > .el-radio-button .el-radio-button__inner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 14px;
+  border: none;
+  /* EP 的描边写在 outline 上（不参与布局），这里一起清掉，避免芯片外再套一圈方框 */
+  outline: none;
+  /* 抵消 EP 的「首/末段各留半边圆角、中段直角」拼接，胶囊里每一格都是完整胶囊 */
+  border-radius: var(--radius-pill) !important;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--el-text-color-regular);
+  /* EP 用 -1px 侧投影掩盖相邻描边的拼接缝；这里改用 gap 隔开 */
+  box-shadow: none !important;
+  user-select: none;
+  transition:
+    color 0.16s ease,
+    background-color 0.16s ease;
+}
+
+.el-radio-group > .el-radio-button:not(.is-active):not(.is-disabled):hover .el-radio-button__inner {
+  color: var(--el-text-color-primary);
+  background: var(--el-fill-color);
+}
+
+/* 选中芯片：品牌渐变 + 白字。落影用 filter 而非 box-shadow——
+ * EP 给首段的 .el-radio-button__inner 写了 box-shadow: none !important */
+.el-radio-group > .el-radio-button.is-active .el-radio-button__original-radio:not(:disabled) + .el-radio-button__inner {
+  color: #fff;
+  background: var(--gradient-brand);
+  filter: drop-shadow(0 3px 7px color-mix(in srgb, var(--brand-primary) 42%, transparent));
+}
+
+/* 键盘焦点仍要有可见环：上面的 outline: none 只清掉 EP 的常驻描边 */
+.el-radio-group > .el-radio-button .el-radio-button__original-radio:focus-visible + .el-radio-button__inner {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+
+/* 禁用：文字退到占位色，选中格留一层中性淡底，
+ * 「已被禁用」和「当前值是什么」要能同时读出来 */
+.el-radio-group > .el-radio-button .el-radio-button__original-radio:disabled + .el-radio-button__inner {
+  color: var(--el-text-color-placeholder);
+  background: transparent;
+  filter: none;
+  cursor: not-allowed;
+}
+
+.el-radio-group > .el-radio-button .el-radio-button__original-radio:disabled:checked + .el-radio-button__inner {
   background: var(--el-fill-color-light);
-  box-shadow: inset 0 0 0 1px var(--el-border-color-lighter);
-
-  .el-radio-button:first-child .el-radio-button__inner,
-  .el-radio-button:last-child .el-radio-button__inner,
-  .el-radio-button .el-radio-button__inner {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    height: 26px;
-    padding: 0 13px;
-    border: none;
-    border-radius: var(--radius-pill);
-    background: transparent;
-    box-shadow: none;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--el-text-color-regular);
-    transition:
-      color 0.16s var(--ease-out),
-      background-color 0.16s var(--ease-out),
-      box-shadow 0.16s var(--ease-out);
-  }
-
-  .el-radio-button:not(.is-active):not(.is-disabled):hover .el-radio-button__inner {
-    color: var(--brand-ink);
-    background: rgba(255, 255, 255, 0.72);
-  }
-
-  .el-radio-button .el-radio-button__original-radio:checked + .el-radio-button__inner,
-  .el-radio-button.is-active .el-radio-button__inner {
-    color: var(--brand-ink);
-    font-weight: 600;
-    background: #fff;
-    box-shadow: 0 1px 4px rgba(var(--shadow-rgb), 0.12);
-  }
-
-  .el-radio-button .el-radio-button__original-radio:focus-visible + .el-radio-button__inner {
-    outline: 2px solid var(--brand-primary);
-    outline-offset: 1px;
-  }
-
-  .el-radio-button.is-active:not(.is-disabled):hover .el-radio-button__inner {
-    color: var(--brand-ink);
-    background: #fff;
-  }
 }
 
 /* 普通圆点单选框组 */

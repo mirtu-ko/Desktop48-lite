@@ -1,14 +1,19 @@
 <script setup lang="ts">
 import type { MemberFlag } from '@preload/ipc-contract'
-import { Hide } from '@element-plus/icons-vue'
+import { MESSAGE_FONT_TIERS } from '@common/app-config'
+import { ChatLineSquare, Hide } from '@element-plus/icons-vue'
+import { messageFontSize, setMessageFontSize } from '@renderer/stores/message-font'
+import { pocketAuthState } from '@renderer/stores/pocket-auth'
 import Tools from '@renderer/utils/tools'
 import { ElMessageBox } from 'element-plus'
+import { computed } from 'vue'
 
 /**
- * 内容与可见性组：屏蔽成员名单。
+ * 内容与可见性组：屏蔽成员名单、消息字号。
  *
  * 名单是 stores/member-flags 的模块级共享状态（成员页也会改它），
  * 这里只做展示，并给出「清空」「去成员页操作」「解除单个屏蔽」三个出口。
+ * 字号住在 stores/message-font（房间页聊天工具条也改同一个值），这里只接线。
  */
 const props = defineProps<{ blockedMembers: MemberFlag[] }>()
 const emit = defineEmits<{
@@ -16,6 +21,9 @@ const emit = defineEmits<{
   goMembers: []
   clearAll: []
 }>()
+
+/** 登录态由设置页挂载时 refreshPocketAuthState 拉好；这里只读，登录/退出即时切换 */
+const loggedIn = computed(() => pocketAuthState.value.loggedIn)
 
 /** 清空名单前二次确认 */
 async function onClear(): Promise<void> {
@@ -33,12 +41,51 @@ async function onClear(): Promise<void> {
   }
   emit('clearAll')
 }
+
+/** 单选组的事件是宽联合类型，这里收窄成三个合法取值再落盘，其余值忽略（埋点在 store 里一并做） */
+async function onPickMessageFont(value: string | number | boolean | undefined): Promise<void> {
+  if (value !== 'compact' && value !== 'normal' && value !== 'large')
+    return
+  await setMessageFontSize(value)
+}
 </script>
 
 <template>
   <h2 class="setting-group-label" data-setting-group="content">
     内容与可见性
   </h2>
+  <section v-if="loggedIn" class="setting-card glass-card">
+    <div class="setting-row">
+      <span
+        class="row-icon icon-tile"
+        :style="{ '--tile-color': 'var(--color-rooms)' }"
+      >
+        <el-icon><ChatLineSquare /></el-icon>
+      </span>
+      <div class="row-text row-text--fluid">
+        <div class="row-title">
+          消息字号
+        </div>
+        <div class="row-desc">
+          房间聊天里消息文字的大小。昵称、时间这类辅助文字会跟着一起缩放
+        </div>
+      </div>
+      <div class="row-actions">
+        <el-radio-group
+          :model-value="messageFontSize"
+          @update:model-value="onPickMessageFont"
+        >
+          <el-radio-button
+            v-for="tier in MESSAGE_FONT_TIERS"
+            :key="tier.value"
+            :value="tier.value"
+          >
+            {{ tier.label }}
+          </el-radio-button>
+        </el-radio-group>
+      </div>
+    </div>
+  </section>
   <section class="setting-card glass-card">
     <div class="setting-row">
       <span

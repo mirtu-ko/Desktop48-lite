@@ -360,20 +360,27 @@ function submit() {
 
 .fanpai-head-hint {
   margin-left: auto;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--el-text-color-placeholder);
 }
 
 /* 表单区自持留白，与精华弹层的列表区同一口径 */
-.fanpai-body {
+.detail-dialog-body {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: fluid(12px, 16px) fluid(14px, 18px) fluid(14px, 18px);
+  /* 供 .fanpai-row 的容器查询使用 */
+  container-type: inline-size;
 
   /* 输入框右下角是字数统计，拖拽柄会压在「0/200」上 */
   :deep(.el-textarea__inner) {
     resize: none;
+  }
+
+  /* 表单控件统一 13px：与分段按钮、底部按钮同一档，避免输入框 14px 单独跳出来 */
+  :deep(.el-input__inner),
+  :deep(.el-textarea__inner) {
+    font-size: 13px;
   }
 }
 
@@ -386,6 +393,25 @@ function submit() {
 .fanpai-label {
   font-size: 12px;
   color: var(--el-text-color-regular);
+}
+
+/* 分段组只按内容宽：column flex 默认 stretch 会把 EP 的 inline-flex 组拉满整列，
+ * 原生无底色时看不出来，胶囊容器有了白底描边后就成了一条空长条 */
+.fanpai-field :deep(.el-radio-group) {
+  align-self: flex-start;
+}
+
+/* 宽版两列：回答形式与公开范围并排；弹窗被窗口压窄时回落单列 */
+.fanpai-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 16px;
+}
+
+@container (width < 460px) {
+  .fanpai-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .fanpai-price {
@@ -406,6 +432,10 @@ function submit() {
   gap: 8px;
   padding: fluid(10px, 12px) fluid(14px, 18px) fluid(12px, 16px);
   border-top: 1px solid var(--el-border-color-extra-light);
+
+  :deep(.el-button) {
+    font-size: 13px;
+  }
 }
 
 .fanpai-state {

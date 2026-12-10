@@ -339,6 +339,7 @@ watch(
                 v-if="item.imageUrl"
                 class="date-image"
                 from="date"
+                :owner-name="roomName"
                 :src="item.imageUrl"
                 :image-width="item.imageWidth"
                 :image-height="item.imageHeight"
@@ -373,18 +374,20 @@ watch(
 </template>
 
 <style scoped lang="scss">
-/* 卡片主题青与关闭钮沿用精华弹层口径 */
-.date-card {
-  --accent: var(--color-rooms);
-  --detail-close-bg: color-mix(in srgb, var(--el-text-color-primary) 8%, transparent);
-  --detail-close-ink: var(--el-text-color-secondary);
-}
+@use './room-dialog-shared' as shared;
 
-.date-hint {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--el-text-color-placeholder);
-}
+/* 消息列表配方与精华弹层共用（room-dialog-shared）：本弹层头像 30px、正文字号小一档，
+   行距更紧，空态图标走房间青 */
+@include shared.room-message-list(
+  $prefix: date,
+  $avatar-size: 30px,
+  $font-size: var(--msg-font-sm),
+  $meta-margin: 3px,
+  $item-pad: 10px,
+  $owner-height: 17px,
+  $fallback-font-size: 12px,
+  $empty-icon-color: color-mix(in srgb, var(--color-rooms) 62%, var(--el-text-color-secondary))
+);
 
 /* 日期条：选择器在左，口径与条数靠右，固定在标题头与列表之间 */
 .date-bar {
@@ -399,7 +402,7 @@ watch(
 .date-range,
 .date-scope,
 .date-count {
-  font-size: 11px;
+  font-size: var(--msg-font-xs);
   color: var(--el-text-color-placeholder);
 }
 
@@ -412,7 +415,7 @@ watch(
   flex: none;
   padding: 1px 5px;
   border-radius: var(--radius-xs);
-  font-size: 10px;
+  font-size: var(--msg-font-2xs);
   color: color-mix(in srgb, var(--color-rooms) 72%, #000);
   background: color-mix(in srgb, var(--color-rooms) 12%, transparent);
 }
@@ -429,7 +432,7 @@ watch(
   align-items: center;
   gap: 8px;
   padding: 7px 16px;
-  font-size: 11px;
+  font-size: var(--msg-font-xs);
   color: color-mix(in srgb, var(--color-rooms) 72%, #000);
   background: color-mix(in srgb, var(--color-rooms) 10%, transparent);
 
@@ -444,105 +447,20 @@ watch(
   padding: 4px 10px 12px;
 }
 
-.date-item {
-  display: flex;
-  gap: 10px;
-  padding: 10px;
-  border-radius: var(--radius-md);
-  transition: background-color 0.18s ease;
-
-  &:hover {
-    background: color-mix(in srgb, var(--color-rooms) 6%, transparent);
-  }
-
-  & + .date-item {
-    border-top: 1px solid var(--el-border-color-extra-light);
-  }
-}
-
-.date-avatar {
-  flex: none;
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  object-fit: cover;
-  background: var(--el-fill-color-light);
-  box-shadow: 0 0 0 1px var(--el-border-color-extra-light);
-}
-
-.date-avatar--fallback {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  font-weight: 600;
-  color: #fff;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--color-rooms) 72%, #fff), var(--color-rooms));
-}
-
-.date-body {
-  flex: 1;
-  min-width: 0;
-}
-
-.date-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 3px;
-}
-
-.date-nick {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-
-  &.is-member {
-    color: color-mix(in srgb, var(--color-rooms) 78%, #000);
-  }
-}
-
-.date-owner {
-  flex: none;
-  height: 17px;
-  padding: 0 5px;
-  border-radius: var(--radius-xs);
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 17px;
-  color: color-mix(in srgb, var(--color-rooms) 72%, #000);
-  background: color-mix(in srgb, var(--color-rooms) 12%, transparent);
-}
-
-.date-time {
-  margin-left: auto;
-  font-size: 11px;
+/* 占位正文（无文本消息）比正常正文浅一档 */
+.date-text.is-placeholder {
   color: var(--el-text-color-placeholder);
-  font-variant-numeric: tabular-nums;
 }
 
 .date-quote {
   margin: 0 0 4px;
   padding: 4px 7px;
   border-radius: var(--radius-sm);
-  font-size: 11px;
+  font-size: var(--msg-font-xs);
   line-height: 1.5;
   color: var(--el-text-color-secondary);
   background: var(--el-fill-color-light);
   word-break: break-word;
-}
-
-.date-text {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.65;
-  color: var(--el-text-color-regular);
-  white-space: pre-wrap;
-  word-break: break-word;
-
-  &.is-placeholder {
-    color: var(--el-text-color-placeholder);
-  }
 }
 
 .date-image {
@@ -556,44 +474,11 @@ watch(
   cursor: zoom-in;
 }
 
-.date-empty {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 24px;
-  text-align: center;
-  color: var(--el-text-color-secondary);
-
-  .el-icon {
-    color: color-mix(in srgb, var(--color-rooms) 62%, var(--el-text-color-secondary));
-  }
-
-  p {
-    margin: 0;
-    font-size: 13px;
-  }
-}
-
-/* 次级提示行特异度要压过上面的 p */
-.date-empty .date-empty-hint {
-  font-size: 11px;
-  line-height: 1.6;
-  color: var(--el-text-color-placeholder);
-}
-
 /* 上翻入口随消息流一起滚：滚到顶部才看得见，不占固定栏 */
 .date-more {
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 6px 0 10px;
-}
-
-.date-end {
-  font-size: 12px;
-  color: var(--el-text-color-placeholder);
 }
 </style>

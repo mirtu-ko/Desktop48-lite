@@ -24,6 +24,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "ffmpegDirectory",
     "danmakuPlacement",
     "floatTopmost",
+    "messageFontSize",
 ];
 
 /// 团体别名：19（明星殿堂）归到 SNH48(10)。见 Electron `domain/member-tree.ts`。
@@ -853,6 +854,7 @@ fn config_default(key: &str) -> Option<&'static str> {
         "ffmpegDirectory" => Some(""),
         "danmakuPlacement" => Some("video"),
         "floatTopmost" => Some("playing"),
+        "messageFontSize" => Some("normal"),
         _ => None,
     }
 }
@@ -861,6 +863,7 @@ fn config_enum(key: &str) -> Option<&'static [&'static str]> {
     match key {
         "danmakuPlacement" => Some(&["video", "left"]),
         "floatTopmost" => Some(&["always", "playing", "never"]),
+        "messageFontSize" => Some(&["compact", "normal", "large"]),
         _ => None,
     }
 }

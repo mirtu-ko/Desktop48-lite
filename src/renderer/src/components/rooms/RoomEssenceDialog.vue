@@ -16,6 +16,8 @@ const props = defineProps<{
   loading: boolean
   /** 翻页到底：true 时底部按钮换成「没有更多了」 */
   exhausted: boolean
+  /** 房主名，仅用于图片预览/下载埋点 */
+  roomName?: string
 }>()
 
 const emit = defineEmits<{
@@ -105,6 +107,7 @@ const essenceImageMetas = computed(() =>
                 v-if="item.imageUrl"
                 class="essence-image"
                 from="essence"
+                :owner-name="props.roomName ?? ''"
                 :src="item.imageUrl"
                 :image-width="item.imageWidth"
                 :image-height="item.imageHeight"
@@ -151,114 +154,25 @@ const essenceImageMetas = computed(() =>
 </template>
 
 <style scoped lang="scss">
-/* 关闭钮落在浅色标题头上：按专辑卡的口径给深色图标（几何与悬停态在全局）。
- * 卡片投影跟房间主题青走（--accent），与页面语义色一致 */
-.essence-card {
-  --accent: var(--color-rooms);
-  --detail-close-bg: color-mix(in srgb, var(--el-text-color-primary) 8%, transparent);
-  --detail-close-ink: var(--el-text-color-secondary);
-}
+@use './room-dialog-shared' as shared;
 
-/* 标题头右侧提示：左推靠关闭钮，与曲目卡的「↑ ↓ 切换专辑」同一位置 */
-.essence-hint {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--el-text-color-placeholder);
-}
+/* 消息列表配方与按日期弹层共用（room-dialog-shared）：本弹层头像 36px、正文字号基准档，
+   空态图标走关注金，行距比日期弹层略松 */
+@include shared.room-message-list(
+  $prefix: essence,
+  $avatar-size: 36px,
+  $font-size: var(--msg-font),
+  $meta-margin: 4px,
+  $item-pad: 12px 10px,
+  $owner-height: 18px,
+  $fallback-font-size: 13px,
+  $empty-icon-color: color-mix(in srgb, var(--color-follow) 62%, var(--el-text-color-secondary))
+);
 
 /* 列表自持滚动，撑满标题头与底部翻页条之间的空间 */
 .essence-list {
   flex: 1;
   padding: 6px 10px 14px;
-}
-
-.essence-item {
-  display: flex;
-  gap: 10px;
-  padding: 12px 10px;
-  border-radius: var(--radius-md);
-  transition: background-color 0.18s ease;
-
-  &:hover {
-    background: color-mix(in srgb, var(--color-rooms) 6%, transparent);
-  }
-
-  & + .essence-item {
-    border-top: 1px solid var(--el-border-color-extra-light);
-  }
-}
-
-.essence-avatar {
-  flex: none;
-  width: 36px;
-  height: 36px;
-  border-radius: 50%;
-  object-fit: cover;
-  background: var(--el-fill-color-light);
-  box-shadow: 0 0 0 1px var(--el-border-color-extra-light);
-}
-
-/* 头像兜底：房间主题青渐变圆 */
-.essence-avatar--fallback {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-  font-size: 13px;
-  font-weight: 600;
-  color: #fff;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--color-rooms) 72%, #fff), var(--color-rooms));
-}
-
-.essence-body {
-  flex: 1;
-  min-width: 0;
-}
-
-.essence-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 4px;
-}
-
-.essence-nick {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-
-  &.is-member {
-    color: color-mix(in srgb, var(--color-rooms) 78%, #000);
-  }
-}
-
-/* 房主标：与消息流的「房主」小标同义，靠房间青区分 */
-.essence-owner {
-  flex: none;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: var(--radius-xs);
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 18px;
-  color: color-mix(in srgb, var(--color-rooms) 72%, #000);
-  background: color-mix(in srgb, var(--color-rooms) 12%, transparent);
-}
-
-.essence-time {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--el-text-color-placeholder);
-  font-variant-numeric: tabular-nums;
-}
-
-.essence-text {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.65;
-  color: var(--el-text-color-regular);
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 /* 图片可点开全屏预览（PreviewImage 内置 viewer），与消息流一样给 zoom-in 光标 */
@@ -281,39 +195,5 @@ const essenceImageMetas = computed(() =>
   justify-content: center;
   padding: 10px;
   border-top: 1px solid var(--el-border-color-extra-light);
-}
-
-.essence-end {
-  font-size: 12px;
-  color: var(--el-text-color-placeholder);
-}
-
-/* 空态：占满标题头以下的整块区域，与消息区的空态同一套语言 */
-.essence-empty {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 24px;
-  text-align: center;
-  color: var(--el-text-color-secondary);
-
-  .el-icon {
-    color: color-mix(in srgb, var(--color-follow) 62%, var(--el-text-color-secondary));
-  }
-
-  p {
-    margin: 0;
-    font-size: 13px;
-  }
-}
-
-/* 次级提示行：与 Rooms 页三处空态 hint 同规格（11px），压过本块 p 的 13px */
-.essence-empty .essence-empty-hint {
-  font-size: 11px;
-  line-height: 1.6;
-  color: var(--el-text-color-placeholder);
 }
 </style>
