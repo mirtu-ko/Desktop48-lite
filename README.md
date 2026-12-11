@@ -73,7 +73,7 @@ src-tauri/src/
 
 Rust 模块按域划分：`net`（出口闸门）、`identity`、`database` / `db_slot`、`migrate`、
 `pocket`（账号与凭证）、`media` / `tasks`（转流与任务）、
-`hls`（回放下载：m3u8 解析 / TS 解封装 / AVC+AAC / MP4 封装，纯 Rust 实现）、
+`hls`（回放下载：m3u8 解析 / TS 解封装 / AVC+AAC / MP4 封装 + faststart 重排，纯 Rust 实现）、
 `rtmp`（直播拉流与录制：握手 / play / FLV tag 封装，纯 Rust 实现）、
 `nim*` / `danmaku` / `room*` / `unread`（弹幕与房间）、`bilibili*`、`float_window` /
 `float_chrome` / `window_geometry` / `windows`（窗口）、`platform`（平台差异唯一出口）、

@@ -243,6 +243,8 @@ where
     // 一片都没写成就没什么可保留的：按取消报错（不留空文件）
     let mux = writer.ok_or_else(|| "下载已取消".to_string())?;
     let summary = mux.finish()?;
+    // moov 在文件尾时网页/手机播放要先把索引拖下来才能开播：先重排成 faststart 布局
+    mp4::faststart(&part).map_err(|err| format!("整理 MP4 索引失败: {err}"))?;
     // 换名之前旧文件一直保持可用（同盘 rename 是原子的）
     if output.exists() {
         std::fs::remove_file(output).map_err(|err| format!("替换旧文件失败: {err}"))?;

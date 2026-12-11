@@ -4,10 +4,13 @@
 //! 每个采样自成一个 chunk（`stsc` 只需一条记录），代价是 `stco` 逐条记录偏移 ——
 //! 换来的是「按 DTS 顺序写、音视频天然交错」，不用再做二次排序。
 //!
-//! `moov` 写在文件尾：本地播放器（mpv / VLC / 系统播放器）都支持，`+faststart` 需要
-//! 额外搬一次数据，等真有需求再加（见 `docs/rust-native-feasibility.md` 的进度记录）。
+//! 写完时 `moov` 在文件尾（`ftyp` + `mdat` + `moov`），方便一遍流式写；收尾可再调用
+//! [`faststart`] 把它搬到 `ftyp` 之后（等价于 `-movflags +faststart`），这样网页播放器
+//! 与部分手机播放器不用先拖到文件末尾才能读出索引。
 
-use std::io::{self, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 const MOVIE_TIMESCALE: u32 = 1000;
 const VIDEO_TIMESCALE: u32 = 90_000;
@@ -221,6 +224,212 @@ impl<W: Write + Seek> Mp4Writer<W> {
         };
         Ok((self.writer, summary))
     }
+}
+
+/// 把 `moov` 从文件尾搬到 `ftyp` 之后（等价于 `-movflags +faststart`）。
+///
+/// 顶层盒子从 `ftyp | mdat | moov` 变成 `ftyp | moov | mdat`：`mdat` 里的采样数据
+/// 整体后移 `moov` 的长度，`stco` / `co64` 里的每个偏移同步加上同样的值。这样
+/// 播放器只读文件开头就能开始播放（HTTP 边下边播、部分手机播放器的前提）。
+///
+/// - 已经是前置布局时什么都不做（幂等），可以在取消路径上放心复用；
+/// - 先写到同目录的 `<文件名>.faststart` 再原子替换，失败不留半成品；
+/// - 采样数据一次只搬一个缓冲区，内存占用与文件大小无关。
+pub fn faststart(path: &Path) -> io::Result<()> {
+    let mut source = File::open(path)?;
+    let layout = Layout::scan(&mut source)?;
+    if layout.moov_start < layout.mdat_start {
+        return Ok(());
+    }
+
+    let moov_len = layout.moov_end - layout.moov_start;
+    let moov_len_usize = usize::try_from(moov_len).map_err(|_| invalid("moov 盒子过大"))?;
+    let mut moov = vec![0_u8; moov_len_usize];
+    source.seek(SeekFrom::Start(layout.moov_start))?;
+    source.read_exact(&mut moov)?;
+    shift_chunk_offsets(&mut moov, moov_len)?;
+
+    let temp = path.with_file_name(format!(
+        "{}.faststart",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ));
+    let result = (|| {
+        let mut out = File::create(&temp)?;
+        // ftyp 原样保留，接着是 moov，最后才是 mdat 与 moov 之后可能存在的尾巴
+        copy_range(&mut source, &mut out, 0, layout.ftyp_end)?;
+        out.write_all(&moov)?;
+        copy_range(&mut source, &mut out, layout.ftyp_end, layout.moov_start)?;
+        copy_range(&mut source, &mut out, layout.moov_end, layout.file_len)?;
+        out.flush()?;
+        out.sync_all()?;
+        Ok(())
+    })();
+    // Windows 下需先释放源文件句柄再覆盖重命名；rename 失败时也要清理临时文件
+    drop(source);
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// 顶层盒子布局（只认 `faststart` 关心的三个）。
+struct Layout {
+    ftyp_end: u64,
+    mdat_start: u64,
+    moov_start: u64,
+    moov_end: u64,
+    file_len: u64,
+}
+
+impl Layout {
+    fn scan(file: &mut File) -> io::Result<Self> {
+        let file_len = file.metadata()?.len();
+        let (mut ftyp_end, mut mdat_start, mut moov) = (None, None, None);
+        let mut pos = 0_u64;
+        while pos + 8 <= file_len {
+            let (header, size, kind) = read_box_header(file, pos, file_len)?;
+            if size < header || size > file_len - pos {
+                return Err(invalid("MP4 盒子结构损坏"));
+            }
+            match &kind {
+                b"ftyp" => ftyp_end = Some(pos + size),
+                b"mdat" => mdat_start = Some(pos),
+                b"moov" => moov = Some((pos, pos + size)),
+                _ => {}
+            }
+            pos += size;
+        }
+        let ftyp_end = ftyp_end.ok_or_else(|| invalid("MP4 缺少 ftyp"))?;
+        let mdat_start = mdat_start.ok_or_else(|| invalid("MP4 缺少 mdat"))?;
+        let (moov_start, moov_end) = moov.ok_or_else(|| invalid("MP4 缺少 moov"))?;
+        Ok(Self {
+            ftyp_end,
+            mdat_start,
+            moov_start,
+            moov_end,
+            file_len,
+        })
+    }
+}
+
+/// 读一个盒子的头：返回（头长度, 盒子总长度, 盒子类型）。
+fn read_box_header(file: &mut File, pos: u64, file_len: u64) -> io::Result<(u64, u64, [u8; 4])> {
+    let mut head = [0_u8; 16];
+    file.seek(SeekFrom::Start(pos))?;
+    file.read_exact(&mut head[..8])?;
+    let mut kind = [0_u8; 4];
+    kind.copy_from_slice(&head[4..8]);
+    let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+    Ok(match size32 {
+        // 0 = 延伸到文件尾
+        0 => (8, file_len - pos, kind),
+        // 1 = 后跟 64 位 largesize
+        1 => {
+            file.read_exact(&mut head[8..16])?;
+            (
+                16,
+                u64::from_be_bytes(head[8..16].try_into().expect("8 字节")),
+                kind,
+            )
+        }
+        _ => (8, size32 as u64, kind),
+    })
+}
+
+fn copy_range(src: &mut File, dst: &mut File, start: u64, end: u64) -> io::Result<()> {
+    if end <= start {
+        return Ok(());
+    }
+    src.seek(SeekFrom::Start(start))?;
+    let mut limited = (&mut *src).take(end - start);
+    io::copy(&mut limited, dst)?;
+    Ok(())
+}
+
+/// 把 `stco` / `co64` 里的每个 chunk 偏移整体加上 `delta`。
+fn shift_chunk_offsets(buf: &mut [u8], delta: u64) -> io::Result<()> {
+    let mut pos = 0_usize;
+    while pos + 8 <= buf.len() {
+        let size32 = u32::from_be_bytes(buf[pos..pos + 4].try_into().expect("4 字节"));
+        let kind: [u8; 4] = buf[pos + 4..pos + 8].try_into().expect("4 字节");
+        let (header, size) = match size32 {
+            0 => (8_usize, buf.len() - pos),
+            1 => {
+                if pos + 16 > buf.len() {
+                    return Err(invalid("MP4 盒子结构损坏"));
+                }
+                let large = u64::from_be_bytes(buf[pos + 8..pos + 16].try_into().expect("8 字节"));
+                let large = usize::try_from(large).map_err(|_| invalid("MP4 盒子结构损坏"))?;
+                (16, large)
+            }
+            _ => (8, size32 as usize),
+        };
+        if size < header || size > buf.len() - pos {
+            return Err(invalid("MP4 盒子结构损坏"));
+        }
+        let body = pos + header..pos + size;
+        match &kind {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                shift_chunk_offsets(&mut buf[body], delta)?;
+            }
+            b"stco" => {
+                // full box: version+flags(4) + count(4) + 每条 4 字节
+                let count = read_count(buf, &body, 4)?;
+                for index in 0..count {
+                    let at = body.start + 8 + index * 4;
+                    let old = u32::from_be_bytes(buf[at..at + 4].try_into().expect("4 字节"));
+                    let new = u64::from(old) + delta;
+                    let new = u32::try_from(new).map_err(|_| {
+                        invalid("文件增长到 4GB 以上，stco 装不下偏移（应由 co64 承载）")
+                    })?;
+                    buf[at..at + 4].copy_from_slice(&new.to_be_bytes());
+                }
+            }
+            b"co64" => {
+                let count = read_count(buf, &body, 8)?;
+                for index in 0..count {
+                    let at = body.start + 8 + index * 8;
+                    let old = u64::from_be_bytes(buf[at..at + 8].try_into().expect("8 字节"));
+                    let new = old
+                        .checked_add(delta)
+                        .ok_or_else(|| invalid("co64 偏移溢出"))?;
+                    buf[at..at + 8].copy_from_slice(&new.to_be_bytes());
+                }
+            }
+            _ => {}
+        }
+        pos += size;
+    }
+    Ok(())
+}
+
+fn read_count(buf: &[u8], body: &std::ops::Range<usize>, entry_bytes: usize) -> io::Result<usize> {
+    if body.start + 8 > body.end {
+        return Err(invalid("MP4 盒子结构损坏"));
+    }
+    let count = u32::from_be_bytes(
+        buf[body.start + 4..body.start + 8]
+            .try_into()
+            .expect("4 字节"),
+    ) as usize;
+    let entries_len = count
+        .checked_mul(entry_bytes)
+        .ok_or_else(|| invalid("MP4 盒子结构损坏"))?;
+    if entries_len > body.end - (body.start + 8) {
+        return Err(invalid("MP4 盒子结构损坏"));
+    }
+    Ok(count)
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn build_ftyp() -> Vec<u8> {
@@ -616,6 +825,7 @@ fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::path::PathBuf;
 
     fn tiny_video() -> VideoTrackInit {
         VideoTrackInit {
@@ -788,5 +998,170 @@ mod tests {
         // 首帧虽不是关键帧，也补进同步样本表（部分播放器要求首条为 1）
         assert_eq!(&stss[16..20], &1_u32.to_be_bytes());
         assert_eq!(&stss[20..24], &2_u32.to_be_bytes());
+    }
+
+    /// 把 `data` 的顶层盒子名字按出现顺序列出来。
+    fn top_level_boxes(data: &[u8]) -> Vec<[u8; 4]> {
+        let mut names = Vec::new();
+        let mut index = 0_usize;
+        while index + 8 <= data.len() {
+            let size = u32::from_be_bytes(data[index..index + 4].try_into().expect("4 字节"));
+            let (header, size) = if size == 1 {
+                let large = u64::from_be_bytes(data[index + 8..index + 16].try_into().expect("8"));
+                (16_usize, large as usize)
+            } else {
+                (8_usize, size as usize)
+            };
+            let name: [u8; 4] = data[index + 4..index + 8].try_into().expect("4 字节");
+            names.push(name);
+            index += size.max(header);
+        }
+        names
+    }
+
+    /// 顺着 `moov/trak/mdia/minf/stbl` 找到 `stco` 的偏移表。
+    fn chunk_offsets(data: &[u8]) -> Vec<u64> {
+        fn walk(buf: &[u8], out: &mut Vec<u64>) {
+            let mut index = 0_usize;
+            while index + 8 <= buf.len() {
+                let size32 = u32::from_be_bytes(buf[index..index + 4].try_into().expect("4"));
+                let (header, size) = match size32 {
+                    0 => (8_usize, buf.len() - index),
+                    1 => {
+                        let large =
+                            u64::from_be_bytes(buf[index + 8..index + 16].try_into().expect("8"));
+                        (16, large as usize)
+                    }
+                    _ => (8, size32 as usize),
+                };
+                if size < header || index + size > buf.len() {
+                    return;
+                }
+                let name: [u8; 4] = buf[index + 4..index + 8].try_into().expect("4");
+                let body = &buf[index + header..index + size];
+                match &name {
+                    b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => walk(body, out),
+                    b"stco" => {
+                        let count = u32::from_be_bytes(body[4..8].try_into().expect("4")) as usize;
+                        for entry in 0..count {
+                            let at = 8 + entry * 4;
+                            out.push(
+                                u32::from_be_bytes(body[at..at + 4].try_into().expect("4")) as u64
+                            );
+                        }
+                    }
+                    b"co64" => {
+                        let count = u32::from_be_bytes(body[4..8].try_into().expect("4")) as usize;
+                        for entry in 0..count {
+                            let at = 8 + entry * 8;
+                            out.push(u64::from_be_bytes(body[at..at + 8].try_into().expect("8")));
+                        }
+                    }
+                    _ => {}
+                }
+                index += size;
+            }
+        }
+        let mut offsets = Vec::new();
+        walk(data, &mut offsets);
+        offsets
+    }
+
+    fn write_sample_file(dir: &Path) -> PathBuf {
+        let path = dir.join("sample.mp4");
+        let file = std::fs::File::create(&path).expect("建文件");
+        let mut writer =
+            Mp4Writer::new(file, Some(tiny_video()), Some(tiny_audio())).expect("writer");
+        for index in 0..4_u32 {
+            // 每帧内容不同，便于验证偏移确实指到了正确的负载
+            let frame = vec![0xA0 | index as u8; 40 + index as usize];
+            writer
+                .push_video(index as i64 * 3000, index as i64 * 3000, true, &frame)
+                .expect("push");
+            let audio = vec![0xB0 | index as u8; 8];
+            writer
+                .push_audio(index as i64 * 1024, &audio)
+                .expect("push");
+        }
+        writer.finish().expect("finish");
+        path
+    }
+
+    #[test]
+    fn faststart_moves_moov_before_mdat_without_losing_payloads() {
+        let dir = std::env::temp_dir().join(format!("d48-faststart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let path = write_sample_file(&dir);
+        let before = std::fs::read(&path).expect("读文件");
+        let before_offsets = chunk_offsets(&before);
+        let moov_len = {
+            let layout = Layout::scan(&mut File::open(&path).expect("打开")).expect("解析");
+            layout.moov_end - layout.moov_start
+        };
+
+        faststart(&path).expect("重排");
+
+        let after = std::fs::read(&path).expect("读文件");
+        assert_eq!(
+            top_level_boxes(&after),
+            vec![*b"ftyp", *b"moov", *b"mdat"],
+            "重排后 moov 必须在 mdat 之前"
+        );
+        let after_offsets = chunk_offsets(&after);
+        assert_eq!(after_offsets.len(), before_offsets.len());
+        for (old, new) in before_offsets.iter().zip(&after_offsets) {
+            assert_eq!(
+                *new,
+                old + moov_len,
+                "每个 chunk 偏移都要整体后移 moov 长度"
+            );
+        }
+        // 偏移必须精确指向各自的采样数据：新偏移处的内容要与旧偏移处完全一致
+        for (old, new) in before_offsets.iter().zip(&after_offsets) {
+            let (old, new) = (*old as usize, *new as usize);
+            // 尾部采样很短，比较窗口要收在文件内
+            let window = 24.min(before.len() - old).min(after.len() - new);
+            assert!(window >= 8, "偏移 {new} 越界");
+            assert_eq!(
+                &before[old..old + window],
+                &after[new..new + window],
+                "偏移 {new} 处的采样内容与原来不一致"
+            );
+        }
+        // 采样内容各不相同，说明上面比的是真数据而不是一片空白
+        let distinct: std::collections::HashSet<u8> = after_offsets
+            .iter()
+            .map(|offset| after[*offset as usize])
+            .collect();
+        assert!(
+            distinct.len() >= 4,
+            "测试素材的采样内容太单一: {distinct:?}"
+        );
+        assert_eq!(after.len(), before.len(), "重排不该改变文件大小");
+
+        // 幂等：已经前置了就不再动
+        faststart(&path).expect("二次重排");
+        assert_eq!(std::fs::read(&path).expect("读文件"), after);
+
+        std::fs::remove_dir_all(&dir).expect("清理");
+    }
+
+    #[test]
+    fn faststart_rejects_malformed_boxes_without_panic() {
+        // stco 声称有 100 条偏移，但盒子体只有 4 字节（1 条）：必须返回 Err 而不是越界 panic
+        let mut bad_stco = full_box(b"stco", 0, 0, &100_u32.to_be_bytes());
+        assert!(shift_chunk_offsets(&mut bad_stco, 16).is_err());
+
+        // 64 位 largesize = u64::MAX：必须返回 Err 而不是加法溢出
+        let dir = std::env::temp_dir().join(format!("d48-badbox-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let path = dir.join("bad.mp4");
+        let mut data = Vec::new();
+        data.extend_from_slice(&1_u32.to_be_bytes());
+        data.extend_from_slice(b"ftyp");
+        data.extend_from_slice(&u64::MAX.to_be_bytes());
+        std::fs::write(&path, &data).expect("写文件");
+        assert!(Layout::scan(&mut File::open(&path).expect("打开")).is_err());
+        std::fs::remove_dir_all(&dir).expect("清理");
     }
 }

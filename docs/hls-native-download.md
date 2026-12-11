@@ -12,8 +12,10 @@ m3u8 解析 → TS 分片解复用 → H.264/AAC 提取 → MP4 封装。用户�
 显式拒绝并返回具体原因（没有外部 FFmpeg 兜底）：加密（`EXT-X-KEY` 非 NONE）、fMP4（`EXT-X-MAP`）、
 `EXT-X-BYTERANGE`、主列表（`EXT-X-STREAM-INF` / `EXT-X-MEDIA`）、未收尾的直播列表。
 
-不做的取舍：MP4 的 `moov` 写在文件尾（等价于 ffmpeg 不加 `-movflags +faststart`）。
-faststart 要把整段 mdat 再搬一次，收益（网络播放可以边下边播）与下载场景不符。
+`moov` 一开始写在文件尾（流式写最省事），收尾时由 `mp4::faststart` 搬到 `ftyp` 之后：
+`ftyp | moov | mdat`，等价于 ffmpeg 的 `-movflags +faststart`。这样网页播放器与部分手机播放器
+不用先拖到文件末尾读索引就能开播，也不影响本地播放（只是多一次整段数据搬运）。
+未做 faststart 的源仍能播，但通过 HTTP Range 边下边播时会卡到整个文件下完。
 
 ## 模块
 
@@ -24,7 +26,7 @@ faststart 要把整段 mdat 再搬一次，收益（网络播放可以边下边�
 | `hls/ts.rs` | PAT/PMT/PES 解复用 → 按帧的 H.264（4 字节长度前缀）与裸 AAC，带 PTS/DTS |
 | `hls/avc.rs` | Annex-B 切分、AUD 分帧、SPS 尺寸解析、`avcC` 构造 |
 | `hls/audio.rs` | ADTS 帧切分、`AudioSpecificConfig` 构造 |
-| `hls/mp4.rs` | MP4 写入器：`ftyp` + 64 位 `mdat` + 收尾写 `moov`，每帧一个 chunk |
+| `hls/mp4.rs` | MP4 写入器：`ftyp` + 64 位 `mdat` + 收尾写 `moov`，每帧一个 chunk；`faststart()` 把 `moov` 前置 |
 
 网络出口复用 `net` 的闸门：`net::fetch_bytes_with_timeout`（白名单 + 限速 + 大小上限），
 **不做 UTF-8 转换**——旧的 `net::request` 是 `String`，会把 TS 二进制毁掉。
@@ -52,6 +54,12 @@ faststart 要把整段 mdat 再搬一次，收益（网络播放可以边下边�
   产物是能播的半截 MP4（时长 = 已下载部分），`Outcome.cancelled = true`；
   一片都没写完时不留空文件。渲染层据 `Error{cancelled: true, filePath}` 显示
   灰色「已取消」但仍给「打开文件夹」。
+- 收尾顺序：`mux.finish()`（写 moov）→ `mp4::faststart(&part)`（`moov` 前置）→ `rename`。
+  faststart 是幂等的（已经前置就直接返回），取消路径也走同一条收尾逻辑，所以半截文件同样能边下边播；
+  它先写 `<文件名>.faststart` 再原子替换，不会出现半个索引（`faststart` 自身失败会清理 `.faststart`，
+  随后下载外层的 `PartialFile` 也会清理 `.part`，不留半成品）。
+  采样偏移（`stco`，超过 4GB 用 `co64`）统一加 `moov` 的长度；`stco` 装不下时（>4GB 且原本用 stco）
+  明确报「应由 co64 承载」而不是写坏索引。
 - 落盘：先写同目录的 `<文件名>.part`，全部成功才 `rename` 覆盖正式文件。失败只清 `.part`，
   正式路径上的旧产物在整个过程里都不动（以前是「先 `File::create` 截断 → 出错再删」，
   一次失败的重新下载会连旧文件一起吃掉）。启动任务时同名的旧 `.part` 直接被截断复用；
