@@ -9,7 +9,7 @@
 use serde_json::{Value, json};
 
 use super::super::{BridgeContext, arg, caller_label, to_value};
-use crate::{ffmpeg, identity};
+use crate::identity;
 
 pub(crate) async fn dispatch(
     ctx: &BridgeContext,
@@ -33,10 +33,7 @@ pub(crate) async fn dispatch(
         "createLiveStream" => {
             let rtmp_url: String = arg(args, 0)?;
             let live_id: String = arg(args, 1)?;
-            let directory = ctx.db.with(ffmpeg::ffmpeg_dir);
-            let binary = ffmpeg::resolve(&directory)
-                .map_err(|reason| format!("{reason}，请在「设置」中下载或重新选择 FFmpeg 目录"))?;
-            to_value(&ctx.media.create_session(&live_id, &rtmp_url, binary)?)
+            to_value(&ctx.media.create_session(&live_id, &rtmp_url)?)
         }
         "preventSleep" => {
             // 租约按窗口归属，销毁 / 重载时由 Rust 整窗回收。

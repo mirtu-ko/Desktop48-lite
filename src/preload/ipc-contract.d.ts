@@ -13,9 +13,6 @@ import type { MemberFlag, MemberFlagKind } from '@common/member-flags'
 import type { PocketClientProfileId } from '@common/pocket-client-profile'
 import type {
   AllMemberItem,
-  FfmpegProblem,
-  FfmpegSource,
-  FfmpegStatus,
   MemberDataContent,
   NetDiagnoseItem,
   OfficialInfoItem,
@@ -103,20 +100,6 @@ export interface AllMembersPayload {
    * 不在 starInfo 里。房间左列按 userId 反查官方频道（用户可能关注官方号）时用它取名与头像。
    */
   officials?: OfficialInfoItem[]
-}
-
-// ===== FFmpeg 下载 =====
-
-/**
- * ffmpegDownloadProgress 事件载荷（对端：main/ffmpeg/ffmpeg-download.ts）。
- * 定义在契约文件而非主进程模块：避免 web 类型程序经此引用拉入主进程文件
- * （主进程的 process 用法与 env.d.ts 的渲染层轻量 process 声明冲突）
- */
-export interface FfmpegDownloadProgress {
-  /** 已接收（gzip 压缩）字节数 */
-  received: number
-  /** 总字节数；服务器未返回 Content-Length 时为 0（渲染端退化为按 MB 展示） */
-  total: number
 }
 
 // ===== 房间相册批量下载 =====
@@ -582,8 +565,6 @@ export type TaskChannelPrefix = 'downloadTask' | 'recordTask'
 
 // 类型随契约一起暴露：preload 的事件订阅签名与渲染端 stores/tasks.ts 都要用它
 export type { TaskSnapshot }
-// FFmpeg 环境状态与原因枚举随契约暴露：渲染层的启动门禁/设置页/下载前校验共用同一判定结果
-export type { FfmpegProblem, FfmpegSource, FfmpegStatus }
 
 interface StaticIpcInvokeMap {
   netRequest: InvokeSpec<[options: NetRequestOptions], NetResponse>
@@ -618,9 +599,6 @@ interface StaticIpcInvokeMap {
   saveImageFile: InvokeSpec<[dataUrl: string, suggestedName: string], string | null>
   /** 打开一次目录选择器，随后把相册图片逐张写入所选目录（对端：main/pocket48/room-album-download.ts） */
   roomAlbumDownload: InvokeSpec<[sources: RoomAlbumDownloadSource[], filterSmall: boolean], RoomAlbumDownloadResult>
-  /** FFmpeg 环境状态：省略 dir 时校验当前生效配置，传入时校验指定目录（选择/下载后的即时校验） */
-  getFfmpegStatus: InvokeSpec<[dir?: string], FfmpegStatus>
-  downloadFfmpeg: InvokeSpec<[], string>
   createLiveStream: InvokeSpec<[rtmpUrl: string, liveId: string], LiveStreamSession>
   stopLiveStream: InvokeSpec<[liveId: string], void>
   /** 返回 false 表示握手失败（房间号取不到 / WBI 被拒 / 网络异常），渲染层据此提示一次 */
@@ -800,7 +778,14 @@ type TaskEventMap = {
 } & {
   [K in TaskChannelPrefix as `${K}End`]: [liveId: string, filePath: string]
 } & {
-  [K in TaskChannelPrefix as `${K}Error`]: [liveId: string, error: string]
+  /**
+   * 任务失败 / 被取消。`cancelled` 为 true 表示用户在界面上点了「结束」：
+   * 渲染层据此显示灰色「已取消」而不是红色「失败」，两者都终止任务但语义不同。
+   *
+   * `filePath` 是取消后仍然有效的产物（下载中途停止会把已下部分收尾成可播放的 MP4，
+   * 录制停止也会保留已录到的部分）；没有可用文件时为空串。
+   */
+  [K in TaskChannelPrefix as `${K}Error`]: [liveId: string, error: string, cancelled: boolean, filePath: string]
 } & {
   /**
    * 任务已在主进程登记。任务状态由主进程注册表统一持有、每个窗口各存一份镜像，
@@ -816,7 +801,6 @@ type TaskEventMap = {
 }
 
 export type IpcEventMap = {
-  ffmpegDownloadProgress: [progress: FfmpegDownloadProgress]
   /** 相册批量下载逐张进度，仅回推发起窗口 */
   roomAlbumDownloadProgress: [progress: RoomAlbumDownloadProgress]
   windowOnMaximizeChange: [isMaximized: boolean]
@@ -846,9 +830,9 @@ export type IpcEventArgs<Channel extends IpcEventChannel> = IpcEventMap[Channel]
 
 // ===== 主进程 API 契约 =====
 
-/** 事件通道与渲染层订阅 API 同源推导；ffmpeg 进度因方法名带 on 前缀单独声明。 */
+/** 事件通道与渲染层订阅 API 同源推导。 */
 type IpcEventSubscriptionApi = {
-  [Channel in Exclude<IpcEventChannel, 'ffmpegDownloadProgress'>]: (
+  [Channel in IpcEventChannel]: (
     callback: (...args: IpcEventArgs<Channel>) => void,
   ) => () => void
 }
@@ -859,7 +843,6 @@ export type mainAPI = Omit<IpcInvokeApi, 'getConfig' | 'setConfig'> & IpcEventSu
   setConfig: <K extends ConfigKey>(key: K, value: AppConfig[K]) => Promise<void>
 
   // ===== 非 invoke / 非标准命名的渲染层 API =====
-  onFfmpegDownloadProgress: (callback: (progress: FfmpegDownloadProgress) => void) => () => void
   downloadTaskStop: (liveId: string) => void
   recordTaskStop: (liveId: string) => void
 }

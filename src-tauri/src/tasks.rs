@@ -1,32 +1,33 @@
-//! 下载 / 录制任务：两组共用一套机制，差别只在 ffmpeg 输出参数
-//! （`downloadTask` HLS TS → MP4，`recordTask` RTMP / HTTP → FLV）。
+//! 下载 / 录制任务：两组共用一套机制，差别只在产物与执行方式
+//! （`downloadTask` HLS TS → MP4，`recordTask` RTMP → FLV），均由内置实现完成，不依赖外部 FFmpeg。
 //!
-//! 约束：`url` 必须过 `is_allowed_stream_url`（它直接进 ffmpeg `-i`）；`filename` 必须是纯文件名；
-//! 文件冲突时只有同一任务重启可覆盖；同一 `liveId` 的上一进程退出后才能重启；
-//! 状态事件广播给全部窗口；退出先写 `q` 让 ffmpeg 收尾，超时强杀。
+//! 约束：`url` 必须过 `is_allowed_stream_url`；`filename` 必须是纯文件名；
+//! 文件冲突时只有同一任务重启可覆盖；同一 `liveId` 的上一任务退出后才能重启；
+//! 状态事件广播给全部窗口；停止时通过原子取消标记通知拉流/下载收尾。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::app_log::log_line;
+use crate::net::NetGate;
 
 /// 并发上限：达到即拒绝新任务（错误经 IPC 抛回渲染层，由 `use-tasks` 用消息提示）
 pub const MAX_CONCURRENT_TASKS: usize = 5;
-/// 优雅退出超时：写 `q` 后这么久还没退就强杀（网络栈 hang 时 ffmpeg 可能永不收尾）
-const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-/// 强杀请求的标记键（与进程句柄分开存，避免复制 Child 所有权）
+/// 强杀 / 取消请求的标记键
 type KillFlag = Arc<std::sync::atomic::AtomicBool>;
-/// 进度行：`time=00:00:12.34`
-const TIME_MARKER: &str = "time=";
+/// 录制读超时：上游停推时拉流得自己收尾
+const RECORD_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// 录制进度上报间隔
+const RECORD_PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+/// 录制写盘缓冲：一路 3Mbps 直播，256KB 约 0.6s 的数据
+const RECORD_BUFFER_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -38,7 +39,7 @@ pub struct TaskSnapshot {
     pub filename: String,
     pub file_path: String,
     pub save_directory: String,
-    /// `running` / `finish` / `error`
+    /// `running` / `finish` / `cancelled` / `error`
     pub status: String,
     pub started_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,14 +63,21 @@ pub enum TaskEvent {
         live_id: String,
         file_path: String,
     },
+    /// 任务失败结束。`cancelled` 区分「用户主动停止」与「真出错」：
+    /// 两者都终止任务，但渲染层要给出不同状态（灰色「已取消」/ 红色「失败 + 原因」）。
     Error {
         prefix: &'static str,
         live_id: String,
         message: String,
+        /// true = 用户主动点了停止（渲染层显示「已取消」，不当作故障）
+        cancelled: bool,
+        /// 取消后仍然有效的产物（下载中途停止会把已下部分收尾成可播放的 MP4）；
+        /// 没有可用文件时为空串
+        file_path: String,
     },
 }
 
-/// 任务类型：决定 ffmpeg 输出参数与通道名前缀。
+/// 任务类型：决定执行器（HLS 下载 / RTMP 录制）与通道名前缀。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskKind {
     Download,
@@ -92,30 +100,13 @@ impl TaskKind {
             TaskKind::Record => "recordTask",
         }
     }
-
-    fn ffmpeg_args(self) -> Vec<&'static str> {
-        match self {
-            // HLS TS 里的 AAC 是 ADTS 格式，MP4 容器需要 ASC，必须转封装；
-            // faststart 把 moov atom 移到文件头，播放器可立即打开
-            TaskKind::Download => vec!["-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"],
-            // RTMP / HTTP 流封装为 FLV
-            TaskKind::Record => vec!["-f", "flv"],
-        }
-    }
 }
 
 /// 单个运行中的任务。
 struct RunningTask {
-    /// 优雅退出用：写 `q` 到 stdin。`None` 有两种含义，靠 `stop_requested` 区分：
-    /// 任务还在启动（占位中）或已下发过停止请求。
-    stdin: Option<tokio::process::ChildStdin>,
-    /// 超时未退时由看门狗置位，等退出循环里的 wait 超时后强杀
+    /// 置位后由拉流 / 下载任务尽快收尾退出
     kill: KillFlag,
-    /// 是否已下发过停止请求。
-    ///
-    /// 重复请求要直接忽略：录制 / 下载任务的状态会镜像到每个窗口，
-    /// 两个窗口都可能点「停止」；第二次若再置强杀标记，
-    /// 会把还在写文件尾的 ffmpeg 直接砍掉（文件不完整）。
+    /// 是否已下发过停止请求（多窗口同时点停止时保持幂等）
     stop_requested: bool,
 }
 
@@ -128,11 +119,13 @@ fn task_key(kind: TaskKind, live_id: &str) -> String {
 pub struct TaskRuntime {
     /// 快照表：按 `(kind, liveId)` 存储，渲染层刷新后据此恢复列表，直到显式 Remove 才删
     snapshots: Arc<Mutex<HashMap<String, TaskSnapshot>>>,
-    /// 进程句柄（按 `(kind, liveId)` 存储，退出停止 / 优雅退出用）
+    /// 运行中的任务取消句柄（按 `(kind, liveId)` 存储）
     running: Arc<Mutex<HashMap<String, RunningTask>>>,
-    /// 全局并发计数（与快照表分离：finish 的卡片还在列表里但进程已退出）
+    /// 全局并发计数（与快照表分离：finish 的卡片还在列表里但任务已退出）
     active: Arc<AtomicUsize>,
     events: Arc<Mutex<Option<broadcast::Sender<TaskEvent>>>>,
+    /// 内置 HLS 下载要自己发 HTTP：复用应用统一的白名单客户端与限速闸门
+    gate: Arc<NetGate>,
 }
 
 fn now_millis() -> i64 {
@@ -143,13 +136,14 @@ fn now_millis() -> i64 {
 }
 
 impl TaskRuntime {
-    pub fn new() -> Self {
+    pub fn new(gate: Arc<NetGate>) -> Self {
         let (sender, _) = broadcast::channel(256);
         Self {
             snapshots: Arc::new(Mutex::new(HashMap::new())),
             running: Arc::new(Mutex::new(HashMap::new())),
             active: Arc::new(AtomicUsize::new(0)),
             events: Arc::new(Mutex::new(Some(sender))),
+            gate,
         }
     }
 
@@ -194,10 +188,10 @@ impl TaskRuntime {
         self.active.load(Ordering::Relaxed)
     }
 
-    /// 停止指定类型的任务：向 stdin 写 `q` 让 ffmpeg 自己收尾，超时强杀兜底。
+    /// 停止指定类型的任务：置取消标记，由内置任务自行收尾。
     pub async fn stop(&self, kind: TaskKind, live_id: &str) -> bool {
         let key = task_key(kind, live_id);
-        let (stdin, kill) = {
+        let kill = {
             let mut guard = match self.running.lock() {
                 Ok(guard) => guard,
                 Err(_) => return false,
@@ -209,31 +203,19 @@ impl TaskRuntime {
                         return true;
                     }
                     task.stop_requested = true;
-                    (task.stdin.take(), task.kill.clone())
+                    task.kill.clone()
                 }
                 None => return false,
             }
         };
-        if let Some(mut stdin) = stdin
-            && stdin.write_all(b"q").await.is_ok()
-            && stdin.flush().await.is_ok()
-        {
-            log_line(&format!("[task] 已请求优雅退出 {key}"));
-            let kill_later = kill.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(GRACEFUL_STOP_TIMEOUT).await;
-                kill_later.store(true, Ordering::Relaxed);
-            });
-            return true;
-        }
-        log_line(&format!("[task] 无法优雅退出，改为强制结束 {key}"));
+        log_line(&format!("[task] 已请求停止 {key}"));
         kill.store(true, Ordering::Relaxed);
-        false
+        true
     }
 
-    /// 应用退出：向所有在途 ffmpeg 发送 `q` 并置强杀兜底，避免留下孤儿进程。
+    /// 应用退出：通知所有在途任务取消收尾。
     pub fn cleanup(&self) {
-        let handles: Vec<(String, Option<tokio::process::ChildStdin>, KillFlag)> = {
+        let handles: Vec<(String, KillFlag)> = {
             let Ok(mut guard) = self.running.lock() else {
                 return;
             };
@@ -241,32 +223,17 @@ impl TaskRuntime {
                 .iter_mut()
                 .map(|(key, task)| {
                     task.stop_requested = true;
-                    (key.clone(), task.stdin.take(), task.kill.clone())
+                    (key.clone(), task.kill.clone())
                 })
                 .collect()
         };
-        for (key, stdin, kill) in handles {
+        for (key, kill) in handles {
             log_line(&format!("[task] 退出清理 {key}"));
-            if let Some(mut stdin) = stdin {
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    let kill_later = kill.clone();
-                    runtime.spawn(async move {
-                        let _ = stdin.write_all(b"q").await;
-                        let _ = stdin.flush().await;
-                        tokio::time::sleep(Duration::from_millis(120)).await;
-                        kill_later.store(true, Ordering::Relaxed);
-                    });
-                } else {
-                    kill.store(true, Ordering::Relaxed);
-                }
-            } else {
-                kill.store(true, Ordering::Relaxed);
-            }
+            kill.store(true, Ordering::Relaxed);
         }
     }
 
-    /// 启动一个 ffmpeg 任务；返回输出文件的绝对路径。
-    #[allow(clippy::too_many_arguments)]
+    /// 启动一个下载或录制任务；返回输出文件的绝对路径。
     pub async fn start(
         &self,
         kind: TaskKind,
@@ -274,9 +241,8 @@ impl TaskRuntime {
         filename: &str,
         live_id: &str,
         save_dir: &str,
-        ffmpeg_path: &Path,
     ) -> Result<String, String> {
-        // 1) 源地址白名单：url 直接交给 ffmpeg -i，不校验等于开了一条绕过出口白名单的旁路
+        // 1) 源地址白名单
         if !crate::net::is_allowed_stream_url(url) {
             return Err(format!("任务源地址不在允许范围内: {url}"));
         }
@@ -284,14 +250,26 @@ impl TaskRuntime {
         if !is_plain_filename(filename) {
             return Err(format!("任务文件名不合法: {filename}"));
         }
-        // 3) 保存目录 / ffmpeg 二进制
+        // 3) 保存目录与协议支持
         let save_path = Path::new(save_dir);
         if !save_path.is_dir() {
             return Err("保存目录不存在".to_string());
         }
-        if !ffmpeg_path.exists() {
-            return Err(format!("FFmpeg 不存在: {}", ffmpeg_path.display()));
-        }
+        let is_record = match kind {
+            TaskKind::Download => {
+                if !crate::hls::is_hls_url(url) {
+                    return Err(format!("不支持的回放下载地址（仅支持 HLS m3u8）: {url}"));
+                }
+                false
+            }
+            TaskKind::Record => {
+                if !crate::rtmp::is_rtmp_url(url) {
+                    return Err(format!("不支持的直播录制地址（仅支持 RTMP 流）: {url}"));
+                }
+                true
+            }
+        };
+
         let key = task_key(kind, live_id);
         // 4) 文件冲突：只有「同一任务重启」允许覆盖自己上次写的文件
         let intended = save_path.join(filename);
@@ -332,45 +310,27 @@ impl TaskRuntime {
             guard.insert(
                 key.clone(),
                 RunningTask {
-                    stdin: None,
                     kill: kill.clone(),
                     stop_requested: false,
                 },
             );
         }
 
-        // 6) 起进程
-        let mut command = Command::new(ffmpeg_path);
-        command
-            .arg("-hide_banner")
-            .arg("-loglevel")
-            .arg("info")
-            .arg("-y")
-            .arg("-i")
-            .arg(url)
-            .arg("-c")
-            .arg("copy")
-            .args(kind.ffmpeg_args())
-            .arg(&file_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        crate::platform::hide_console_window(&mut command);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                // 回滚占位：否则该任务会永远显示「已在运行」
-                if let Ok(mut guard) = self.running.lock() {
-                    guard.remove(&key);
+        // 6) 录制立刻建文件：建不出来就回滚占位，避免在其它窗口留下失败卡片
+        let record_file = if is_record {
+            match std::fs::File::create(&file_path) {
+                Ok(file) => Some(file),
+                Err(err) => {
+                    if let Ok(mut guard) = self.running.lock() {
+                        guard.remove(&key);
+                    }
+                    return Err(format!("创建文件失败: {err}"));
                 }
-                return Err(format!("启动 ffmpeg 失败: {err}"));
             }
+        } else {
+            None
         };
-        let pid = child.id().unwrap_or(0);
-        self.active.fetch_add(1, Ordering::Relaxed);
 
-        // 快照（running）：冲突保护可能已改用带序号的新文件名，以实际路径为准
         let snapshot = TaskSnapshot {
             live_id: live_id.to_string(),
             kind: kind.slug().to_string(),
@@ -388,152 +348,297 @@ impl TaskRuntime {
         if let Ok(mut guard) = self.snapshots.lock() {
             guard.insert(key.clone(), snapshot.clone());
         }
-        // 把 stdin 交给占位条目（优雅退出的入口）；占位已被 stop 置过强杀标记时，
-        // 下面 `wait_with_kill` 会立刻结束进程。
-        let stdin = child.stdin.take();
-        if let Ok(mut guard) = self.running.lock()
-            && let Some(task) = guard.get_mut(&key)
-        {
-            task.stdin = stdin;
-        }
-        // 「任务已登记」在 spawn 成功后才广播：spawn 失败时发起窗口会撤销占位卡片，
-        // 若提前广播，其它窗口就会留下一张永不结束的幻影卡片
+        self.active.fetch_add(1, Ordering::Relaxed);
         self.emit(TaskEvent::Started {
             prefix: kind.prefix(),
             snapshot,
         });
 
-        // 7) stderr 读进度 + 等退出
         let runtime_snapshots = self.snapshots.clone();
         let runtime_running = self.running.clone();
         let runtime_active = self.active.clone();
         let events = self.events.clone();
+        let gate = self.gate.clone();
         let key_owned = key;
         let live_id_owned = live_id.to_string();
         let file_path_owned = file_path.to_string_lossy().to_string();
+        let url_owned = url.to_string();
         let prefix = kind.prefix();
-        let stderr = child.stderr.take();
+        let kill_for_run = kill.clone();
 
         tokio::spawn(async move {
-            let emit = {
-                let events = events.clone();
-                move |event: TaskEvent| {
-                    if let Ok(guard) = events.lock()
-                        && let Some(sender) = guard.as_ref()
-                    {
-                        let _ = sender.send(event);
-                    }
+            let emit = task_emitter(events.clone());
+            let progress_emit = task_emitter(events.clone());
+            let progress_live_id = live_id_owned.clone();
+            let hls_progress = {
+                let emit = progress_emit.clone();
+                move |progress: crate::hls::Progress| {
+                    emit(TaskEvent::Progress {
+                        prefix,
+                        live_id: progress_live_id.clone(),
+                        time: progress.elapsed,
+                    });
                 }
             };
-            let emit_for_reader = {
-                let events = events.clone();
-                move |event: TaskEvent| {
-                    if let Ok(guard) = events.lock()
-                        && let Some(sender) = guard.as_ref()
-                    {
-                        let _ = sender.send(event);
-                    }
-                }
+            let cancelled = {
+                let kill = kill_for_run.clone();
+                move || kill.load(Ordering::Relaxed)
             };
-            // stderr 解析 progress。
-            //
-            // ⚠️ 不能用 `BufReader::lines()`：ffmpeg 的进度行以 **`\r`** 结尾（为了原地刷新），
-            // 按 `\n` 分割会把整个下载过程的进度压成一行、直到进程退出才返回——
-            // 表现为「进度一直是空的，任务结束时突然跳到 100%」。这里按 `\r` 与 `\n` 都切。
-            if let Some(stderr) = stderr {
-                let live_id_for_progress = live_id_owned.clone();
-                let emit_progress = emit_for_reader;
-                let reader = tokio::spawn(async move {
-                    let mut reader = tokio::io::BufReader::new(stderr);
-                    let mut buffer: Vec<u8> = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    loop {
-                        use tokio::io::AsyncReadExt;
-                        match reader.read(&mut chunk).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(read) => {
-                                for byte in &chunk[..read] {
-                                    if *byte == b'\r' || *byte == b'\n' {
-                                        if !buffer.is_empty() {
-                                            let line = String::from_utf8_lossy(&buffer).to_string();
-                                            buffer.clear();
-                                            if let Some(time) = parse_progress_time(&line) {
-                                                emit_progress(TaskEvent::Progress {
-                                                    prefix,
-                                                    live_id: live_id_for_progress.clone(),
-                                                    time,
-                                                });
-                                            }
-                                        }
-                                    } else {
-                                        buffer.push(*byte);
-                                        // 单行上限：防止无换行的异常输出把内存吃满
-                                        if buffer.len() > 8192 {
-                                            buffer.clear();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-                let status = wait_with_kill(&mut child, &kill).await;
-                let _ = reader.await;
-                finish_task(
-                    status,
-                    &key_owned,
-                    &live_id_owned,
-                    &file_path_owned,
+            let status = if let Some(file) = record_file {
+                // 录制：RTMP 拉流 → FLV 落盘
+                let job = RecordJob {
+                    url: &url_owned,
+                    file_path: Path::new(&file_path_owned),
+                    kill: &kill_for_run,
                     prefix,
-                    &runtime_snapshots,
-                    &runtime_running,
-                    &runtime_active,
-                    emit,
-                );
+                    live_id: &live_id_owned,
+                    emit: &progress_emit,
+                };
+                match record_native(&job, file).await {
+                    Ok(recorded) => {
+                        log_line(&format!(
+                            "[{prefix}] 内置录制完成 liveId={live_id_owned} 时长={} {}B {}",
+                            format_elapsed(f64::from(recorded.elapsed_ms) / 1000.0),
+                            recorded.bytes,
+                            file_path_owned
+                        ));
+                        Ok(())
+                    }
+                    Err(message) => Err(format!("[{prefix}] {message}")),
+                }
             } else {
-                let status = wait_with_kill(&mut child, &kill).await;
-                finish_task(
-                    status,
-                    &key_owned,
-                    &live_id_owned,
-                    &file_path_owned,
-                    prefix,
-                    &runtime_snapshots,
-                    &runtime_running,
-                    &runtime_active,
-                    emit,
-                );
-            }
-            let _ = pid;
+                let result = crate::hls::download(
+                    &url_owned,
+                    Path::new(&file_path_owned),
+                    gate,
+                    cancelled,
+                    hls_progress,
+                )
+                .await;
+                match result {
+                    Ok(outcome) if outcome.cancelled => {
+                        // 用户点了停止：已写入的采样已经收尾成可播放的 MP4，保留下来
+                        log_line(&format!(
+                            "[{prefix}] 已停止下载，保留已下载部分 liveId={live_id_owned} 分片={} 时长={:.2}s {}B {}",
+                            outcome.segments,
+                            outcome.duration_90k as f64 / 90000.0,
+                            outcome.bytes,
+                            file_path_owned
+                        ));
+                        Err(format!(
+                            "[{prefix}] 已停止下载（已下载的部分已保留，可播放）"
+                        ))
+                    }
+                    Ok(outcome) => {
+                        log_line(&format!(
+                            "[{prefix}] 内置下载完成 liveId={live_id_owned} 分片={} 视频帧={} 音频帧={} 时长={:.2}s {}B {}",
+                            outcome.segments,
+                            outcome.video_samples,
+                            outcome.audio_samples,
+                            outcome.duration_90k as f64 / 90000.0,
+                            outcome.bytes,
+                            file_path_owned
+                        ));
+                        Ok(())
+                    }
+                    Err(message) => Err(format!("[{prefix}] {message}")),
+                }
+            };
+            let stopped = kill_for_run.load(Ordering::Relaxed);
+            finish_task(
+                status,
+                stopped,
+                &key_owned,
+                &live_id_owned,
+                &file_path_owned,
+                prefix,
+                &runtime_snapshots,
+                &runtime_running,
+                &runtime_active,
+                move |event| emit(event),
+            );
         });
 
-        // 进程启动成功即返回路径；任务结束由 End / Error 事件通知
         Ok(file_path.to_string_lossy().to_string())
     }
 }
 
-/// 等进程退出；期间若收到强杀标记就 kill。
-async fn wait_with_kill(
-    child: &mut tokio::process::Child,
-    kill: &KillFlag,
-) -> std::io::Result<std::process::ExitStatus> {
-    loop {
-        match tokio::time::timeout(Duration::from_millis(200), child.wait()).await {
-            Ok(result) => return result,
-            Err(_) => {
-                if kill.load(Ordering::Relaxed) {
-                    log_line("[task] 优雅退出超时，强制结束 ffmpeg");
-                    let _ = child.start_kill();
-                    return child.wait().await;
+/// 事件发送器：把任务事件广播给所有窗口（`Arc` 便于在不同分支 / 任务间共享）。
+type Emitter = Arc<dyn Fn(TaskEvent) + Send + Sync>;
+
+fn task_emitter(events: Arc<Mutex<Option<broadcast::Sender<TaskEvent>>>>) -> Emitter {
+    Arc::new(move |event: TaskEvent| {
+        if let Ok(guard) = events.lock()
+            && let Some(sender) = guard.as_ref()
+        {
+            let _ = sender.send(event);
+        }
+    })
+}
+
+/// 格式化耗时串（`HH:MM:SS.ss`），UI 直接展示。
+pub(crate) fn format_elapsed(seconds: f64) -> String {
+    let total = if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        0.0
+    };
+    let hours = (total / 3600.0).floor() as u64;
+    let minutes = ((total - hours as f64 * 3600.0) / 60.0).floor() as u64;
+    let secs = total - hours as f64 * 3600.0 - minutes as f64 * 60.0;
+    format!("{hours:02}:{minutes:02}:{secs:05.2}")
+}
+
+/// 内置录制的产物信息。
+struct Recorded {
+    bytes: u64,
+    elapsed_ms: u32,
+}
+
+/// 一次拉流的结果。`error` 为 `None` 表示上游正常结束或用户停止。
+struct Pulled {
+    bytes: u64,
+    elapsed_ms: u32,
+    error: Option<String>,
+}
+
+/// 一次内置录制要用到的外部状态（参数较多，打包成结构更好读）。
+struct RecordJob<'a> {
+    url: &'a str,
+    file_path: &'a Path,
+    kill: &'a KillFlag,
+    prefix: &'static str,
+    live_id: &'a str,
+    emit: &'a Emitter,
+}
+
+/// 内置录制：RTMP 拉流 → FLV 落盘。
+async fn record_native(job: &RecordJob<'_>, file: std::fs::File) -> Result<Recorded, String> {
+    let pulled = pull_rtmp(job, file).await;
+    if pulled.bytes > 0 {
+        return match pulled.error {
+            // 停止请求下「有数据就收尾」优先：用户点了停止，文件必须留着
+            None => Ok(Recorded {
+                bytes: pulled.bytes,
+                elapsed_ms: pulled.elapsed_ms,
+            }),
+            Some(message) => Err(message),
+        };
+    }
+    // 一个字节都没录到：这个文件是 spawn 前刚建的空壳，所有失败路径都清掉，
+    // 否则上游没开播时每点一次就留一个空 .flv，还会被 next_available_path 判成冲突
+    let _ = std::fs::remove_file(job.file_path);
+
+    if job.kill.load(Ordering::Relaxed) {
+        return Err("录制已停止".to_string());
+    }
+    Err(pulled
+        .error
+        .unwrap_or_else(|| "直播流未产出数据（上游未开播或推流已中断）".to_string()))
+}
+
+/// 拉流并写盘；所有失败都收进 [`Pulled::error`]。
+async fn pull_rtmp(job: &RecordJob<'_>, file: std::fs::File) -> Pulled {
+    let mut pulled = Pulled {
+        bytes: 0,
+        elapsed_ms: 0,
+        error: None,
+    };
+    let target = match crate::rtmp::parse(job.url) {
+        Ok(target) => target,
+        Err(message) => {
+            pulled.error = Some(message);
+            return pulled;
+        }
+    };
+
+    let (tx, mut rx) = mpsc::channel::<Result<crate::rtmp::client::Chunk, std::io::Error>>(16);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    // stop() 置原子标记；这里把它桥成 watch 让拉流立刻收尾
+    let watch_kill = job.kill.clone();
+    let watcher = tokio::spawn(async move {
+        loop {
+            if watch_kill.load(Ordering::Relaxed) {
+                let _ = cancel_tx.send(true);
+                return;
+            }
+            if cancel_tx.is_closed() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let puller = tokio::spawn(async move {
+        crate::rtmp::client::play(&target, RECORD_IDLE_TIMEOUT, cancel_rx, tx).await
+    });
+
+    let mut writer =
+        tokio::io::BufWriter::with_capacity(RECORD_BUFFER_BYTES, tokio::fs::File::from_std(file));
+    let mut last_emit = std::time::Instant::now();
+    while let Some(item) = rx.recv().await {
+        match item {
+            Ok(chunk) => {
+                if let Err(err) = writer.write_all(&chunk.bytes).await {
+                    pulled.error = Some(format!("写入录制文件失败: {err}"));
+                    break;
                 }
+                pulled.bytes += chunk.bytes.len() as u64;
+                pulled.elapsed_ms = pulled.elapsed_ms.max(chunk.elapsed_ms);
+                if last_emit.elapsed() >= RECORD_PROGRESS_INTERVAL {
+                    last_emit = std::time::Instant::now();
+                    (job.emit)(TaskEvent::Progress {
+                        prefix: job.prefix,
+                        live_id: job.live_id.to_string(),
+                        time: format_elapsed(f64::from(pulled.elapsed_ms) / 1000.0),
+                    });
+                }
+            }
+            Err(err) => {
+                pulled.error = Some(format!("读取直播流失败: {err}"));
+                break;
             }
         }
     }
+
+    // 松手让拉流任务看到「没人要了」；已经有错时不再等它（可能还卡在 20s 读超时里）
+    drop(rx);
+    let played = if pulled.error.is_none() {
+        Some(puller.await)
+    } else {
+        puller.abort();
+        let _ = puller.await;
+        None
+    };
+    watcher.abort();
+    if let Err(err) = writer.flush().await {
+        let _ = pulled
+            .error
+            .get_or_insert(format!("写入录制文件失败: {err}"));
+    }
+    match played {
+        None => {}
+        Some(Ok(Ok(()))) => {}
+        Some(Ok(Err(message))) => {
+            let _ = pulled.error.get_or_insert(message);
+        }
+        Some(Err(_)) => {
+            let _ = pulled
+                .error
+                .get_or_insert("RTMP 拉流任务异常结束".to_string());
+        }
+    }
+    // 用户点停止：只要已经录到东西就是正常收尾
+    if job.kill.load(Ordering::Relaxed) && pulled.bytes > 0 {
+        pulled.error = None;
+    }
+    pulled
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finish_task(
-    status: std::io::Result<std::process::ExitStatus>,
+    result: Result<(), String>,
+    // 结束时停止标记是否已置位：置位 = 用户点了停止，此时失败只能算「取消」
+    cancelled: bool,
     key: &str,
     live_id: &str,
     file_path: &str,
@@ -555,8 +660,22 @@ fn finish_task(
             snapshot.error = error;
         }
     };
-    match status {
-        Ok(exit) if exit.success() => {
+    // 失败/取消时文件可能已被删掉（半截 MP4 打不开，删掉比留着强）：
+    // 快照里的路径要跟着真相走，否则刷新后卡片还会给「打开文件夹」
+    let kept_path = if std::path::Path::new(file_path).exists() {
+        file_path.to_string()
+    } else {
+        String::new()
+    };
+    let set_kept_path = |path: &str| {
+        if let Ok(mut guard) = snapshots.lock()
+            && let Some(snapshot) = guard.get_mut(key)
+        {
+            snapshot.file_path = path.to_string();
+        }
+    };
+    match result {
+        Ok(()) => {
             log_line(&format!("[{prefix}] 任务完成 liveId={live_id} {file_path}"));
             set_status("finish", None);
             emit(TaskEvent::End {
@@ -565,24 +684,17 @@ fn finish_task(
                 file_path: file_path.to_string(),
             });
         }
-        Ok(exit) => {
-            let message = format!("[{prefix}] ffmpeg exited with code {exit}");
+        Err(message) => {
             log_line(&message);
-            set_status("error", Some(message.clone()));
+            let status = if cancelled { "cancelled" } else { "error" };
+            set_status(status, Some(message.clone()));
+            set_kept_path(&kept_path);
             emit(TaskEvent::Error {
                 prefix,
                 live_id: live_id.to_string(),
                 message,
-            });
-        }
-        Err(err) => {
-            let message = format!("[{prefix}] ffmpeg error: {err}");
-            log_line(&message);
-            set_status("error", Some(message.clone()));
-            emit(TaskEvent::Error {
-                prefix,
-                live_id: live_id.to_string(),
-                message,
+                cancelled,
+                file_path: kept_path,
             });
         }
     }
@@ -612,19 +724,52 @@ pub fn event_payload(event: &TaskEvent) -> (String, serde_json::Value) {
             prefix,
             live_id,
             message,
-        } => (name("Error", prefix), serde_json::json!([live_id, message])),
+            cancelled,
+            file_path,
+        } => (
+            name("Error", prefix),
+            // 第三个参数：true = 用户主动停止（渲染层显示「已取消」而不是红色失败）
+            // 第四个参数：仍然有效的产物（中途停止的下载会把已下部分收尾成可播放的 MP4）
+            serde_json::json!([live_id, message, cancelled, file_path]),
+        ),
     }
 }
 
-/// 从 ffmpeg 的 stderr 行里取 `time=HH:MM:SS.ms`。
-pub fn parse_progress_time(line: &str) -> Option<String> {
-    let index = line.find(TIME_MARKER)?;
-    let rest = &line[index + TIME_MARKER.len()..];
-    let value: String = rest
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit() || *ch == ':' || *ch == '.')
-        .collect();
-    (!value.is_empty()).then_some(value)
+/// `.part` 残留的判废阈值：内置下载先写 `<文件名>.part` 成功后才 rename（见 `crate::hls`），
+/// 进程被强杀（App 退出 / 开发期重建）时这个半截文件会留在下载目录里。
+const STALE_PART_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// 清理下载目录里超过一天的 `.part` 残留，返回删除个数。
+///
+/// 只在 App 启动时调用一次：任务都由本进程发起，运行中的 `.part` 必然是刚刚写入的，
+/// 不会被误删（判据是修改时间而不是存在与否）。
+pub fn cleanup_stale_parts(directory: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("part") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > STALE_PART_AGE);
+        if stale && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        log_line(&format!(
+            "[task] 清理过期 .part 残留 {removed} 个: {}",
+            directory.display()
+        ));
+    }
+    removed
 }
 
 /// 文件名必须是纯文件名：无路径分隔符、非空、非 `.` / `..`。
@@ -674,14 +819,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn progress_time_is_extracted() {
-        let line = "frame= 1234 fps= 30 q=-1.0 size=  512kB time=00:01:23.45 bitrate=...";
-        assert_eq!(parse_progress_time(line).as_deref(), Some("00:01:23.45"));
-        assert!(parse_progress_time("no progress here").is_none());
-        assert!(parse_progress_time("time=").is_none());
-    }
-
-    #[test]
     fn plain_filename_rejects_traversal() {
         assert!(is_plain_filename("视频.mp4"));
         assert!(is_plain_filename("a b.flv"));
@@ -691,6 +828,189 @@ mod tests {
         assert!(!is_plain_filename("../evil.mp4"));
         assert!(!is_plain_filename("dir/evil.mp4"));
         assert!(!is_plain_filename("dir\\evil.mp4"));
+    }
+
+    #[test]
+    fn stale_part_files_are_cleaned_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "d48-parts-{}-{}",
+            std::process::id(),
+            rand::random::<u16>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("旧.mp4.part");
+        let fresh = dir.join("新.mp4.part");
+        let done = dir.join("成品.mp4");
+        for path in [&old, &fresh, &done] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        // 把「旧」的修改时间拨回两天：只有超过 STALE_PART_AGE 的才该被删
+        let backdated = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(backdated)
+            .unwrap();
+
+        assert_eq!(cleanup_stale_parts(&dir), 1);
+        assert!(!old.exists());
+        assert!(fresh.exists(), "刚写的 .part 正在被写，不能删");
+        assert!(done.exists(), "成品文件不是 .part");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_native_task_sets_kill_flag_idempotently() {
+        let runtime = TaskRuntime::new(Arc::new(NetGate::new()));
+        let kill: KillFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        runtime.running.lock().unwrap().insert(
+            task_key(TaskKind::Download, "hls1"),
+            RunningTask {
+                kill: kill.clone(),
+                stop_requested: false,
+            },
+        );
+
+        assert!(runtime.stop(TaskKind::Download, "hls1").await);
+        assert!(kill.load(Ordering::Relaxed));
+        // 重复请求仍然幂等
+        assert!(runtime.stop(TaskKind::Download, "hls1").await);
+    }
+
+    #[test]
+    fn stop_marks_the_task_cancelled_not_failed() {
+        let runtime = TaskRuntime::new(Arc::new(NetGate::new()));
+        let key = "download:cancel".to_string();
+        runtime.active.store(1, Ordering::Relaxed);
+        runtime.snapshots.lock().unwrap().insert(
+            key.clone(),
+            TaskSnapshot {
+                live_id: "cancel".to_string(),
+                kind: "download".to_string(),
+                url: "https://idol-vod.48.cn/a.m3u8".to_string(),
+                filename: "a.mp4".to_string(),
+                file_path: "/tmp/a.mp4".to_string(),
+                save_directory: "/tmp".to_string(),
+                status: "running".to_string(),
+                started_at: 0,
+                error: None,
+            },
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        finish_task(
+            Err("[downloadTask] 下载已取消".to_string()),
+            true,
+            &key,
+            "cancel",
+            "/tmp/a.mp4",
+            "downloadTask",
+            &runtime.snapshots,
+            &runtime.running,
+            &runtime.active,
+            move |event| captured.lock().unwrap().push(event),
+        );
+
+        let snapshot = runtime
+            .snapshots
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .expect("快照还在（等渲染层移除）");
+        // 状态是 cancelled 而不是 error：App 重启恢复列表后也不能显示成红色「失败」
+        assert_eq!(snapshot.status, "cancelled");
+        match seen.lock().unwrap().first() {
+            Some(TaskEvent::Error { cancelled, .. }) => assert!(*cancelled),
+            other => panic!("期望 Error 事件，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cancelled_error_event_carries_the_flag() {
+        let event = TaskEvent::Error {
+            prefix: "downloadTask",
+            live_id: "abc".to_string(),
+            message: "已停止下载（已下载的部分已保留，可播放）".to_string(),
+            cancelled: true,
+            file_path: "/tmp/abc.mp4".to_string(),
+        };
+        let (name, payload) = event_payload(&event);
+        assert_eq!(name, "downloadTaskError");
+        // 第三个参数区分「已取消」与「失败」，第四个参数让停止后的成品仍可打开
+        assert_eq!(
+            payload,
+            serde_json::json!([
+                "abc",
+                "已停止下载（已下载的部分已保留，可播放）",
+                true,
+                "/tmp/abc.mp4"
+            ])
+        );
+    }
+
+    /// 取消时产物已被删掉（一片都没下完 / 下载被中断）：快照里的路径要清空，
+    /// 否则刷新后卡片仍会给一个指向不存在文件的「打开文件夹」。
+    #[test]
+    fn cancelled_task_without_a_file_keeps_no_path() {
+        let runtime = TaskRuntime::new(Arc::new(NetGate::new()));
+        let key = "download:nofile".to_string();
+        runtime.active.store(1, Ordering::Relaxed);
+        let missing = std::env::temp_dir().join(format!(
+            "d48-missing-{}-{}.mp4",
+            std::process::id(),
+            now_millis()
+        ));
+        runtime.snapshots.lock().unwrap().insert(
+            key.clone(),
+            TaskSnapshot {
+                live_id: "nofile".to_string(),
+                kind: "download".to_string(),
+                url: "https://idol-vod.48.cn/a.m3u8".to_string(),
+                filename: "a.mp4".to_string(),
+                file_path: missing.to_string_lossy().to_string(),
+                save_directory: std::env::temp_dir().to_string_lossy().to_string(),
+                status: "running".to_string(),
+                started_at: 0,
+                error: None,
+            },
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        finish_task(
+            Err("[downloadTask] 下载已取消".to_string()),
+            true,
+            &key,
+            "nofile",
+            &missing.to_string_lossy(),
+            "downloadTask",
+            &runtime.snapshots,
+            &runtime.running,
+            &runtime.active,
+            move |event| captured.lock().unwrap().push(event),
+        );
+
+        let snapshot = runtime
+            .snapshots
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .unwrap();
+        assert_eq!(snapshot.status, "cancelled");
+        assert_eq!(snapshot.file_path, "");
+        match seen.lock().unwrap().first() {
+            Some(TaskEvent::Error {
+                file_path,
+                cancelled,
+                ..
+            }) => {
+                assert!(cancelled);
+                assert_eq!(file_path, "");
+            }
+            other => panic!("期望 Error 事件，实际 {other:?}"),
+        }
     }
 
     #[test]
@@ -719,7 +1039,7 @@ mod tests {
     /// 导致任务中心里下载 / 录制互相串。这里固定「按 kind 过滤」。
     #[test]
     fn list_filters_by_kind() {
-        let runtime = TaskRuntime::new();
+        let runtime = TaskRuntime::new(Arc::new(NetGate::new()));
         let insert = |kind: TaskKind, live_id: &str| {
             let mut guard = runtime.snapshots.lock().unwrap();
             guard.insert(
@@ -737,8 +1057,6 @@ mod tests {
                 },
             );
         };
-        // 快照按 liveId 存：同一 liveId 只能有一条任务（渲染层用 liveId 查重），
-        // 这里用不同 liveId 混合下载与录制。
         insert(TaskKind::Download, "live-a");
         insert(TaskKind::Download, "live-b");
         insert(TaskKind::Record, "live-c");
@@ -763,19 +1081,13 @@ mod tests {
     fn snapshot_kind_matches_payload_kind() {
         assert_eq!(TaskKind::Download.slug(), "download");
         assert_eq!(TaskKind::Record.slug(), "record");
-    }
-
-    #[test]
-    fn task_kinds_have_distinct_ffmpeg_args() {
-        assert!(TaskKind::Download.ffmpeg_args().contains(&"aac_adtstoasc"));
-        assert!(TaskKind::Record.ffmpeg_args().contains(&"flv"));
         assert_eq!(TaskKind::Download.prefix(), "downloadTask");
         assert_eq!(TaskKind::Record.prefix(), "recordTask");
     }
 
     #[tokio::test]
     async fn start_rejects_disallowed_url_before_spawn() {
-        let runtime = TaskRuntime::new();
+        let runtime = TaskRuntime::new(Arc::new(NetGate::new()));
         let err = runtime
             .start(
                 TaskKind::Download,
@@ -783,7 +1095,6 @@ mod tests {
                 "a.mp4",
                 "live1",
                 std::env::temp_dir().to_string_lossy().as_ref(),
-                Path::new("/bin/echo"),
             )
             .await
             .unwrap_err();
@@ -793,7 +1104,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_rejects_bad_filename_before_spawn() {
-        let runtime = TaskRuntime::new();
+        let runtime = TaskRuntime::new(Arc::new(NetGate::new()));
         let err = runtime
             .start(
                 TaskKind::Download,
@@ -801,7 +1112,6 @@ mod tests {
                 "../evil.mp4",
                 "live1",
                 std::env::temp_dir().to_string_lossy().as_ref(),
-                Path::new("/bin/echo"),
             )
             .await
             .unwrap_err();
@@ -810,7 +1120,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_rejects_missing_directory() {
-        let runtime = TaskRuntime::new();
+        let runtime = TaskRuntime::new(Arc::new(NetGate::new()));
         let err = runtime
             .start(
                 TaskKind::Download,
@@ -818,43 +1128,33 @@ mod tests {
                 "a.mp4",
                 "live1",
                 "/no/such/dir",
-                Path::new("/bin/echo"),
             )
             .await
             .unwrap_err();
         assert!(err.contains("保存目录不存在"));
     }
 
-    /// 回归：同一 liveId 已在跑时再次发起必须被拒。
-    ///
-    /// 录制 / 下载状态会镜像到每个窗口，镜像尚未同步时再来一次「开始」
-    /// 会拉起第二个 ffmpeg：它写同一个文件，还会把 `running` 里的停止句柄覆盖掉，
-    /// 旧进程从此停不下来（现场表现就是「点了停止但还在录」）。
     #[tokio::test]
     async fn start_rejects_duplicate_live_id() {
-        let runtime = TaskRuntime::new();
+        let runtime = TaskRuntime::new(Arc::new(NetGate::new()));
         runtime.running.lock().unwrap().insert(
             task_key(TaskKind::Record, "live1"),
             RunningTask {
-                stdin: None,
                 kill: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 stop_requested: false,
             },
         );
-        let exe = std::env::current_exe().unwrap();
         let err = runtime
             .start(
                 TaskKind::Record,
-                "https://cyflv.48.cn/a.m3u8",
+                "rtmp://idol.tv.48.cn/live/1",
                 "a.flv",
                 "live1",
                 std::env::temp_dir().to_string_lossy().as_ref(),
-                Path::new(&exe),
             )
             .await
             .unwrap_err();
         assert!(err.contains("已在运行"));
-        // 占位仍在：这不是失败的启动，已有进程的句柄不受影响
         assert!(
             runtime
                 .running
@@ -864,47 +1164,169 @@ mod tests {
         );
     }
 
-    /// 停止请求幂等：两个窗口各点一次「停止」是常态，
-    /// 第二次不能再置强杀标记，否则还在写文件尾的 ffmpeg 会被直接砍掉。
-    #[tokio::test]
-    async fn stop_is_idempotent() {
-        let runtime = TaskRuntime::new();
+    #[test]
+    fn elapsed_formatting() {
+        assert_eq!(format_elapsed(0.0), "00:00:00.00");
+        assert_eq!(format_elapsed(5.85), "00:00:05.85");
+        assert_eq!(format_elapsed(3725.5), "01:02:05.50");
+        assert_eq!(format_elapsed(-3.0), "00:00:00.00");
+    }
 
-        // 启动占位期（进程还没起来）：只能置强杀标记，spawn 后被立刻结束
-        let starting_kill: KillFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    /// 内置录制：RTMP 拉流直接落成 FLV。
+    #[tokio::test]
+    async fn records_rtmp_stream_to_flv() {
+        const VIDEO_SEQUENCE_HEADER: &[u8] = &[0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00];
+        const AUDIO_SEQUENCE_HEADER: &[u8] = &[0xAF, 0x00, 0x12, 0x10];
+        const VIDEO_FRAME: &[u8] = &[0x27, 0x01, 0x00, 0x00, 0x00, 0x02, 0x09, 0x10, 0x11];
+
+        let port = crate::rtmp::loopback::spawn(vec![
+            (
+                crate::rtmp::flv::TAG_TYPE_VIDEO,
+                9000,
+                VIDEO_SEQUENCE_HEADER.to_vec(),
+            ),
+            (
+                crate::rtmp::flv::TAG_TYPE_AUDIO,
+                9000,
+                AUDIO_SEQUENCE_HEADER.to_vec(),
+            ),
+            (crate::rtmp::flv::TAG_TYPE_VIDEO, 9040, VIDEO_FRAME.to_vec()),
+        ])
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "d48-record-{}-{}",
+            std::process::id(),
+            rand::random::<u16>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let runtime = TaskRuntime::new(Arc::new(NetGate::new()));
+        let mut events = runtime.subscribe().expect("事件通道");
+        let url = format!("rtmp://127.0.0.1:{port}/live/abc");
+        let path = runtime
+            .start(
+                TaskKind::Record,
+                &url,
+                "test.flv",
+                "live-record",
+                dir.to_str().unwrap(),
+            )
+            .await
+            .expect("内置录制启动成功");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(TaskEvent::End { .. }) => break,
+                    Ok(TaskEvent::Error { message, .. }) => panic!("录制失败: {message}"),
+                    Ok(_) => {}
+                    Err(err) => panic!("事件通道出错: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("录制应当在 10s 内结束");
+
+        let body = std::fs::read(&path).expect("录制文件");
+        assert_eq!(
+            &body[..crate::rtmp::flv::HEADER_LEN],
+            &crate::rtmp::flv::header()
+        );
+        let tags = crate::rtmp::loopback::parse(&body);
+        assert_eq!(tags.len(), 3, "三段音视频消息都要落盘");
+        assert_eq!(tags[0].2, VIDEO_SEQUENCE_HEADER);
+        assert_eq!(tags[1].2, AUDIO_SEQUENCE_HEADER);
+        assert_eq!(tags[2].2, VIDEO_FRAME);
+        // 时间戳从 0 起算，保持相对间隔
+        assert_eq!((tags[0].1, tags[1].1, tags[2].1), (0, 0, 40));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 上游一个字节都没给：失败归失败，但不能把 spawn 前的 0 字节空壳留在下载目录里，
+    /// 否则每点一次录制多一个空 .flv，下次还被 next_available_path 判成冲突改名。
+    #[tokio::test]
+    async fn failed_record_leaves_no_empty_file() {
+        let port = crate::rtmp::loopback::spawn(Vec::new()).await;
+        let dir = std::env::temp_dir().join(format!(
+            "d48-record-empty-{}-{}",
+            std::process::id(),
+            rand::random::<u16>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let runtime = TaskRuntime::new(Arc::new(NetGate::new()));
+        let mut events = runtime.subscribe().expect("事件通道");
+        let url = format!("rtmp://127.0.0.1:{port}/live/empty");
+        let path = runtime
+            .start(
+                TaskKind::Record,
+                &url,
+                "empty.flv",
+                "live-empty",
+                dir.to_str().unwrap(),
+            )
+            .await
+            .expect("占位成功");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(TaskEvent::Error { .. }) => break,
+                    Ok(TaskEvent::End { .. }) => panic!("空流不该算录制成功"),
+                    Ok(_) => {}
+                    Err(err) => panic!("事件通道出错: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("空流应当在 10s 内失败");
+
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "失败的录制不该留下空文件: {path}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "目录里不该有残留"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_is_idempotent_and_cleanup_marks_all() {
+        let runtime = TaskRuntime::new(Arc::new(NetGate::new()));
+
+        let kill1: KillFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         runtime.running.lock().unwrap().insert(
             task_key(TaskKind::Record, "live1"),
             RunningTask {
-                stdin: None,
-                kill: starting_kill.clone(),
+                kill: kill1.clone(),
                 stop_requested: false,
             },
         );
-        assert!(!runtime.stop(TaskKind::Record, "live1").await);
-        assert!(starting_kill.load(Ordering::Relaxed));
+        assert!(runtime.stop(TaskKind::Record, "live1").await);
+        assert!(kill1.load(Ordering::Relaxed));
         // 重复请求直接视为成功
         assert!(runtime.stop(TaskKind::Record, "live1").await);
         // 同 liveId 的 Download 不受 Record 影响
         assert!(!runtime.stop(TaskKind::Download, "live1").await);
 
-        // 已下发过优雅停止（stdin 已取走、强杀时钟还在走）：重复请求不能强杀
-        let graceful_kill: KillFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let kill2: KillFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         runtime.running.lock().unwrap().insert(
             task_key(TaskKind::Record, "live2"),
             RunningTask {
-                stdin: None,
-                kill: graceful_kill.clone(),
-                stop_requested: true,
+                kill: kill2.clone(),
+                stop_requested: false,
             },
         );
-        assert!(runtime.stop(TaskKind::Record, "live2").await);
-        assert!(!graceful_kill.load(Ordering::Relaxed));
-
-        // 未登记的任务
         assert!(!runtime.stop(TaskKind::Record, "nope").await);
 
-        // cleanup 必须置位全部在途任务的强杀标记
+        // cleanup 必须置位全部在途任务的取消标记
         runtime.cleanup();
-        assert!(graceful_kill.load(Ordering::Relaxed));
+        assert!(kill2.load(Ordering::Relaxed));
     }
 }

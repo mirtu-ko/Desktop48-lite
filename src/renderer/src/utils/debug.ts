@@ -10,10 +10,10 @@
  * | scope      | 链路               | 关键模块                                          |
  * |------------|--------------------|---------------------------------------------------|
  * | live       | 直播/公演播放链    | LivePlayer → use-live-session → use-live-player   |
- * |            |                    | （主进程侧：stream.ts → http-server → ffmpeg）    |
+ * |            |                    | （主进程侧：createLiveStream → media.rs → 内置 rtmp 拉流）    |
  * | show       | 公演选路入口       | Shows.vue → 按状态分流到直播链或录播链            |
  * | playback   | 录播 VOD 播放链    | PlaybackPlayer → use-playback-engine (hls.js)       |
- * | tasks      | 下载/录制任务链    | stores/tasks → task-runtime → ffmpeg 任务通道      |
+ * | tasks      | 下载/录制任务链    | stores/tasks → task-runtime → 任务通道（tasks.rs）      |
  * | load-more  | 列表分页与自动补拉 | use-load-more → use-paged-live-list               |
  * | list       | 列表数据旅程       | use-paged-list（拉取→过滤→补全→去重）→ Lives.vue |
  * |            |                    | （③收下架广播，与 live 链的首尾呼应）           |
@@ -23,7 +23,7 @@
  * | rooms-page | 房间页（展示）     | Rooms.vue → 列表加载/选中/滚底/媒体加载          |
  * ────────────────────────────────────────────────────────────────
  * 直播链跨进程时序：渲染层先 createLiveStream（只登记会话），
- * 播放器 GET 本地地址后主进程 http-server 才 spawn FFmpeg —— 对照终端的 [ipc]/[http-server.ts] 输出。
+ * 播放器 GET 本地地址后主进程 http-server 才启动内置 RTMP 拉流 —— 对照终端的 [ipc] 输出。
  * 房间消息链主进程侧对照 [pocket-auth] / [pocket-unread] 输出（均为 debug 级，生产包默认关闭）。
  */
 

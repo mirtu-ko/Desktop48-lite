@@ -27,7 +27,7 @@ export type StreamPreference = 'live' | 'vod'
 export interface LiveDetailView {
   liveId: string
   /**
-   * 远程源地址：直播为 rtmp（喂主进程 FFmpeg），回放为 VOD http(s)（浏览器直放）。
+   * 远程源地址：直播为 rtmp（喂主进程内置拉流），回放为 VOD http(s)（浏览器直放）。
    * 选不到流时为空串，由调用方决定是报错还是降级。
    */
   playStreamPath: string

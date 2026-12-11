@@ -4,7 +4,7 @@
  */
 
 /** 配置的合法键（固定集合，IPC 侧以运行时校验防渲染端乱传） */
-export type ConfigKey = 'downloadDirectory' | 'ffmpegDirectory' | 'danmakuPlacement' | 'floatTopmost' | 'messageFontSize'
+export type ConfigKey = 'downloadDirectory' | 'danmakuPlacement' | 'floatTopmost' | 'messageFontSize'
 
 /** 弹幕摆放：video = 画面内；left = 移到左侧黑边（黑边不够宽会自动回落 video） */
 export type DanmakuPlacement = 'video' | 'left'
@@ -46,8 +46,6 @@ export type AppConfig = Record<ConfigKey, string>
 export const CONFIG_DEFAULTS: AppConfig = {
   /** 空串表示「未配置」：下载前由 use-download-guard 提示用户去设置页配置 */
   downloadDirectory: '',
-  /** 空串表示「未配置」：首次启动由 Initialize 引导下载/选择 ffmpeg */
-  ffmpegDirectory: '',
   /** 弹幕摆放偏好：竖屏直播是否移到左侧黑边，默认留在画面内 */
   danmakuPlacement: 'video',
   /** 独立播放窗置顶策略：默认沿用「播放中置顶、暂停让出层级」 */

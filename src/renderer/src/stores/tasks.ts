@@ -12,9 +12,13 @@
 
 import type { TaskSnapshot } from '@preload/ipc-contract'
 import type { TaskPayload } from '@renderer/services/task-payload'
-import type { TaskChannelAdapter, TaskState } from '@renderer/services/task-runtime'
+import type { TaskChannelAdapter, TaskState, TaskStatus } from '@renderer/services/task-runtime'
 import type { Ref } from 'vue'
-import { createTaskState, decideTaskMerge, openSaveDirectory, restoreTask, startTask, stopTask } from '@renderer/services/task-runtime'
+import { createTaskState, decideTaskMerge, isTaskActive, openSaveDirectory, restoreTask, startTask, stopTask } from '@renderer/services/task-runtime'
+
+// 状态判据只有一份（见 services/task-runtime 的 isTaskActive / isTaskSettled），
+// 组件统一从 store 拿，避免各处再写 `status !== 'finished'`
+export { isTaskActive, isTaskSettled, isTaskStopping } from '@renderer/services/task-runtime'
 import { debugLog } from '@renderer/utils/debug'
 import { ElMessage } from 'element-plus'
 import { reactive, ref } from 'vue'
@@ -110,8 +114,6 @@ function startTaskErrorMessage(error: unknown): string {
   const message = extractIpcErrorMessage(error)
   if (message.includes('保存目录为空') || message.includes('保存目录不存在'))
     return '下载目录不存在或已被移动，请到「设置」重新选择下载目录。'
-  if (message.includes('ffmpeg 目录不存在') || message.includes('ffmpeg 二进制文件不存在') || message.includes('ffmpeg 不存在'))
-    return 'FFmpeg 目录不可用，请到「设置」重新下载或选择 FFmpeg 目录。'
   return message
 }
 
@@ -148,16 +150,23 @@ async function handleTask(payload: TaskPayload, kind: TaskKind) {
   const exists = config.list.value.find(item => item.liveId === payload.liveId)
   if (exists) {
     // starting 也算进行中：启动要经多次 IPC 往返（录制还先拉一次详情），
-    // 这段窗口内的重复点击若走下面的「重启」分支，会拉起第二个写同一文件的 ffmpeg
-    if (exists.status !== 'finished') {
+    // 这段窗口内的重复点击若走下面的「重启」分支，会拉起第二个写同一文件的任务
+    if (isTaskActive(exists.status)) {
       debugLog('tasks', kind, payload.liveId, `任务状态为 ${exists.status}，忽略本次发起`)
-      ElMessage({ message: exists.status === 'starting' ? '任务正在启动，请稍候' : config.runningMessage, type: 'warning' })
+      const message = exists.status === 'starting'
+        ? '任务正在启动，请稍候'
+        : exists.status === 'stopping'
+          ? '任务正在结束，请稍候'
+          : config.runningMessage
+      ElMessage({ message, type: 'warning' })
       return
     }
-    // 任务已结束：按最新参数重启（覆盖原文件）
+    // 任务已结束（完成 / 取消 / 失败）：按最新参数重启（覆盖原文件）
     debugLog('tasks', kind, payload.liveId, '重启已结束任务（覆盖原文件）:', payload.filename)
     exists.url = payload.url
     exists.filename = payload.filename
+    // 上一轮的原因不能带到这一轮，否则卡片会一直挂着旧的失败文案
+    exists.error = undefined
     await launchTask(exists, config, config.restartMessage)
     return
   }
@@ -209,7 +218,7 @@ function mergeStartedTask(snapshot: TaskSnapshot, config: TaskKindConfig) {
 
 /**
  * 从主进程快照恢复任务列表。
- * 刷新不会清空主进程实际运行的 ffmpeg，任务状态仍以主进程为准。
+ * 刷新不会清空主进程实际运行的任务，任务状态仍以主进程为准。
  * silent 用于播放窗：它只做静默镜像，不重复弹完成提示。
  */
 async function restoreTasks(kind: TaskKind, silent: boolean) {
@@ -229,6 +238,11 @@ async function restoreTasks(kind: TaskKind, silent: boolean) {
 /** 该直播/回放的任务是否正在运行：供播放器按钮展示状态 */
 function isTaskRunning(kind: TaskKind, liveId: string): boolean {
   return taskConfigs[kind].list.value.some(task => task.liveId === liveId && task.status === 'running')
+}
+
+/** 该直播/回放的任务状态（没有任务时为 undefined）：按钮要区分「运行中」与「结束中」 */
+function getTaskStatus(kind: TaskKind, liveId: string): TaskStatus | undefined {
+  return taskConfigs[kind].list.value.find(task => task.liveId === liveId)?.status
 }
 
 /**
@@ -280,6 +294,7 @@ export function useTasksStore() {
     handleTask,
     removeTask,
     isTaskRunning,
+    getTaskStatus,
     stopTaskByLiveId,
     /** 打开保存目录；task-runtime 保持无 UI 依赖，失败提示由这里注入 */
     openSaveDirectory: (task: TaskState) => openSaveDirectory(task, () => {

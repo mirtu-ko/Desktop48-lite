@@ -21,7 +21,6 @@ use serde_json::{Map, Value, json};
 /// 配置键与默认值，与 `common/app-config.ts` 同源。
 pub const CONFIG_KEYS: &[&str] = &[
     "downloadDirectory",
-    "ffmpegDirectory",
     "danmakuPlacement",
     "floatTopmost",
     "messageFontSize",
@@ -851,7 +850,6 @@ fn flag_key(kind: &str) -> Result<&'static str, String> {
 fn config_default(key: &str) -> Option<&'static str> {
     match key {
         "downloadDirectory" => Some(""),
-        "ffmpegDirectory" => Some(""),
         "danmakuPlacement" => Some("video"),
         "floatTopmost" => Some("playing"),
         "messageFontSize" => Some("normal"),

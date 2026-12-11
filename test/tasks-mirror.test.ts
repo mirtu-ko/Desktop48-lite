@@ -115,6 +115,80 @@ describe('跨窗口任务镜像', () => {
     expect(store.useTasksStore().recordTasks.value[0].elapsed).toBeUndefined()
   })
 
+  it('Error 事件带 cancelled=true：是「已取消」而不是「失败」', async () => {
+    const store = await loadStore()
+    broadcast('recordTaskStarted', snapshot())
+
+    // 第三个参数由 Rust 的 Event::Error{cancelled} 决定（用户点了「结束」）
+    broadcast('recordTaskError', [LIVE_ID, '[recordTask] 录制已停止', true])
+
+    const [task] = store.useTasksStore().recordTasks.value
+    expect(task.status).toBe('cancelled')
+    // 取消不留失败原因：卡片渲染的是灰色「已取消」，不该挂一行红字
+    expect(task.error).toBeUndefined()
+  })
+
+  it('Error 事件带 cancelled=false：记为失败并保留原因', async () => {
+    const store = await loadStore()
+    broadcast('recordTaskStarted', snapshot())
+
+    broadcast('recordTaskError', [LIVE_ID, '[recordTask] RTMP 服务器拒绝播放', false])
+
+    const [task] = store.useTasksStore().recordTasks.value
+    expect(task.status).toBe('failed')
+    expect(task.error).toBe('[recordTask] RTMP 服务器拒绝播放')
+  })
+
+  it('点结束先变「结束中」，等主进程定性：取消 → 已取消', async () => {
+    const store = await loadStore()
+    const tasks = store.useTasksStore()
+    broadcast('downloadTaskStarted', snapshot({ kind: 'download', filename: 'a.mp4' }))
+
+    tasks.stopTaskByLiveId('download', LIVE_ID)
+
+    // 停止请求已发出但结论未知：既不是运行中，也不能先斩后奏写「已取消」
+    expect(tasks.downloadTasks.value[0].status).toBe('stopping')
+    expect(tasks.isTaskRunning('download', LIVE_ID)).toBe(false)
+    // 结束中再点一次不能重复下发 stop
+    expect(() => tasks.stopTaskByLiveId('download', LIVE_ID)).not.toThrow()
+
+    broadcast('downloadTaskError', [LIVE_ID, '[downloadTask] 已停止下载（已下载的部分已保留，可播放）', true, '/Users/z/Downloads/a.mp4'])
+
+    const [task] = tasks.downloadTasks.value
+    expect(task.status).toBe('cancelled')
+    expect(task.error).toBeUndefined()
+    // 中途停止会保留已下载的部分（收尾成可播放的 MP4），所以路径要留着给「打开文件夹」
+    expect(task.filePath).toBe('/Users/z/Downloads/a.mp4')
+  })
+
+  it('取消但没有产物时不留路径：卡片不给「打开文件夹」', async () => {
+    const store = await loadStore()
+    const tasks = store.useTasksStore()
+    broadcast('downloadTaskStarted', snapshot({ kind: 'download', filename: 'a.mp4' }))
+
+    tasks.stopTaskByLiveId('download', LIVE_ID)
+    broadcast('downloadTaskError', [LIVE_ID, '[downloadTask] 下载已取消', true, ''])
+
+    expect(tasks.downloadTasks.value[0].filePath).toBe('')
+  })
+
+  it('录制点结束后主进程以 End 收尾：保留文件，显示「已完成」', async () => {
+    const store = await loadStore()
+    const tasks = store.useTasksStore()
+    broadcast('recordTaskStarted', snapshot())
+
+    tasks.stopTaskByLiveId('record', LIVE_ID)
+    expect(tasks.recordTasks.value[0].status).toBe('stopping')
+
+    // 录制停止后已录到的部分是有效产物，主进程按成功结束
+    broadcast('recordTaskEnd', [LIVE_ID, '/Users/z/Downloads/a.flv'])
+
+    const [task] = tasks.recordTasks.value
+    expect(task.status).toBe('finished')
+    // 有「打开文件夹」才说明产物可用，这正是停止后最想看到的
+    expect(task.filePath).toBe('/Users/z/Downloads/a.flv')
+  })
+
   it('录制与下载各存一份镜像：同一 liveId 的 End 只复位自己那一类', async () => {
     const store = await loadStore()
     broadcast('downloadTaskStarted', snapshot({ kind: 'download', filename: 'a.mp4' }))

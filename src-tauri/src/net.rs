@@ -82,7 +82,7 @@ pub fn is_allowed_https_url(url: &str) -> bool {
 
 /// 直播拉流白名单（对照 Electron `isAllowedStreamUrl`）：
 /// `rtmp://` 只认 `.48.cn` / `.snh48.com` 后缀，http(s) 源与通用 HTTP 白名单同口径。
-/// 渲染层传入的地址会直接交给 FFmpeg，不校验就等于把主进程变成任意地址的代理。
+/// 渲染层传入的地址会直接交给内置拉流/下载器，不校验就等于把主进程变成任意地址的代理。
 pub fn is_allowed_stream_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|parsed| {
         let Some(host) = parsed.host_str() else {
@@ -90,13 +90,21 @@ pub fn is_allowed_stream_url(url: &str) -> bool {
         };
         let host = host.to_ascii_lowercase();
         match parsed.scheme() {
-            "rtmp" => [".48.cn", ".snh48.com"]
-                .iter()
-                .any(|suffix| host.ends_with(suffix)),
+            "rtmp" => {
+                // 单测会用本机回环起一个迷你 RTMP 服务器；生产只允许站内域名。
+                (cfg!(test) && is_loopback_host(&host))
+                    || [".48.cn", ".snh48.com"]
+                        .iter()
+                        .any(|suffix| host.ends_with(suffix))
+            }
             "http" | "https" => is_http_scheme(&parsed) && is_allowed_host(&host),
             _ => false,
         }
     })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
 }
 
 fn needs_app_identity(url: &str) -> bool {
@@ -523,6 +531,70 @@ pub async fn request(
     }
 
     Ok(response)
+}
+
+/// 取原始字节（HLS 分片 / 播放列表）：与 `request` 共用白名单与出口闸门，
+/// 但**不做 UTF-8 转换**——分片是 TS 字节流，走 `String` 会被 lossy 替换成乱码。
+///
+/// `max_bytes` 由调用方给：播放列表几百字节，分片几 MB。
+pub async fn fetch_bytes(
+    client: &reqwest::Client,
+    gate: &NetGate,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    fetch_bytes_with_timeout(client, gate, url, max_bytes, REQUEST_TIMEOUT).await
+}
+
+/// 同上，但单独指定整体超时：分片体积比业务接口大一个量级，慢网下 20s 不够。
+pub async fn fetch_bytes_with_timeout(
+    client: &reqwest::Client,
+    gate: &NetGate,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    if !is_allowed_http_url(url) {
+        return Err(format!("请求被拒绝：域名不在白名单中 ({url})"));
+    }
+    let host = host_of(url).ok_or_else(|| "URL 解析失败".to_string())?;
+    let _permit = gate.acquire(&host).await?;
+
+    let attempt = async {
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|err| format!("请求失败: {err}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("请求失败（{}）: {url}", status.as_u16()));
+        }
+        // 有 Content-Length 时提前拒绝，省掉一次读满再报错
+        if let Some(length) = response.content_length()
+            && length > max_bytes as u64
+        {
+            return Err(format!("响应体超过上限（{max_bytes} 字节）: {url}"));
+        }
+
+        let mut data = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| format!("读取响应失败: {err}"))?
+        {
+            data.extend_from_slice(&chunk);
+            if data.len() > max_bytes {
+                return Err(format!("响应体超过上限（{max_bytes} 字节）: {url}"));
+            }
+        }
+        Ok::<Vec<u8>, String>(data)
+    };
+
+    tokio::time::timeout(timeout, attempt)
+        .await
+        .map_err(|_| format!("请求超时（{}ms）: {url}", timeout.as_millis()))?
 }
 
 /// `imageDataUrl`：取图片二进制并转 data URL。

@@ -5,7 +5,6 @@
  * - 分组内容都在 components/setting/*，本文件只做导航与跨组共享状态。
  */
 import { useAppConfig } from '@renderer/composables/use-app-config'
-import { useFfmpegSetup } from '@renderer/composables/use-ffmpeg-setup'
 import { usePocketFollowSync } from '@renderer/composables/use-pocket-follow'
 import { ensureFloatTopmost } from '@renderer/stores/float-topmost'
 import { useBlockedMembersStore } from '@renderer/stores/member-flags'
@@ -27,7 +26,7 @@ import { usePocketCheckIn } from '../composables/use-pocket-checkin'
  *
  * 拆分口径（组件 → 数据来源）：
  * - SettingAccount  账号：use-pocket-account（登录态 / 登录 / 验证）
- * - SettingMedia    播放与文件：use-app-config、use-ffmpeg-setup、stores/float-topmost
+ * - SettingMedia    播放与文件：use-app-config、stores/float-topmost
  * - SettingContent  内容与可见性：stores/member-flags
  * - SettingApp      应用：版本、网络诊断
  * - SettingAbout    关于：data/setting-links 的静态清单
@@ -43,8 +42,6 @@ const router = useRouter()
 
 /** 下载目录（SettingMedia 使用） */
 const appConfig = useAppConfig()
-/** FFmpeg 环境（SettingMedia 使用；启动门禁 Initialize 用同一判定口径） */
-const ffmpeg = useFfmpegSetup()
 /** 屏蔽名单（SettingContent 使用） */
 const { blockedMembers, refreshBlockedMembers, unblockMember, clearBlockedMembers } = useBlockedMembersStore()
 /** 口袋关注同步：启动时静默拉取一次，验证弹窗里也能手动拉 */
@@ -124,8 +121,6 @@ const settingRootRef = ref<HTMLElement | null>(null)
 onMounted(async () => {
   await appConfig.loadAppConfig()
   await ensureFloatTopmost()
-  // FFmpeg 就绪状态每次都重新判定：目录可能在应用之外被删除或移动
-  await ffmpeg.refresh()
   await refreshBlockedMembers()
   await refreshPocketAuthState()
   // 已登录则静默拉取一次口袋关注（friends/id 一次性返回，无分页成本）
@@ -251,7 +246,7 @@ function scrollToGroup(id: string) {
           @check-in="handleCheckIn"
           @sync-follow="handleSyncFollow"
         />
-        <SettingMedia :app-config="appConfig" :ffmpeg="ffmpeg" />
+        <SettingMedia :app-config="appConfig" />
         <SettingContent
           :blocked-members="blockedMembers"
           @unblock="handleUnblock"

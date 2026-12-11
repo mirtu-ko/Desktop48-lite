@@ -289,19 +289,6 @@ pub fn open_with_default_app(target: &str) -> std::io::Result<std::process::Exit
     }
 }
 
-/// Windows 下隐藏控制台子进程窗口（如 `ffmpeg.exe`）。
-pub fn hide_console_window(command: &mut tokio::process::Command) {
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = command;
-    }
-}
-
 /// 文件系统是否按大小写不敏感比较（Windows）。
 pub fn path_case_insensitive() -> bool {
     cfg!(target_os = "windows")

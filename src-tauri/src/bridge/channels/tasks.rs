@@ -1,11 +1,10 @@
-//! 下载 / 录制任务：两组共用一套机制，差别只在 ffmpeg 输出参数。
+//! 下载 / 录制任务：回放走内置 HLS 下载，直播录制走内置 RTMP 拉流，均不依赖 FFmpeg。
 //!
 //! 事件与参数口径与 `src/bridge.ts` 的通道表一致；`mod.rs` 的 `dispatch_from` 只做权限收敛与转调。
 
 use serde_json::Value;
 
 use super::super::{BridgeContext, arg, to_value};
-use crate::ffmpeg;
 
 pub(crate) async fn dispatch(
     ctx: &BridgeContext,
@@ -15,7 +14,7 @@ pub(crate) async fn dispatch(
 ) -> Result<Value, String> {
     match channel {
         // ===== 下载 / 录制任务 =====
-        // 两组共用同一套机制，差别只在 ffmpeg 输出参数（见 tasks.rs 的 TaskKind）
+        // 两组共用同一套机制，差别只在产物格式（见 tasks.rs 的 TaskKind）
         "downloadTaskStart" | "recordTaskStart" => {
             let kind = if channel == "recordTaskStart" {
                 crate::tasks::TaskKind::Record
@@ -31,11 +30,8 @@ pub(crate) async fn dispatch(
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
-            let ffmpeg_dir = ctx.db.with(ffmpeg::ffmpeg_dir);
-            let binary = ffmpeg::resolve(&ffmpeg_dir)
-                .map_err(|reason| format!("{reason}，请在「设置」中下载或重新选择 FFmpeg 目录"))?;
             ctx.tasks
-                .start(kind, &url, &filename, &live_id, &save_dir, &binary)
+                .start(kind, &url, &filename, &live_id, &save_dir)
                 .await
                 .map(Value::String)
         }

@@ -21,7 +21,7 @@ import { ref, watch } from 'vue'
  * 播放器在 use-live-player，重试在 use-stream-retry，三者由 LivePlayer.vue 编排。
  *
  * 两个方向相反的「地址」不要搞混：
- * - 入参 / LiveDetailView.playStreamPath = rtmp://...   远程源，喂给主进程的 FFmpeg
+ * - 入参 / LiveDetailView.playStreamPath = rtmp://...   远程源，交给主进程的内置 RTMP 客户端
  * - 出参 localPlaybackUrl            = http://127.0.0.1 本地地址，喂给 mpegts 播放器
  */
 export function useLiveSession(options: {
@@ -140,7 +140,7 @@ export function useLiveSession(options: {
       void refreshChatroomId()
   })
 
-  /** 停掉当前会话并等待主进程确认（重建流之前调用，确保旧 FFmpeg 已退出） */
+  /** 停掉当前会话并等待主进程确认（重建流之前调用，确保旧拉流会话已退出） */
   async function stopCurrentLiveStream() {
     const currentLiveId = activeSessionLiveId.value
     if (!currentLiveId)
@@ -162,7 +162,7 @@ export function useLiveSession(options: {
     let result
     try {
       // ★ 跨进程：preload/index.ts → main/stream.ts 的 'createLiveStream' handler。
-      // 主进程只登记 { liveId → rtmpUrl } 并返回本地地址，此时 FFmpeg 尚未启动；
+      // 主进程只登记 { liveId → rtmpUrl } 并返回本地地址，此时还没有开始拉流；
       // 真正 spawn 发生在播放器 GET 这个地址时（见 main/http-server.ts）
       result = await window.mainAPI.createLiveStream(rtmpUrl, options.liveId())
     }

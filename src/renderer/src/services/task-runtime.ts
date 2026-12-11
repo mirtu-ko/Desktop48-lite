@@ -9,20 +9,41 @@ export interface TaskChannelAdapter {
   start: (_url: string, _filename: string, _liveId: string) => Promise<any>
   progress: (_callback: (_liveId: string, _time: string) => void) => () => void
   end: (_callback: (_liveId: string, _filePath: string) => void) => () => void
-  error: (_callback: (_liveId: string, _error: any) => void) => () => void
+  error: (_callback: (_liveId: string, _error: any, _cancelled: boolean, _filePath?: string) => void) => () => void
   stop: (_liveId: string) => void
 }
 
 /**
  * 任务状态。
  * - starting：启动请求已发出、尚未确认（startTask 的多次 IPC 往返都在此期间）
- * - running：主进程 ffmpeg 正在跑
- * - finished：已完成 / 被停止 / 出错（三者都终止任务，故共用一个状态）
+ * - running：主进程正在跑（内置 HLS 下载 / RTMP 拉流）
+ * - finished：产物已落盘，可以打开目录
+ * - stopping：已发出停止请求，等主进程回报结果（录制停止后文件可能是完整的，所以不能先斩后奏）
+ * - cancelled：用户主动停止；已下完 / 已录到的部分若被保留（`filePath` 非空）仍可打开
+ * - failed：出错终止，`error` 里是主进程给的原因
+ *
+ * 后三者都是终态、都终止任务，但**必须区分**：早先它们共用一个 `finished`，
+ * 结果被取消/失败的卡片和成功的一模一样显示绿色「已完成」，用户点开文件夹却是空的。
  *
  * starting 与 running 必须分开：只有 starting 可以再次发起（见 stores/tasks 的 handleTask），
- * 否则这段拉起窗口内的重复点击会启动第二个写同一文件的 ffmpeg。
+ * 否则这段拉起窗口内的重复点击会启动第二个写同一文件的任务。
  */
-export type TaskStatus = 'starting' | 'running' | 'finished'
+export type TaskStatus = 'starting' | 'running' | 'stopping' | 'finished' | 'cancelled' | 'failed'
+
+/** 是否还在进行中（启动中 / 运行中 / 结束中）：决定按钮显示「下载」还是「取消」、卡片是否给「结束」 */
+export function isTaskActive(status: TaskStatus): boolean {
+  return status === 'starting' || status === 'running' || status === 'stopping'
+}
+
+/** 已发出停止请求、正在等主进程收尾（按钮该禁用，不能再点） */
+export function isTaskStopping(status: TaskStatus): boolean {
+  return status === 'stopping'
+}
+
+/** 是否已是终态：终态才允许「移除」，也才允许同 liveId 重新发起 */
+export function isTaskSettled(status: TaskStatus): boolean {
+  return !isTaskActive(status)
+}
 
 /**
  * 一个下载/录制任务的完整状态：**普通对象，没有任何方法**。
@@ -44,12 +65,16 @@ export interface TaskState {
   saveDirectory: string
   status: TaskStatus
   /**
-   * ffmpeg 心跳上报的已处理时长（`time=xx:xx:xx.xx` 原样）。
+   * 主进程心跳上报的已处理时长（`HH:MM:SS.ss` 原样）。
    * 仅运行中有值，任务结束即清空。
    * 不落盘，故页面刷新后需等下一个心跳才恢复；Progress 事件跨窗广播，
    * 播放窗发起的录制，主窗口的镜像卡片同样能显示。
    */
   elapsed?: string
+  /** 失败原因（仅 `failed`；主进程 Error 事件携带，如「分片下载失败…」） */
+  error?: string
+  /** 停止后的兜底计时器：主进程没回报结果时把任务定为「已取消」（基础设施字段） */
+  stopTimer?: ReturnType<typeof setTimeout>
   /** 已注册的 IPC 监听器取消函数（基础设施字段，不是业务数据）：任务终止时清空，避免泄漏 */
   unsubscribers: Array<() => void>
 }
@@ -77,6 +102,36 @@ function cleanupListeners(task: TaskState) {
   task.unsubscribers.length = 0
 }
 
+/** 停止后的兜底时长：主进程 250ms 轮询取消标记，这里留足收尾余量 */
+const STOP_FALLBACK_MS = 12_000
+
+function clearStopTimer(task: TaskState) {
+  if (task.stopTimer !== undefined) {
+    clearTimeout(task.stopTimer)
+    task.stopTimer = undefined
+  }
+}
+
+/**
+ * 停止后的兜底：主进程若既不回 End 也不回 Error（卡死 / 进程已被带走），
+ * 12 秒后自己收尾成「已取消」，别让卡片永远停在「结束中」。
+ */
+function armStopFallback(task: TaskState, logTag: string) {
+  clearStopTimer(task)
+  task.stopTimer = setTimeout(() => {
+    task.stopTimer = undefined
+    if (!isTaskStopping(task.status))
+      return
+    task.status = 'cancelled'
+    task.error = undefined
+    task.elapsed = undefined
+    // 没等到主进程的结论，产物状态未知：不给「打开文件夹」
+    task.filePath = ''
+    cleanupListeners(task)
+    debugLog('tasks', `[${logTag}] 停止超时，按已取消收尾`)
+  }, STOP_FALLBACK_MS)
+}
+
 /**
  * 「任务已登记」快照并入本地镜像的处置：
  * - skip：本窗口已在跟踪该任务
@@ -102,7 +157,7 @@ export function decideTaskMerge(list: readonly TaskState[], snapshot: TaskSnapsh
 }
 
 /**
- * 注册进度（ffmpeg 心跳）监听器；start 与 restore 共用。
+ * 注册进度（主进程心跳）监听器；start 与 restore 共用。
  *
  * 事件带 liveId：同一窗口可能同时镜像多个任务（下载页分区展示录制与回放下载），
  * 只接受属于本任务的那条心跳。
@@ -117,7 +172,7 @@ function subscribeProgress(
       return
     // 心跳直接写回 task 字段：TaskState 是 reactive 对象，赋值即触发视图更新
     task.elapsed = time
-    // progress 每个 ffmpeg 心跳都触发，用 debug 门控避免生产环境控制台被刷屏
+    // progress 每次心跳都触发，用 debug 门控避免生产环境控制台被刷屏
     debugLog('tasks', `[${logTag}] task progress:`, liveId, time)
   }))
 }
@@ -136,19 +191,32 @@ function subscribeEndEvents(
     if (liveId !== task.liveId)
       return
     task.filePath = filePath
+    // 停止请求也可能以「成功」收尾（录制已录到的部分要保留），所以终态以主进程为准
     task.status = 'finished'
+    task.error = undefined
     task.elapsed = undefined
     cleanupListeners(task)
+    clearStopTimer(task)
     onEnd?.(task)
     debugLog('tasks', `[${logTag}] task end:`, liveId)
   }))
-  task.unsubscribers.push(channels.error((liveId: string, error: any) => {
+  task.unsubscribers.push(channels.error((liveId: string, error: any, cancelled: boolean, filePath?: string) => {
     if (liveId !== task.liveId)
       return
     console.error(`[${logTag}] task error`, error)
-    task.status = 'finished'
-    task.elapsed = undefined
+    // 主进程只发一个 Error 事件，`cancelled` 区分「用户停止」与「真失败」：
+    // 取消是正常操作（灰），失败才需要红 + 原因
+    task.status = cancelled ? 'cancelled' : 'failed'
+    task.error = cancelled ? undefined : String(error ?? '')
+    // 停止后主进程可能已经把已写的部分收尾成了能播的成品（HLS 合并 / 录制），
+    // 这时路径要留着，卡片才能给「打开文件夹」；没有产物时主进程给空串
+    if (cancelled)
+      task.filePath = String(filePath ?? '')
+    // 保留 elapsed：取消时卡片还会显示「已下载 00:12:30.00」，正是用户想知道的时长
+    if (!cancelled)
+      task.elapsed = undefined
     cleanupListeners(task)
+    clearStopTimer(task)
   }))
 }
 
@@ -165,7 +233,7 @@ export async function startTask(
   onEnd?: TaskEndListener,
 ): Promise<void> {
   // 同步置 starting（下方全是异步往返）：这段时间若状态还是「可发起」，
-  // 重复触发会再走一遍启动，拉起两个写同一文件的 ffmpeg
+  // 重复触发会再走一遍启动，拉起两个写同一文件的任务
   task.status = 'starting'
 
   try {
@@ -177,16 +245,17 @@ export async function startTask(
     // ★ 跨进程：路径拼接交给主进程，避免渲染层猜测平台分隔符（对端 main/ipc/register-system-ipc.ts）
     task.filePath = await window.mainAPI.pathJoin(task.saveDirectory, task.filename)
 
-    // 先注册监听器，避免 ffmpeg 启动后立即发送的事件丢失
+    // 先注册监听器，避免拉流/下载启动后立即发送的事件丢失
     subscribeProgress(task, channels, logTag)
     subscribeEndEvents(task, channels, logTag, onEnd)
 
     debugLog('tasks', `[${logTag}] task start:`, task.url, task.filename, task.liveId)
     await channels.start(task.url, task.filename, task.liveId)
 
-    // 启动期间被结束：此时主进程才挂好 stop 监听，补发一次（stopTask 不会提前下发）。
-    // as 是因为 TS 仍按上面那句 'starting' 赋值收窄，而状态在 await 期间可能已被 stopTask 改写
-    if ((task.status as TaskStatus) === 'finished') {
+    // 启动期间被结束（停止 / 失败）：主进程此时才挂好 stop 监听，补发一次
+    // （stopTask 对 starting 不下发，否则指令会落在监听挂上之前丢掉）。
+    // 监听器在上面已注册，所以停止请求的最终结论（End / Error）不会漏掉。
+    if (!isTaskActive(task.status) || isTaskStopping(task.status)) {
       channels.stop(task.liveId)
       return
     }
@@ -195,15 +264,29 @@ export async function startTask(
   catch (error) {
     cleanupListeners(task)
     // 启动失败也是终态：留在 starting 会让同 liveId 永远无法再次发起
-    task.status = 'finished'
+    task.status = 'failed'
     console.error(`[${logTag}] task start failed`, error)
     throw error
   }
 }
 
+/** 主进程快照的 status（`running` / `finish` / `cancelled` / `error`）→ 渲染层状态 */
+function snapshotStatus(status: string): TaskStatus {
+  switch (status) {
+    case 'running':
+      return 'running'
+    case 'cancelled':
+      return 'cancelled'
+    case 'error':
+      return 'failed'
+    default:
+      return 'finished'
+  }
+}
+
 /**
  * 从主进程快照恢复任务状态。
- * 渲染端刷新（F5）后原页面与监听器已销毁，主进程 ffmpeg 仍在运行；
+ * 渲染端刷新（F5）后原页面与监听器已销毁，主进程任务仍在运行；
  * 这里根据快照重建状态，若任务仍在运行则重新订阅心跳与结束事件以续接其生命周期。
  *
  * 跨窗镜像同样走这里（stores/tasks.ts 的 mergeStartedTask / restoreTasks）：
@@ -218,7 +301,8 @@ export function restoreTask(
 ): void {
   task.saveDirectory = snapshot.saveDirectory
   task.filePath = snapshot.filePath
-  task.status = snapshot.status === 'running' ? 'running' : 'finished'
+  task.status = snapshotStatus(snapshot.status)
+  task.error = task.status === 'failed' ? snapshot.error : undefined
   if (task.status === 'running') {
     subscribeProgress(task, channels, logTag)
     subscribeEndEvents(task, channels, logTag, onEnd)
@@ -227,14 +311,19 @@ export function restoreTask(
 
 /** 停止任务：已是终态则什么都不做 */
 export function stopTask(task: TaskState, channels: TaskChannelAdapter, logTag: string): void {
-  if (task.status === 'finished')
+  // 结束中再点一次没有意义（否则会重复下发 stop）
+  if (isTaskSettled(task.status) || isTaskStopping(task.status))
     return
   // 启动中主进程还没挂上 stop 监听，此刻下发会丢；由 startTask 在 start 返回后补发
   if (task.status === 'running')
     channels.stop(task.liveId)
-  task.status = 'finished'
-  cleanupListeners(task)
-  debugLog('tasks', `[${logTag}] task stop`)
+  // 不直接判「已取消」：录制停止后已录到的部分是**有效产物**，主进程会以 End 收尾，
+  // 于是卡片应该显示「已完成」并给「打开文件夹」。真相留给 End / Error 事件，
+  // 这里只进中间态并挂兜底计时器（监听器必须保留，否则收不到那个 End）。
+  task.status = 'stopping'
+  task.error = undefined
+  armStopFallback(task, logTag)
+  debugLog('tasks', `[${logTag}] task stop requested`)
 }
 
 /**

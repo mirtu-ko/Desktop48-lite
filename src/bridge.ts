@@ -6,7 +6,6 @@ import type {
   AllMembersPayload,
   AppInfo,
   ConfigKey,
-  FfmpegStatus,
   LiveStreamSession,
   MemberFlag,
   MemberFlagKind,
@@ -199,7 +198,7 @@ export interface Channels {
   copyImageToClipboard: ChannelSpec<[dataUrl: string], null>
   /** PNG data URL → 原生保存对话框；取消返回 null */
   saveImageFile: ChannelSpec<[dataUrl: string, suggestedName: string], string | null>
-  // ===== 下载 / 录制任务（ffmpeg 子进程，事件走 downloadTask* / recordTask*）=====
+  // ===== 下载 / 录制任务（内置 HLS / RTMP，事件走 downloadTask* / recordTask*）=====
   /** 起任务；返回输出文件绝对路径。失败抛错（地址白名单 / 文件名 / 目录 / 并发上限） */
   downloadTaskStart: ChannelSpec<[url: string, filename: string, liveId: string], string>
   downloadTaskStop: ChannelSpec<[liveId: string], null>
@@ -269,13 +268,9 @@ export interface Channels {
   pocketDanmakuStop: ChannelSpec<[chatroomId: string], null>
   /** 播放窗置顶偏好（always / playing / never）；写库 + 立即作用到窗口 */
   floatWindowSetTopmostPreference: ChannelSpec<[topmost: 'always' | 'playing' | 'never'], null>
-  /** FFmpeg 环境状态：省略 dir 时校验当前生效配置 */
-  getFfmpegStatus: ChannelSpec<[dir?: string], FfmpegStatus>
-  /** 一键下载 ffmpeg-static 预编译二进制，返回所在目录（进度走 ffmpegDownloadProgress 事件） */
-  downloadFfmpeg: ChannelSpec<[], string>
   /** 原生目录选择；取消返回 null */
   selectDirectory: ChannelSpec<[], string | null>
-  /** 登记直播会话并返回本地 HTTP-FLV 地址（FFmpeg 在播放器 GET 时才启动） */
+  /** 登记直播会话并返回本地 HTTP-FLV 地址（内置 RTMP 在播放器 GET 时启动） */
   createLiveStream: ChannelSpec<[rtmpUrl: string, liveId: string], LiveStreamSession>
   /** 撤销直播会话并中止在途转流 */
   stopLiveStream: ChannelSpec<[liveId: string], null>

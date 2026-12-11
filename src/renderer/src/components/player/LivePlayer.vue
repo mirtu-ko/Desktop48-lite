@@ -903,7 +903,7 @@ async function handleLiveRestream() {
 // 录制发起流程由 useMediaDownload 统一处理（目录校验 / 文件名 / 任务下发与回放下载共用）；
 // 录制走原始 RTMP 地址直存文件，和页面播放的 HTTP-FLV 链路保持解耦。
 // 状态查询与停止取共享任务 store：任务由谁发起、下载页是否挂载都不影响这里
-const { running: recording, onActionClick: onRecordClick } = useMediaDownload({
+const { running: recording, busy: recordBusy, onActionClick: onRecordClick } = useMediaDownload({
   kind: 'record',
   liveId: () => props.liveId,
   getRealName: () => realName.value,
@@ -1165,7 +1165,8 @@ onUnmounted(() => {
         <button
           class="action-btn action-btn--record"
           :class="{ 'is-active': recording }"
-          :title="recording ? '录制中，点击结束' : '录制'"
+          :disabled="recordBusy"
+          :title="recording ? '录制中，点击结束' : recordBusy ? '正在启动录制…' : '录制'"
           :aria-label="recording ? '结束录制' : '录制'"
           @click="onRecordClick"
         >

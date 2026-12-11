@@ -12,7 +12,6 @@ import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 
 /** 事件通道（与 Electron `IpcEventMap` 同名）。 */
 const EVENT_CHANNELS = new Set<string>([
-  'ffmpegDownloadProgress',
   'roomAlbumDownloadProgress',
   'windowOnMaximizeChange',
   'windowOnTopmostChange',

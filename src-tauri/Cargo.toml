@@ -46,13 +46,13 @@ tauri-plugin-dialog = "2"
 # 图片剪贴板走官方插件：不再为 macOS/Windows 各写一套 osascript / PowerShell，
 # 也补上 Linux 的图像剪贴板能力。
 tauri-plugin-clipboard-manager = "2"
-# 必须单实例：二次启动会复制未读轮询与 FFmpeg 转流。
+# 必须单实例：二次启动会复制未读轮询与本地流媒体服务。
 # 必须第一个注册，第二实例才能在主进程初始化前被拦下并唤回主窗。
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "io-util", "sync", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "io-util", "sync", "fs"] }
 httpdate = "1"
 base64 = "0.22"
 # 口袋48 密码登录：官方 AES/ECB/PKCS5 加密（见 pocket.rs 的 encrypt_password）
@@ -67,6 +67,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 brotli = "9.1.3"
 futures-util = "0.3.34"
+rml_rtmp = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["apple-native"] }

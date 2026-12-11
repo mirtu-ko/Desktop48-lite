@@ -1,20 +1,19 @@
 //! 本地 HTTP-FLV 直播转流服务（对照 Electron `src/main/stream.ts` + `http-server.ts`）。
 //!
 //! 渲染层不直接接触 RTMP：`createLiveStream` 只登记 `liveId → rtmpUrl` 并返回本地地址，
-//! 播放器 GET 本地地址时才 spawn 一个 FFmpeg，把 stdout 原样作为 `video/x-flv` 输出。
-//! 这样既能让 WebView 播放直播，也把 FFmpeg 生命周期收在主进程里。
+//! 播放器 GET 本地地址时才由内置 RTMP 客户端（`crate::rtmp`）拉流并封装为 `video/x-flv` 输出。
+//! 这样既能让 WebView 播放直播，也把拉流生命周期收在主进程里。
 //!
-//! 与 Electron 版对齐的行为：
-//! - 只监听 `127.0.0.1`，端口由系统分配（`bind :0`），不再抢占固定 8080–8090；
-//! - 播放路径带 per-session token：只有拿到 `createLiveStream` 返回值的一方才能触发 FFmpeg；
+//! 行为约定：
+//! - 只监听 `127.0.0.1`，端口由系统分配（`bind :0`），不抢占固定 8080–8090；
+//! - 播放路径带 per-session token：只有拿到 `createLiveStream` 返回值的一方才能触发拉流；
 //! - Origin 白名单只放 Tauri WebView 与开发服务器；
-//! - 每个播放请求一个 FFmpeg，客户端断开 / 10 秒无数据即结束响应并杀进程；
+//! - 每个播放请求一条拉流任务，客户端断开 / 10 秒无数据即结束响应并取消拉流；
 //! - **首帧门控**：拿到第一块数据才发 200，上游拒连 / 未开播时回 502、迟迟不来回 504；
-//! - `stopLiveStream` 立即撤销会话并中止所有在途转流。
+//! - `stopLiveStream` 立即撤销会话并中止所有在途拉流。
 
 use std::collections::HashMap;
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,25 +26,22 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::net;
 
 pub const SERVER_HOST: &str = "127.0.0.1";
-/// 首帧迟迟不来 / 上游 TCP 活着但不再吐数据时，主动结束响应，交给播放器重连。
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-/// 等首帧的上限，**必须小于** `STREAM_IDLE_TIMEOUT`：转流任务自己的空闲超时也会在
+/// 等首帧的上限，**必须小于** `STREAM_IDLE_TIMEOUT`：拉流任务自己的空闲超时也会在
 /// 首块数据前触发，两个计时器同时到点就分不清该回 504 还是 502 了。
 #[cfg(not(test))]
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
-/// 单测缩短超时，但留出 macOS 首次执行脚本的安全扫描余量（~0.45s）。
 #[cfg(test)]
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
-/// 单场直播最多并发几条转流：播放器重连时新旧连接可能短暂并存，
-/// 留一点余量，但绝不能让人在本机循环 GET 把进程数打满（每个都是 FFmpeg）。
+/// 单场直播最多并发几条拉流：播放器重连时新旧连接可能短暂并存，
+/// 留一点余量，防止本机循环 GET 把会话打满。
 const MAX_STREAMS_PER_SESSION: usize = 3;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -58,18 +54,8 @@ pub struct LiveStreamSession {
 #[derive(Debug, Clone)]
 struct Session {
     input_url: String,
-    ffmpeg_path: PathBuf,
     /// 每次 `create_session` 重新生成；旧 token 立即失效（含在途连接的重连）。
     token: String,
-}
-
-/// 转流任务对「首帧」的唯一回报：响应头在此之前不发。
-/// 任务没回报就结束（sender 被 drop）等价于「FFmpeg 没吐数据就退出了」。
-enum FirstFrame {
-    /// 第一块 FLV 数据已进入响应通道
-    Ready,
-    /// 读 stdout 失败，附带错误文案
-    ReadError(String),
 }
 
 type ActiveEntry = (u64, watch::Sender<bool>);
@@ -131,7 +117,7 @@ impl Inner {
         }
     }
 
-    /// 该会话是否还能再起一条转流（每条 = 一个 FFmpeg 进程）。
+    /// 该会话是否还能再起一条拉流。
     fn has_capacity(&self, live_id: &str) -> bool {
         self.active
             .lock()
@@ -227,7 +213,7 @@ impl MediaServer {
         Ok(port)
     }
 
-    /// 登记或复用直播会话；不 spawn FFmpeg，真正拉流由播放器 GET 时触发。
+    /// 登记或复用直播会话；真正拉流由播放器 GET 时触发。
     ///
     /// 输入地址变化、或同一地址被重新登记时都会换发新 token：旧播放地址（含在途连接的重连）
     /// 立即失效，避免「已经切场了，旧页面还能把旧流拉起来」。
@@ -235,13 +221,15 @@ impl MediaServer {
         &self,
         live_id: &str,
         input_url: &str,
-        ffmpeg_path: PathBuf,
     ) -> Result<LiveStreamSession, String> {
         if !self.is_available() {
             return Err("本地流媒体服务尚未启动，无法播放直播".to_string());
         }
         if !net::is_allowed_stream_url(input_url) {
             return Err(format!("直播流地址不在允许范围内: {input_url}"));
+        }
+        if !crate::rtmp::is_rtmp_url(input_url) {
+            return Err(format!("仅支持 RTMP 直播流: {input_url}"));
         }
 
         let safe_id = safe_live_id(live_id);
@@ -268,7 +256,6 @@ impl MediaServer {
             safe_id.clone(),
             Session {
                 input_url: input_url.to_string(),
-                ffmpeg_path,
                 token: token.clone(),
             },
         );
@@ -298,7 +285,7 @@ impl MediaServer {
         }
     }
 
-    /// 应用退出前清理所有会话与转流。子进程另有 `kill_on_drop` 兜底。
+    /// 应用退出前清理所有会话与在途拉流。
     pub fn cleanup(&self) {
         self.inner
             .sessions
@@ -488,7 +475,7 @@ async fn live_flv(
         );
     };
 
-    // HEAD 不 spawn FFmpeg：探测可用性不应产生转流进程。
+    // HEAD 不触发拉流：探测可用性不应产生拉流会话。
     if method == Method::HEAD {
         let mut response = StatusCode::OK.into_response();
         response.headers_mut().insert(
@@ -502,7 +489,7 @@ async fn live_flv(
     if !inner.has_capacity(live_id) {
         return error_response(
             StatusCode::TOO_MANY_REQUESTS,
-            &format!("同一场直播的并发转流已达上限（{MAX_STREAMS_PER_SESSION}）"),
+            &format!("同一场直播的并发拉流已达上限（{MAX_STREAMS_PER_SESSION}）"),
             origin,
         );
     }
@@ -511,244 +498,121 @@ async fn live_flv(
         "[media] 收到播放请求: /live/{live_id}.flv origin={}",
         origin.unwrap_or("-")
     );
-    let mut command = Command::new(&session.ffmpeg_path);
-    command
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("warning")
-        .arg("-fflags")
-        .arg("nobuffer")
-        .arg("-flags")
-        .arg("low_delay")
-        .arg("-rtmp_live")
-        .arg("live")
-        .arg("-i")
-        .arg(&session.input_url)
-        .arg("-map")
-        .arg("0:v:0?")
-        .arg("-map")
-        .arg("0:a:0?")
-        .arg("-c:v")
-        .arg("copy")
-        .arg("-c:a")
-        .arg("copy")
-        .arg("-f")
-        .arg("flv")
-        .arg("pipe:1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    crate::platform::hide_console_window(&mut command);
 
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            eprintln!("[media] spawn FFmpeg 失败 ({live_id}): {err}");
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("启动 FFmpeg 失败: {err}"),
-                origin,
-            );
-        }
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.start_kill();
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "无法读取 FFmpeg 输出",
-            origin,
-        );
-    };
-    if let Some(stderr) = child.stderr.take() {
-        let live_id = live_id.to_string();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                eprintln!("[media] ffmpeg stderr ({live_id}): {line}");
-            }
-        });
-    }
-
-    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut wait_cancel = cancel_rx.clone();
     let active_id = inner.register_active(live_id, cancel_tx.clone());
-    // 首帧门控期间若客户端提前断开，drop 时立即取消并杀掉 FFmpeg。
-    struct CancelOnDrop {
-        sender: watch::Sender<bool>,
-        armed: bool,
-    }
-    impl Drop for CancelOnDrop {
-        fn drop(&mut self) {
-            if self.armed {
-                let _ = self.sender.send(true);
-            }
-        }
-    }
+    // 首帧门控期间若客户端提前断开，drop 时立即取消拉流。
     let mut cancel_guard = CancelOnDrop {
         sender: cancel_tx.clone(),
         armed: true,
     };
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
-    let (first_tx, first_rx) = oneshot::channel::<FirstFrame>();
-    let inner_for_task = inner.clone();
-    let live_id_owned = live_id.to_string();
+    let (tx, mut rx) = mpsc::channel::<Result<crate::rtmp::client::Chunk, std::io::Error>>(16);
 
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut first_tx = Some(first_tx);
-        loop {
-            tokio::select! {
-                changed = cancel_rx.changed() => {
-                    if changed.is_err() || *cancel_rx.borrow() {
-                        break;
-                    }
-                }
-                read = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stdout.read(&mut buf)) => {
-                    match read {
-                        Err(_) => {
-                            eprintln!("[media] {live_id_owned} 超过 {}ms 无流数据，结束响应", STREAM_IDLE_TIMEOUT.as_millis());
-                            break;
-                        }
-                        Ok(Ok(0)) => break,
-                        Ok(Ok(n)) => {
-                            // 首块数据**留在通道里**原样交给响应体，这里只回报「可以发 200 了」，
-                            // 免得为了先看一眼再拼回去而多拷一份字节。
-                            if let Some(sender) = first_tx.take() {
-                                let _ = sender.send(FirstFrame::Ready);
-                            }
-                            let chunk = Bytes::copy_from_slice(&buf[..n]);
-                            if tx.send(Ok(chunk)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Ok(Err(err)) => {
-                            eprintln!("[media] 读取 {live_id_owned} 流失败: {err}");
-                            if let Some(sender) = first_tx.take() {
-                                let _ = sender.send(FirstFrame::ReadError(err.to_string()));
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 客户端断开、空闲、上游结束或会话被 stop：都尽快结束 FFmpeg。
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        inner_for_task.unregister_active(&live_id_owned, active_id);
-        eprintln!("[media] {live_id_owned} 转流进程已退出");
-    });
+    if let Err(err) = spawn_native(
+        &inner,
+        live_id,
+        &session.input_url,
+        cancel_rx,
+        tx,
+        active_id,
+    ) {
+        inner.unregister_active(live_id, active_id);
+        let _ = cancel_tx.send(true);
+        eprintln!("[media] 启动拉流失败 ({live_id}): {err}");
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err, origin);
+    }
 
     // 首帧门控：拿到第一块数据才发 200。
     // 直接回 200 + 空流的话，上游拒连 / 流已结束时播放器会先当成「流已建立」，
     // 一路走到响应自然结束才报错；这里让失败在响应头阶段就变成真实状态码。
+    // 首块数据留在通道里，成功后原样拼到响应体最前面，不多拷一份。
     let first = tokio::select! {
-        // 会话被 stop（切场 / 关播放器）：转流已被取消，没有再等的意义
+        // 会话被 stop（切场 / 关播放器）：拉流已被取消，没有再等的意义
         _ = wait_cancel.changed() => {
             let _ = cancel_tx.send(true);
             return error_response(StatusCode::BAD_GATEWAY, "直播流已停止", origin);
         }
-        first = tokio::time::timeout(FIRST_FRAME_TIMEOUT, first_rx) => first,
+        first = tokio::time::timeout(FIRST_FRAME_TIMEOUT, rx.recv()) => first,
     };
     match first {
-        Ok(Ok(FirstFrame::Ready)) => {}
-        // 读 stdout 就失败了（管道被关等）：FFmpeg 已经起来但吐不出数据
-        Ok(Ok(FirstFrame::ReadError(err))) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("读取直播流失败: {err}"),
-                origin,
+        Ok(Some(Ok(chunk))) => {
+            cancel_guard.armed = false;
+            // 播放只吃字节：首块里的 elapsed 是录制才要的东西，这里直接丢
+            let stream = tokio_stream::once(Ok::<Bytes, std::io::Error>(chunk.bytes))
+                .chain(ReceiverStream::new(rx).map(|item| item.map(|chunk| chunk.bytes)));
+            let mut response = Response::new(Body::from_stream(stream));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("video/x-flv"),
             );
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            no_cache_headers(response.headers_mut());
+            apply_cors(response, origin)
         }
-        // 转流任务没回报首帧就结束了：FFmpeg 立刻退出（上游拒连 / 推流已停）
-        Ok(Err(_)) => {
+        Ok(Some(Err(err))) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("读取直播流失败: {err}"),
+            origin,
+        ),
+        Ok(None) => {
             eprintln!("[media] {live_id} 未产出首帧即结束（上游未开播或推流已中断）");
-            return error_response(StatusCode::BAD_GATEWAY, "直播流未产出数据", origin);
+            error_response(StatusCode::BAD_GATEWAY, "直播流未产出数据", origin)
         }
-        // 超时：FFmpeg 还活着但一直拿不到数据
         Err(_) => {
             eprintln!(
                 "[media] {live_id} 超过 {}ms 未等到首帧，结束响应",
                 FIRST_FRAME_TIMEOUT.as_millis()
             );
             let _ = cancel_tx.send(true);
-            return error_response(StatusCode::GATEWAY_TIMEOUT, "等待直播流超时", origin);
+            error_response(StatusCode::GATEWAY_TIMEOUT, "等待直播流超时", origin)
         }
     }
+}
 
-    cancel_guard.armed = false;
-    let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("video/x-flv"),
-    );
-    response
-        .headers_mut()
-        .insert(header::CONNECTION, HeaderValue::from_static("close"));
-    no_cache_headers(response.headers_mut());
-    apply_cors(response, origin)
+/// 首帧门控期间若客户端提前断开，drop 时立即取消并结束上游。
+struct CancelOnDrop {
+    sender: watch::Sender<bool>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.sender.send(true);
+        }
+    }
+}
+
+/// 内置 RTMP 拉流：把 audio/video 消息补上 FLV tag 头推进响应通道。
+fn spawn_native(
+    inner: &Arc<Inner>,
+    live_id: &str,
+    input_url: &str,
+    cancel: watch::Receiver<bool>,
+    tx: mpsc::Sender<Result<crate::rtmp::client::Chunk, std::io::Error>>,
+    active_id: u64,
+) -> Result<(), String> {
+    let target = crate::rtmp::parse(input_url)?;
+    let inner = inner.clone();
+    let live_id = live_id.to_string();
+    tokio::spawn(async move {
+        match crate::rtmp::client::play(&target, STREAM_IDLE_TIMEOUT, cancel, tx).await {
+            Ok(()) => eprintln!("[media] {live_id} 内置 RTMP 拉流结束"),
+            Err(err) => eprintln!("[media] {live_id} 内置 RTMP 拉流失败: {err}"),
+        }
+        inner.unregister_active(&live_id, active_id);
+    });
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    fn temp_dir(name: &str) -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("d48-media-{name}-{unique}"))
-    }
-
-    #[cfg(unix)]
-    fn fake_ffmpeg(dir: &std::path::Path, payload: &[u8]) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(dir).unwrap();
-        let payload_path = dir.join("payload.bin");
-        std::fs::write(&payload_path, payload).unwrap();
-        let script = dir.join("ffmpeg");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\nexec cat '{}'\n", payload_path.display()),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
-        script
-    }
-
-    /// 只做一件事就退出的假 FFmpeg：用来模拟「上游拒连 / 推流已停」。
-    #[cfg(unix)]
-    fn fake_ffmpeg_with_body(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(dir).unwrap();
-        let script = dir.join(name);
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
-        script
-    }
-
-    /// 本机真实 FFmpeg（没有就跳过用例：CI 上不保证装了）。
-    fn real_ffmpeg() -> Option<PathBuf> {
-        [
-            "/opt/homebrew/bin/ffmpeg",
-            "/usr/local/bin/ffmpeg",
-            "/usr/bin/ffmpeg",
-        ]
-        .iter()
-        .map(PathBuf::from)
-        .find(|path| path.is_file())
-    }
-
-    /// 等转流登记清空：错误响应返回后 FFmpeg 是异步退出的。
+    /// 等拉流登记清空：错误响应返回后拉流任务是异步退出的。
     async fn wait_until_idle(media: &MediaServer) {
         for _ in 0..100 {
             if media.inner.active.lock().unwrap().is_empty() {
@@ -756,7 +620,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("转流登记没有在 2s 内清空");
+        panic!("拉流登记没有在 2s 内清空");
     }
 
     #[test]
@@ -774,19 +638,23 @@ mod tests {
         assert!(net::is_allowed_stream_url("rtmp://idol.tv.48.cn/live/1"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn serves_flv_and_enforces_origin() {
-        let dir = temp_dir("serve");
-        let payload = b"FLV\x01\x05\x00\x00\x00\x09fake-stream";
-        let script = fake_ffmpeg(&dir, payload);
+        let video = vec![0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x1F];
+        let audio = vec![0xAF, 0x00, 0x12, 0x10];
+        let rtmp_port =
+            crate::rtmp::loopback::spawn(vec![(9, 9000, video.clone()), (8, 9000, audio.clone())])
+                .await;
+
         let media = MediaServer::new();
         let port = media.start().unwrap();
         let session = media
-            .create_session("test-live", "rtmp://idol.tv.48.cn/live/test", script)
+            .create_session(
+                "test-live",
+                &format!("rtmp://{SERVER_HOST}:{rtmp_port}/live/test"),
+            )
             .unwrap();
         let base = format!("http://{SERVER_HOST}:{port}");
-        // 直接用 create_session 返回的地址：端口随机、路径带会话 token。
         let url = session.url.clone();
         let client = reqwest::Client::new();
 
@@ -812,7 +680,14 @@ mod tests {
             Some("http://localhost:1420")
         );
         let body = response.bytes().await.unwrap();
-        assert_eq!(&body[..], payload);
+        assert_eq!(
+            &body[..crate::rtmp::flv::HEADER_LEN],
+            &crate::rtmp::flv::header()
+        );
+        let tags = crate::rtmp::loopback::parse(&body);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0], (9, 0, video));
+        assert_eq!(tags[1], (8, 0, audio));
 
         let forbidden = client
             .get(&url)
@@ -833,30 +708,25 @@ mod tests {
             .unwrap();
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 
-        // 没有 Origin 的本机进程（curl 等）不能借用转流能力。
+        // 没有 Origin 的本机进程（curl 等）不能借用拉流能力。
         let no_origin = client.get(&url).send().await.unwrap();
         assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
 
+        wait_until_idle(&media).await;
         media.cleanup();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 上游拒连 / 推流已停：FFmpeg 起来了但一块数据都没吐。
-    /// 以前这里会先回 200 再空结束，播放器要等响应自然收尾才知道失败；
-    /// 现在首帧没到就不发 200，直接 502。
-    #[cfg(unix)]
+    /// 上游未产出任何媒体帧即断开：首帧没到就不发 200，直接 502。
     #[tokio::test]
     async fn exits_before_first_frame_returns_502() {
-        let dir = temp_dir("no-first-frame");
-        let script = fake_ffmpeg_with_body(
-            &dir,
-            "ffmpeg",
-            "echo 'rtmp://idol.tv.48.cn/live/x: Connection refused' >&2\nexit 1",
-        );
+        let rtmp_port = crate::rtmp::loopback::spawn(Vec::new()).await;
         let media = MediaServer::new();
         media.start().unwrap();
         let session = media
-            .create_session("dead-live", "rtmp://idol.tv.48.cn/live/dead", script)
+            .create_session(
+                "dead-live",
+                &format!("rtmp://{SERVER_HOST}:{rtmp_port}/live/dead"),
+            )
             .unwrap();
 
         let response = reqwest::Client::new()
@@ -877,75 +747,6 @@ mod tests {
 
         wait_until_idle(&media).await;
         media.cleanup();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// FFmpeg 活着但一直拿不到数据（RTMP 握手卡住）：超时回 504，并顺手掐掉进程。
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn silent_ffmpeg_returns_504_and_kills_process() {
-        let dir = temp_dir("hang");
-        let script = fake_ffmpeg_with_body(&dir, "ffmpeg", "sleep 30");
-        let media = MediaServer::new();
-        media.start().unwrap();
-        let session = media
-            .create_session("hang-live", "rtmp://idol.tv.48.cn/live/hang", script)
-            .unwrap();
-
-        let started = std::time::Instant::now();
-        let response = reqwest::Client::new()
-            .get(&session.url)
-            .header(header::ORIGIN, "http://localhost:1420")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-        // 必须由 FIRST_FRAME_TIMEOUT 决定，不能一直挂着
-        assert!(
-            started.elapsed() < STREAM_IDLE_TIMEOUT,
-            "首帧超时应早于流空闲超时"
-        );
-
-        wait_until_idle(&media).await;
-        media.cleanup();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 实机：真实 FFmpeg 打真实（不可达 / 未开播）的 RTMP 地址。
-    /// 结论只要求「不是假 200」——具体是立刻失败（502）还是握手卡住（504）都算对。
-    #[tokio::test]
-    async fn real_ffmpeg_never_fakes_a_200() {
-        let Some(ffmpeg) = real_ffmpeg() else {
-            eprintln!("[media] 本机没有 ffmpeg，跳过实机用例");
-            return;
-        };
-        let media = MediaServer::new();
-        media.start().unwrap();
-        let session = media
-            .create_session("probe-live", "rtmp://idol.tv.48.cn/live/probe", ffmpeg)
-            .unwrap();
-
-        let response = tokio::time::timeout(
-            Duration::from_secs(30),
-            reqwest::Client::new()
-                .get(&session.url)
-                .header(header::ORIGIN, "http://localhost:1420")
-                .send(),
-        )
-        .await
-        .expect("请求不应挂过 30s")
-        .unwrap();
-        assert!(
-            matches!(
-                response.status(),
-                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
-            ),
-            "未开播的流不应返回 {}",
-            response.status()
-        );
-
-        wait_until_idle(&media).await;
-        media.cleanup();
     }
 
     /// 会话 token（测试用：直接读内部表，不经过 URL 解析）。
@@ -960,21 +761,18 @@ mod tests {
             .unwrap()
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn wrong_or_missing_token_cannot_start_ffmpeg() {
-        let dir = temp_dir("token");
-        let script = fake_ffmpeg(&dir, b"FLV");
+    async fn wrong_or_missing_token_cannot_start_stream() {
         let media = MediaServer::new();
         let port = media.start().unwrap();
         media
-            .create_session("live-a", "rtmp://idol.tv.48.cn/live/a", script)
+            .create_session("live-a", "rtmp://idol.tv.48.cn/live/a")
             .unwrap();
         let base = format!("http://{SERVER_HOST}:{port}");
         let token = session_token_of(&media, "live-a");
         let client = reqwest::Client::new();
 
-        // 猜错 token / 省略 token：一律 404，且不产生转流进程。
+        // 猜错 token / 省略 token：一律 404，且不产生拉流任务。
         for path in [
             format!("/live/{}/live-a.flv", "0".repeat(32)),
             "/live/live-a.flv".to_string(),
@@ -994,11 +792,10 @@ mod tests {
         }
         assert!(
             media.inner.active.lock().unwrap().is_empty(),
-            "鉴权失败不能登记转流"
+            "鉴权失败不能登记拉流"
         );
 
         media.cleanup();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1006,18 +803,10 @@ mod tests {
         let media = MediaServer::new();
         media.start().unwrap();
         let first = media
-            .create_session(
-                "66",
-                "rtmp://idol.tv.48.cn/live/66",
-                PathBuf::from("ffmpeg"),
-            )
+            .create_session("66", "rtmp://idol.tv.48.cn/live/66")
             .unwrap();
         let second = media
-            .create_session(
-                "66",
-                "rtmp://idol.tv.48.cn/live/66",
-                PathBuf::from("ffmpeg"),
-            )
+            .create_session("66", "rtmp://idol.tv.48.cn/live/66")
             .unwrap();
         assert_ne!(first.url, second.url, "重新登记必须换发 token");
         assert!(first.url.contains("/live/"));
@@ -1043,7 +832,6 @@ mod tests {
         let media = MediaServer::new();
         let port = media.start().unwrap();
         assert_ne!(port, 0, "必须拿到真实端口");
-        // 不再固定落在 8080–8090：系统分配端口，冲突不再让直播整体不可用。
         assert_eq!(media.start().unwrap(), port, "重复 start 应幂等");
         media.cleanup();
     }
@@ -1056,7 +844,7 @@ mod tests {
             let (tx, _rx) = watch::channel(false);
             inner.register_active("x", tx);
         }
-        assert!(!inner.has_capacity("x"), "达到上限后应拒绝新转流");
+        assert!(!inner.has_capacity("x"), "达到上限后应拒绝新拉流");
         assert!(inner.has_capacity("y"), "上限按会话独立计算");
     }
 
@@ -1064,7 +852,7 @@ mod tests {
     fn session_requires_started_server() {
         let media = MediaServer::new();
         let err = media
-            .create_session("x", "rtmp://idol.tv.48.cn/live/x", PathBuf::from("ffmpeg"))
+            .create_session("x", "rtmp://idol.tv.48.cn/live/x")
             .unwrap_err();
         assert!(err.contains("尚未启动"), "{err}");
     }

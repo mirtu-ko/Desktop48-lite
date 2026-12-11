@@ -1,9 +1,10 @@
 import type { TaskPayload } from '@renderer/services/task-payload'
+import { isTaskActive, isTaskStopping } from '@renderer/services/task-runtime'
 import type { TaskKind } from '@renderer/stores/tasks'
 import useTasksStore from '@renderer/stores/tasks'
 import Tools from '@renderer/utils/tools'
 import { ElMessage } from 'element-plus'
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { trackEvent } from '../utils/umami'
 import { useDownloadGuard } from './use-download-guard'
 
@@ -31,11 +32,46 @@ export function useMediaDownload(options: {
   getUrl: () => Promise<string | null>
 }) {
   const { checkDownloadDirectory } = useDownloadGuard()
-  const { handleTask, isTaskRunning, stopTaskByLiveId } = useTasksStore()
+  const { getTaskStatus, handleTask, stopTaskByLiveId } = useTasksStore()
 
-  const running = computed(() => isTaskRunning(options.kind, options.liveId()))
+  /**
+   * 任务状态：`starting` / `running` / `stopping` / 终态 undefined。
+   * 按钮文案按「是否已发起」算（结束中也仍是「取消下载」），禁用按「结束中」算。
+   */
+  const taskStatus = computed(() => getTaskStatus(options.kind, options.liveId()))
+  const running = computed(() => taskStatus.value !== undefined && isTaskActive(taskStatus.value))
+  const stopping = computed(() => taskStatus.value !== undefined && isTaskStopping(taskStatus.value))
+
+  /**
+   * 启动过程本身（目录校验 + 取地址 + 下发 IPC）是几百毫秒的异步窗口，
+   * 期间 `running` 还是 false：按钮文案不变，用户会以为没点上而再点一次。
+   * 按钮据此禁用，避免「第二次点击落在 running 变真之后」被当成取消。
+   */
+  const startBusy = ref(false)
+  /** 按钮禁用：启动流程进行中，或已发出停止请求但主进程还没收尾 */
+  const busy = computed(() => startBusy.value || stopping.value)
+  /**
+   * 启动刚完成后的宽限：双击的第二下即使落在 running 之后也直接忽略。
+   * 取消是破坏性操作，宁可让用户多点一次，也不能让一次误触丢掉整个下载。
+   */
+  const START_GRACE_MS = 600
+  let startedAt = 0
 
   async function start() {
+    if (startBusy.value || stopping.value)
+      return
+    startBusy.value = true
+    try {
+      await runStart()
+    }
+    finally {
+      startBusy.value = false
+      startedAt = Date.now()
+    }
+  }
+
+  async function runStart() {
+    // 回放下载（HLS→MP4）与直播录制（RTMP→FLV）均由主进程内置实现，只需检查下载目录
     const valid = await checkDownloadDirectory()
     if (!valid)
       return
@@ -63,16 +99,22 @@ export function useMediaDownload(options: {
 
   /** 按钮点击统一入口：未运行则发起，运行中则停止（含提示） */
   function onActionClick() {
+    // 结束中不响应任何点击：此时既不能重复停止，也不该重新发起
+    if (busy.value)
+      return
     if (!running.value) {
       void start()
       return
     }
+    // 刚启动的宽限期内忽略点击：双击的第二次落点就是这里
+    if (Date.now() - startedAt < START_GRACE_MS)
+      return
     trackEvent('task:stop', { kind: options.kind })
     stopTaskByLiveId(options.kind, options.liveId())
     ElMessage({ message: options.kind === 'record' ? '已结束录制' : '已停止下载', type: 'success' })
   }
 
-  return { running, onActionClick }
+  return { running, busy, onActionClick }
 }
 
 export default useMediaDownload

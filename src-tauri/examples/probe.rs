@@ -153,15 +153,6 @@ async fn run() -> Result<(), String> {
         desktop48_lite_lib::bridge::CHANNELS.join(", ")
     );
 
-    // 0) 可选：FFmpeg 一键下载（写探针临时目录，不碰用户真实配置）。
-    if std::env::var("D48_PROBE_FFMPEG_DOWNLOAD").ok().as_deref() == Some("1") {
-        println!("ffmpeg: 开始下载到探针目录...");
-        let dir = ctx.dispatch("downloadFfmpeg", &[]).await?;
-        let dir = dir.as_str().unwrap_or_default();
-        let status = ctx.dispatch("getFfmpegStatus", &[json!(dir)]).await?;
-        println!("ffmpeg: 目录={dir} 状态={status}");
-    }
-
     // 1) 渲染层正式路径：通用代理（白名单 + App 身份 + 限流 + 非 2xx 原样返回）
     let response = ctx
         .dispatch(
@@ -256,22 +247,9 @@ async fn run() -> Result<(), String> {
         println!("sleep: allowSleep 已释放");
     }
 
-    // 6) P2：本地 HTTP-FLV 服务与 FFmpeg 环境
+    // 6) P2：本地 HTTP-FLV 服务（内置 RTMP 拉流）
     let port = ctx.start_media()?;
     println!("media: 本地流媒体服务 {port}");
-    let status = ctx.dispatch("getFfmpegStatus", &[]).await?;
-    println!(
-        "media: FFmpeg ok={} problem={} dir={}",
-        status.get("ok").and_then(Value::as_bool).unwrap_or(false),
-        status
-            .get("problem")
-            .and_then(Value::as_str)
-            .unwrap_or("null"),
-        status
-            .get("directory")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-    );
     // 有真实 RTMP 地址时可做一次端到端拉流（默认不跑，避免依赖直播是否在播）。
     if let Ok(rtmp) = std::env::var("D48_PROBE_RTMP") {
         let session = ctx

@@ -23,7 +23,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    allowed_path, bilibili, download, identity, image_file, media, migrate, net, pocket,
+    allowed_path, bilibili, identity, image_file, media, migrate, net, pocket,
     power_save::SleepBlocker,
 };
 
@@ -46,9 +46,7 @@ pub const CHANNELS: &[&str] = &[
     "addMemberFlags",
     "removeMemberFlag",
     "saveMemberData",
-    // FFmpeg 环境与直播本地转流
-    "getFfmpegStatus",
-    "downloadFfmpeg",
+    // 目录选择与直播本地转流
     "selectDirectory",
     "createLiveStream",
     "stopLiveStream",
@@ -59,7 +57,7 @@ pub const CHANNELS: &[&str] = &[
     "openExternal",
     "copyImageToClipboard",
     "saveImageFile",
-    // 下载 / 录制任务（ffmpeg 子进程；事件走 downloadTask* / recordTask* 广播）
+    // 下载 / 录制任务（内置 HLS / RTMP；事件走 downloadTask* / recordTask* 广播）
     "downloadTaskStart",
     "downloadTaskStop",
     "downloadTaskList",
@@ -161,7 +159,6 @@ const FLOAT_WINDOW_CHANNELS: &[&str] = &[
     "getConfig",
     "setConfig",
     "pathJoin",
-    "getFfmpegStatus",
     "openPath",
     // 下载 / 录制任务（播放器内的录制与回放下载按钮）
     "downloadTaskStart",
@@ -210,8 +207,6 @@ pub struct BridgeContext {
     /// 本地 HTTP-FLV 服务；`new_isolated` 默认不监听，App setup / 探针显式 `start_media()`。
     media: media::MediaServer,
     sleep: SleepBlocker,
-    /// FFmpeg 在线下载：独立目录 + 进程内防重入；只在 App 启动时注入 AppHandle 以推送进度。
-    downloader: download::FfmpegDownloader,
     /// 账号域：凭证读盘 / 系统钥匙串 / 登录态广播。
     pocket: Arc<pocket::PocketAccount>,
     /// 成员库：启动时由后台线程装载，装载完成前为空库（`has_members() == false`）。
@@ -232,7 +227,7 @@ pub struct BridgeContext {
     unread: crate::unread::UnreadTracker,
     /// B 站弹幕会话（按房间复用一条 WSS 连接）。
     danmaku_sessions: crate::bilibili_danmaku::DanmakuSessions,
-    /// 下载 / 录制任务（ffmpeg 子进程，事件广播给全部窗口）。
+    /// 下载 / 录制任务（内置 HLS / RTMP，事件广播给全部窗口）。
     tasks: crate::tasks::TaskRuntime,
     app: OnceLock<AppHandle>,
     device_id: String,
@@ -284,8 +279,10 @@ impl BridgeContext {
             http.clone(),
             vault,
         );
+        // 出口闸门被任务下载器共用，先落地再分发
+        let gate = Arc::new(net::NetGate::new());
         Ok(Self {
-            gate: Arc::new(net::NetGate::new()),
+            gate: gate.clone(),
             http,
             diagnose_http: net::new_client_with_timeout(std::time::Duration::from_secs(8))?,
             // 迁移完成后再装载；只读，不创建/改写数据库文件。
@@ -293,7 +290,6 @@ impl BridgeContext {
             db: Arc::new(crate::db_slot::DatabaseSlot::empty()),
             media: media::MediaServer::new(),
             sleep: SleepBlocker::new(),
-            downloader: download::FfmpegDownloader::new(data_dir.to_path_buf()),
             pocket: Arc::new(pocket),
             bilibili: bilibili::BilibiliRoomCache::new(),
             // B 站出口单独一份策略：它的 CDN 跳转不在 48 系白名单里（见 `net::new_bilibili_client`）
@@ -304,7 +300,8 @@ impl BridgeContext {
             room_qchat: crate::room_qchat::RoomQChatSessions::new(),
             unread: crate::unread::UnreadTracker::load(data_dir),
             danmaku_sessions: crate::bilibili_danmaku::DanmakuSessions::new(),
-            tasks: crate::tasks::TaskRuntime::new(),
+            // 下载任务的 HLS 请求与服务端请求共用同一道出口闸门
+            tasks: crate::tasks::TaskRuntime::new(gate.clone()),
             app: OnceLock::new(),
             device_id,
         })
@@ -529,12 +526,10 @@ impl BridgeContext {
         {
             roots.push(dir);
         }
-        for key in ["downloadDirectory", "ffmpegDirectory"] {
-            if let Ok(Value::String(dir)) = self.db.with(|db| db.config(key))
-                && !dir.is_empty()
-            {
-                roots.push(std::path::PathBuf::from(dir));
-            }
+        if let Ok(Value::String(dir)) = self.db.with(|db| db.config("downloadDirectory"))
+            && !dir.is_empty()
+        {
+            roots.push(std::path::PathBuf::from(dir));
         }
         roots
     }
@@ -647,10 +642,8 @@ impl BridgeContext {
             | "addMemberFlags" | "removeMemberFlag" | "saveMemberData" => {
                 channels::data::dispatch(self, channel, args, caller).await
             }
-            // FFmpeg 环境
-            "getFfmpegStatus" | "downloadFfmpeg" | "selectDirectory" => {
-                channels::media::dispatch(self, channel, args, caller).await
-            }
+            // 媒体目录选择
+            "selectDirectory" => channels::media::dispatch(self, channel, args, caller).await,
             // 口袋直播弹幕
             "pocketDanmakuStart"
             | "pocketDanmakuSend"
@@ -943,8 +936,6 @@ mod tests {
             "imageDataUrl",
             "netDiagnose",
             "getAppInfo",
-            "getFfmpegStatus",
-            "downloadFfmpeg",
             "selectDirectory",
             "createLiveStream",
             "stopLiveStream",

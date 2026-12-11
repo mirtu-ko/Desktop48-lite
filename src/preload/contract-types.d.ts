@@ -29,17 +29,6 @@ export interface TaskSnapshot {
   error?: string
 }
 
-/** FFmpeg 环境：不可用原因、来源与二进制路径（`getFfmpegStatus` 通道） */
-export type FfmpegProblem = 'unset' | 'missing-dir' | 'missing-binary'
-export type FfmpegSource = 'directory' | 'system'
-export interface FfmpegStatus {
-  ok: boolean
-  problem: FfmpegProblem | null
-  directory: string
-  binaryPath: string
-  source: FfmpegSource
-}
-
 /**
  * `database.json` 的成员数据结构（字段依据 UPDATE_INFO_URL 的真实返回逐字段建模）。
  *

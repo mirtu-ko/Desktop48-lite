@@ -14,10 +14,9 @@ pub mod danmaku;
 pub mod database;
 pub mod db_slot;
 pub mod diagnose;
-pub mod download;
-pub mod ffmpeg;
 pub mod float_chrome;
 pub mod float_window;
+pub mod hls;
 pub mod identity;
 pub mod image_file;
 pub mod media;
@@ -36,6 +35,7 @@ pub mod room;
 pub mod room_album;
 pub mod room_qchat;
 pub mod room_send;
+pub mod rtmp;
 pub mod tasks;
 pub mod unread;
 pub mod window_geometry;
@@ -165,6 +165,13 @@ pub fn run() {
                     let started = Instant::now();
                     let db = crate::database::Database::load(&db_path);
                     let members = db.member_count();
+                    // 内置下载写的是 `<文件名>.part`，进程被强杀会留下半截文件；
+                    // 顺手清掉超过一天的，免得下载目录里堆孤儿（静默失败，不影响启动）
+                    if let Ok(dir) = db.config("downloadDirectory")
+                        && let Some(dir) = dir.as_str().filter(|dir| !dir.is_empty())
+                    {
+                        crate::tasks::cleanup_stale_parts(std::path::Path::new(dir));
+                    }
                     if let Some(context) = handle.try_state::<BridgeContext>() {
                         context.database_slot().store(db);
                         app_log::log_line(&format!(
@@ -289,7 +296,7 @@ pub fn run() {
             windows::show_main_window(handle);
         }
 
-        // 退出前清理会话与 FFmpeg 子进程（`AtomicBool` 防止重复执行）。
+        // 退出前清理会话与在途任务（`AtomicBool` 防止重复执行）。
         if matches!(
             event,
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit

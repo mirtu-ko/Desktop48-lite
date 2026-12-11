@@ -1,23 +1,5 @@
 // 与 Rust 侧 DTO / `src/bridge.ts` 的通道表一一对应（serde rename_all = camelCase）。
 
-/** FFmpeg 环境状态（对照 Electron `main/ffmpeg/ffmpeg-process.ts`）。 */
-export interface FfmpegDownloadProgress {
-  /** 已接收字节（压缩包，不是解压后的二进制大小） */
-  received: number
-  /** 响应 Content-Length；未知时为 0 */
-  total: number
-}
-
-export interface FfmpegStatus {
-  ok: boolean
-  /** ok 为 true 时恒为 null */
-  problem: 'unset' | 'missing-dir' | 'missing-binary' | null
-  directory: string
-  binaryPath: string
-  /** 生效来源：用户目录 / 下载产物 / 系统安装 */
-  source: 'directory' | 'system'
-}
-
 /** `createLiveStream` 返回：本地 HTTP-FLV 播放地址。 */
 export interface LiveStreamSession {
   url: string
@@ -69,7 +51,6 @@ export type MemberFlagKind = 'blocked' | 'followed'
 /** 配置键与 Electron `common/app-config.ts` 同源。 */
 export type ConfigKey
   = | 'downloadDirectory'
-    | 'ffmpegDirectory'
     | 'danmakuPlacement'
     | 'floatTopmost'
 

@@ -1,14 +1,12 @@
 import type { Router } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { describeFfmpegProblem } from './use-ffmpeg-setup'
 import { useSettingsNav } from './use-settings-nav'
 
 /**
- * 下载/录制前的公共校验：下载目录与 FFmpeg 环境都就绪才放行。
- * 任一项缺失时提示并引导到设置页（播放浮窗没有路由，改为提示去主窗口设置）。
+ * 下载/录制前的公共校验：只看下载目录。
+ * 缺失时提示并引导到设置页（播放浮窗没有路由，改为提示去主窗口设置）。
  *
- * FFmpeg 判定与启动门禁同一口径（window.mainAPI.getFfmpegStatus），
- * 因此「启动时判定不可用」与「使用时才缺失」不会给出两套说法。
+ * 回放下载（HLS→MP4）与直播录制（RTMP→FLV）均由主进程内置实现，无需检查外部依赖。
  * LivePlayer（录制）与 PlaybackPlayer（回放下载）共用，须在组件 setup 内调用。
  */
 export function useDownloadGuard(router?: Router) {
@@ -21,22 +19,6 @@ export function useDownloadGuard(router?: Router) {
       if (!result) {
         ElMessage({
           message: `请先在${settingsName}中配置下载目录`,
-          type: 'warning',
-        })
-        openSettings()
-        return false
-      }
-
-      // FFmpeg 目录可能已被用户删除/移动，也可能是下载产物损坏；判定由主进程统一给出
-      // ★ 跨进程：preload/index.ts → main/ipc/register-system-ipc.ts
-      const status = await window.mainAPI.getFfmpegStatus()
-      if (!status.ok) {
-        const { title, action } = describeFfmpegProblem(status.problem, status.directory)
-        // 环境缺失属于「待用户配置」，用 warning；只有检查流程本身出错才算 error
-        ElMessage({
-          message: status.problem === 'unset'
-            ? `请先在${settingsName}中${action}`
-            : `${title}：请在${settingsName}中${action}`,
           type: 'warning',
         })
         openSettings()

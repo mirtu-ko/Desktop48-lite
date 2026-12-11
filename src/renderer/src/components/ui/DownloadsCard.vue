@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { TaskKind } from '@renderer/stores/tasks'
-import { Check, Close, Download, Loading, VideoCamera } from '@element-plus/icons-vue'
-import useTasksStore from '@renderer/stores/tasks'
+import { Check, CircleClose, Close, Download, Loading, VideoCamera, WarningFilled } from '@element-plus/icons-vue'
+import useTasksStore, { isTaskActive, isTaskStopping } from '@renderer/stores/tasks'
 import { computed, ref } from 'vue'
 
 /** 下载中心卡片：左栏任务类型切换，右栏对应任务列表。任务状态由 useTasksStore 单例持有，卡片关闭后任务照常运行 */
@@ -19,10 +19,13 @@ const groups = computed(() => [
 const activeKind = ref<TaskKind>('download')
 const activeGroup = computed(() => groups.value.find(group => group.kind === activeKind.value) ?? groups.value[0])
 
-// starting（正在启动）也是进行中：此时卡片若按「已完成」渲染，用户会看到「移除」入口，
-// 移除后启动完成的任务就成了没有卡片的孤儿 ffmpeg
-const runningCount = computed(() => groups.value.reduce((sum, group) => sum + group.tasks.filter(task => task.status !== 'finished').length, 0))
-const finishedCount = computed(() => groups.value.reduce((sum, group) => sum + group.tasks.filter(task => task.status === 'finished').length, 0))
+// starting（正在启动）也算进行中：此时卡片若按「已结束」渲染，用户会看到「移除」入口，
+// 移除后启动完成的任务就成了没有卡片的孤儿任务
+const runningCount = computed(() => groups.value.reduce((sum, group) => sum + group.tasks.filter(task => isTaskActive(task.status)).length, 0))
+const finishedCount = computed(() => groups.value.reduce((sum, group) => sum + group.tasks.filter(task => !isTaskActive(task.status)).length, 0))
+
+/** 进行中三种子状态的标签文案（结束中要能看出来，否则用户会以为按钮没反应） */
+const ACTIVE_TAG_LABEL: Record<string, string> = { starting: '启动中', running: '运行中', stopping: '结束中' }
 
 function onVisibilityChange(value: boolean) {
   if (!value)
@@ -105,7 +108,7 @@ function onVisibilityChange(value: boolean) {
             >
               <span
                 class="task-icon"
-                :class="{ 'is-running': task.status !== 'finished' }"
+                :class="{ 'is-running': isTaskActive(task.status) && !isTaskStopping(task.status), 'is-failed': task.status === 'failed' }"
               >
                 <el-icon><component :is="activeGroup.icon" /></el-icon>
               </span>
@@ -124,7 +127,14 @@ function onVisibilityChange(value: boolean) {
                   {{ activeGroup.kind === 'record' ? '已录制' : '已下载' }} {{ task.elapsed }}
                 </div>
                 <div
-                  v-if="task.filePath"
+                  v-if="task.status === 'failed' && task.error"
+                  class="task-error ellipsis"
+                  :title="task.error"
+                >
+                  {{ task.error }}
+                </div>
+                <div
+                  v-else-if="task.filePath && (task.status === 'finished' || task.status === 'cancelled')"
                   class="task-path ellipsis"
                   :title="task.filePath"
                 >
@@ -133,7 +143,7 @@ function onVisibilityChange(value: boolean) {
               </div>
 
               <el-tag
-                v-if="task.status !== 'finished'"
+                v-if="isTaskActive(task.status)"
                 type="primary"
                 size="small"
                 class="task-tag"
@@ -141,10 +151,11 @@ function onVisibilityChange(value: boolean) {
                 <el-icon class="is-loading">
                   <Loading />
                 </el-icon>
-                <span>{{ task.status === 'starting' ? '启动中' : '运行中' }}</span>
+                <span>{{ ACTIVE_TAG_LABEL[task.status] ?? '运行中' }}</span>
               </el-tag>
+              <!-- 三种终态必须能一眼区分：取消/失败不是「完成」，不能给绿色勾 -->
               <el-tag
-                v-else
+                v-else-if="task.status === 'finished'"
                 type="success"
                 size="small"
                 class="task-tag"
@@ -152,18 +163,41 @@ function onVisibilityChange(value: boolean) {
                 <el-icon><Check /></el-icon>
                 <span>已完成</span>
               </el-tag>
+              <el-tag
+                v-else-if="task.status === 'cancelled'"
+                type="info"
+                size="small"
+                class="task-tag"
+              >
+                <el-icon><CircleClose /></el-icon>
+                <span>已取消</span>
+              </el-tag>
+              <el-tag
+                v-else
+                type="danger"
+                size="small"
+                class="task-tag"
+              >
+                <el-icon><WarningFilled /></el-icon>
+                <span>失败</span>
+              </el-tag>
 
               <div class="task-actions">
                 <el-button
-                  v-if="task.status !== 'finished'"
+                  v-if="isTaskActive(task.status)"
                   type="danger"
                   size="small"
+                  :disabled="isTaskStopping(task.status)"
+                  :loading="isTaskStopping(task.status)"
                   @click="stopTaskByLiveId(activeGroup.kind, task.liveId)"
                 >
                   结束
                 </el-button>
                 <template v-else>
+                  <!-- 只有真正落盘的成品才给「打开文件夹」：失败时目录里通常没有文件，
+                       取消则看主进程是否保留了产物（中途停止的下载会收尾成可播放的 MP4） -->
                   <el-button
+                    v-if="task.status === 'finished' || (task.status === 'cancelled' && task.filePath)"
                     type="primary"
                     size="small"
                     @click="openSaveDirectory(task)"
@@ -371,6 +405,13 @@ function onVisibilityChange(value: boolean) {
       background: var(--accent);
       border: 2px solid var(--el-bg-color);
     }
+
+    /* 失败：图标底色转红，和「运行中」一眼分开 */
+    &.is-failed {
+      background: color-mix(in srgb, var(--el-color-danger) 12%, var(--el-bg-color));
+      border-color: color-mix(in srgb, var(--el-color-danger) 30%, transparent);
+      color: var(--el-color-danger);
+    }
   }
 
   .task-meta {
@@ -395,6 +436,13 @@ function onVisibilityChange(value: boolean) {
       margin-top: 3px;
       font-size: 12px;
       color: var(--el-text-color-secondary);
+    }
+
+    /* 失败原因：取代路径行（此时目录里通常没有成品可打开） */
+    .task-error {
+      margin-top: 3px;
+      font-size: 12px;
+      color: var(--el-color-danger);
     }
   }
 

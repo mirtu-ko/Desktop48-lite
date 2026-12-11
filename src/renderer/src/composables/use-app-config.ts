@@ -4,8 +4,6 @@ import { ref } from 'vue'
 
 /**
  * 应用配置的集中管理：下载目录的状态与读写在这里，Setting.vue 只负责模板接线。
- * FFmpeg 目录涉及「就绪状态 + 一键下载 + 校验修复」，已独立到 use-ffmpeg-setup.ts，
- * 此处不再掺入，避免同一份环境判定出现两套实现。
  *
  * ★ 跨进程：本文件的 getConfig / setConfig / selectDirectory / openPath 全部经
  * preload/index.ts 转到主进程（配置读写对端 main/ipc/register-database-ipc.ts，
@@ -15,7 +13,7 @@ import { ref } from 'vue'
 /**
  * 打开目录：空值与主进程报错都要给出可见反馈。
  * 主进程 openPath 以 reject 报失败（路径越界 / 目录已不存在），
- * 直接 void 掉 Promise 会让点击毫无反应，故这里统一兜住。下载目录与 FFmpeg 目录共用。
+ * 直接 void 掉 Promise 会让点击毫无反应，故这里统一兜住。
  */
 export async function openDirectoryWithFeedback(dir: string, label: string) {
   if (!dir) {

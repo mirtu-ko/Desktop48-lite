@@ -740,7 +740,7 @@ async function getLiveOne() {
 
 // 下载发起流程由 useMediaDownload 统一处理（目录校验 / 文件名 / 任务下发与直播录制共用）。
 // 回放地址用当前已解析的 playStreamPath（VOD 地址稳定，无需重新拉详情）
-const { running: downloading, onActionClick: onDownloadClick } = useMediaDownload({
+const { running: downloading, busy: downloadBusy, onActionClick: onDownloadClick } = useMediaDownload({
   kind: 'download',
   liveId: () => props.liveId,
   getRealName: () => realName.value,
@@ -902,9 +902,10 @@ onUnmounted(() => {
                 v-if="playStreamPath"
                 type="button"
                 class="playback-error__btn playback-error__btn--secondary"
+                :disabled="downloadBusy"
                 @click="onDownloadClick"
               >
-                {{ downloading ? '取消下载' : '去下载' }}
+                {{ downloading ? '取消下载' : downloadBusy ? '正在启动…' : '去下载' }}
               </button>
             </div>
           </div>
@@ -932,7 +933,8 @@ onUnmounted(() => {
               v-if="playStreamPath"
               class="action-btn action-btn--download"
               :class="{ 'is-active': downloading }"
-              :title="downloading ? '下载中，点击取消' : '下载'"
+              :disabled="downloadBusy"
+              :title="downloading ? '下载中，点击取消' : downloadBusy ? '正在启动下载…' : '下载'"
               :aria-label="downloading ? '取消下载' : '下载'"
               @click="onDownloadClick"
             >

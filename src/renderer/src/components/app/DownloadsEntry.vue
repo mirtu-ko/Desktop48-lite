@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Download } from '@element-plus/icons-vue'
-import useTasksStore from '@renderer/stores/tasks'
+import useTasksStore, { isTaskActive } from '@renderer/stores/tasks'
 import { computed } from 'vue'
 
 /** 右下角常驻下载入口：任务中心卡片的唯一入口，角标显示进行中的任务数（含正在启动） */
@@ -10,8 +10,8 @@ const { downloadTasks, recordTasks } = useTasksStore()
 
 const runningCount = computed(
   () =>
-    downloadTasks.value.filter(task => task.status !== 'finished').length
-    + recordTasks.value.filter(task => task.status !== 'finished').length,
+    downloadTasks.value.filter(task => isTaskActive(task.status)).length
+    + recordTasks.value.filter(task => isTaskActive(task.status)).length,
 )
 </script>
 
