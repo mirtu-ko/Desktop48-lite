@@ -10,10 +10,9 @@ import { installMainAPI } from './mainAPI'
 
 installMainAPI()
 
-// 主窗口与独立播放窗复用同一份 index.html，靠 hash 分流：
-// 命中 FLOAT_WINDOW_HASH_PATH 只挂播放窗根组件，不装 router、不触发主界面副作用。
-// 该常量与 Rust 侧 `float_window::FLOAT_WINDOW_HASH_PATH` 是同一个值。
+// 主窗与播放窗共用 index.html，靠 hash 分流。两条链必须分开动态 import：
+// 合成一个 chunk 时，播放窗会连带下载解析主窗的 App / router / 25 个组件。
 if (window.location.hash.slice(1).startsWith(FLOAT_WINDOW_HASH_PATH))
-  void import('./bootstrap').then(({ startFloat }) => startFloat())
+  void import('./bootstrap-float').then(({ startFloat }) => startFloat())
 else
   void import('./bootstrap').then(({ start }) => start())

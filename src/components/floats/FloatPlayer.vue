@@ -14,11 +14,14 @@ import type { FloatPlayerKind, FloatPlayerPayload } from '@preload/ipc-contract'
 import { isFloatTopmostPinned, nextFloatTopmost } from '@common/float-window'
 import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
 import { useEventListener } from '@vueuse/core'
-import { computed, onMounted, onUnmounted, ref, watchEffect } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watchEffect } from 'vue'
 import { flushPlayDuration, openPlayDuration } from '@renderer/utils/play-duration'
 import LivePlayer from '@renderer/components/player/LivePlayer.vue'
-import PlaybackPlayer from '@renderer/components/player/PlaybackPlayer.vue'
 import EventBus from '@renderer/services/event-bus'
+
+// `PlaybackPlayer` → `use-playback-engine` → hls.js（564 KB）只有录播浮窗用，
+// 静态 import 会把它塞进每扇直播窗的预加载清单。
+const PlaybackPlayer = defineAsyncComponent(() => import('@renderer/components/player/PlaybackPlayer.vue'))
 
 const params = new URLSearchParams(window.location.hash.split('?')[1] ?? '')
 const kind: FloatPlayerKind = params.get('kind') === 'playback' ? 'playback' : 'live'
