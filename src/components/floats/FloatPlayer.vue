@@ -15,6 +15,7 @@ import { isFloatTopmostPinned, nextFloatTopmost } from '@common/float-window'
 import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
 import { useEventListener } from '@vueuse/core'
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watchEffect } from 'vue'
+import { copyText } from '@renderer/utils/clipboard'
 import { flushPlayDuration, openPlayDuration } from '@renderer/utils/play-duration'
 import LivePlayer from '@renderer/components/player/LivePlayer.vue'
 import EventBus from '@renderer/services/event-bus'
@@ -35,7 +36,12 @@ const payload = ref<FloatPlayerPayload | null | undefined>(undefined)
 const avatarUrl = ref('')
 const isMaximized = ref(false)
 const hint = ref('')
+// 提示图标随语义换：图钉对应置顶，链环对应复制地址
+const hintIcon = ref<'pushpinFilled' | 'link'>('pushpinFilled')
 let hintTimer: ReturnType<typeof setTimeout> | undefined
+
+// 播放器上报的原始流地址（直播 rtmp / 回放 m3u8·mp4）：详情解析后才有值，下播后为空
+const streamUrl = ref('')
 
 // 本窗置顶策略由主进程持有（图钉只改这一扇窗，不落盘）
 const topmost = ref<'always' | 'playing' | 'never'>('playing')
@@ -125,12 +131,26 @@ function onPlaying(value: boolean) {
   void window.mainAPI.floatWindowSetPlaying(value)
 }
 
-function showHint(text: string) {
+function showHint(text: string, icon: 'pushpinFilled' | 'link' = 'pushpinFilled') {
+  hintIcon.value = icon
   hint.value = text
   clearTimeout(hintTimer)
   hintTimer = setTimeout(() => {
     hint.value = ''
   }, 1800)
+}
+
+/** 子播放器上报原始播放地址，空串 = 已失效，复制入口随之置灰 */
+function onSource(url: string) {
+  streamUrl.value = url
+}
+
+/** 复制原始播放地址，供 VLC 等外部播放器直接打开 */
+async function onCopyStreamUrl() {
+  if (!streamUrl.value)
+    return
+  const copied = await copyText(streamUrl.value)
+  showHint(copied ? '播放地址已复制' : '复制失败，请重试', 'link')
 }
 
 /** 图钉是本窗二态：点亮时取消置顶，未点亮时改为始终置顶 */
@@ -207,10 +227,20 @@ onUnmounted(() => {
         >
           <MediaIcon name="pushpinFilled" />
         </button>
-        <!-- 拖拽区必须逐个标：data-tauri-drag-region 不继承，子元素不标就会吞掉拖拽 -->
-        <span class="fw-kind" :class="{ 'is-playback': kind === 'playback' }" data-tauri-drag-region>
-          {{ kind === 'live' ? '直播' : '回放' }}
-        </span>
+        <!-- 拖拽区必须逐个标：data-tauri-drag-region 不继承，子元素不标就会吞掉拖拽。
+             kind 徽章兼作复制入口：hover 浮现链环，点击复制；无地址时置灰、仅当纯标识
+             （可点元素自己不是拖拽区，正好让出点击） -->
+        <button
+          class="fw-kind"
+          :class="{ 'is-playback': kind === 'playback' }"
+          :disabled="!streamUrl"
+          :title="streamUrl ? `复制${kind === 'live' ? '直播流' : '回放'}地址` : '播放地址尚未就绪'"
+          @click.stop="onCopyStreamUrl"
+          @dblclick.stop
+        >
+          <span class="fw-kind-label">{{ kind === 'live' ? '直播' : '回放' }}</span>
+          <MediaIcon name="link" class="fw-kind-icon" />
+        </button>
         <img v-if="avatarUrl" :src="avatarUrl" alt="avatar" class="fw-avatar" data-tauri-drag-region draggable="false">
         <span class="fw-title ellipsis" :title="barTitle" data-tauri-drag-region>{{ barTitle }}</span>
         <div class="app-title-bar-actions" @dblclick.stop>
@@ -242,6 +272,7 @@ onUnmounted(() => {
           @avatar="onAvatar"
           @aspect="onAspect"
           @playing="onPlaying"
+          @source="onSource"
           @close="onClose"
         />
         <!-- 回放：原版 PlaybackPlayer（无 close emit，回放不依赖「直播下架」关闭路径） -->
@@ -255,6 +286,7 @@ onUnmounted(() => {
           @avatar="onAvatar"
           @aspect="onAspect"
           @playing="onPlaying"
+          @source="onSource"
         />
         <div v-else-if="payload === null" class="fw-hint">
           播放信息已失效，请关闭后重新打开
@@ -265,7 +297,7 @@ onUnmounted(() => {
 
         <Transition name="fw-toast">
           <div v-if="hint" class="fw-toast" role="status">
-            <MediaIcon name="pushpinFilled" />
+            <MediaIcon :name="hintIcon" />
             <span>{{ hint }}</span>
           </div>
         </Transition>
@@ -370,20 +402,64 @@ onUnmounted(() => {
   }
 }
 
+/* kind 徽章兼作复制入口：hover 时文字与链环交叉淡换，无地址时仅当标识 */
 .fw-kind {
+  position: relative;
   flex-shrink: 0;
   padding: 2px fp(7px, 9px);
+  border: none;
   border-radius: var(--radius-pill);
+  font-family: inherit;
   font-size: fp(10px, 11px);
   font-weight: 600;
   line-height: 1.3;
   color: #fff;
   background: var(--color-lives);
+  /* 标题栏整条是拖拽区，按钮必须让出 */
+  -webkit-app-region: no-drag;
+  cursor: pointer;
+  transition: filter 0.15s ease;
+
+  /* 底色已是 hover 反馈，只轻轻提亮 */
+  &:hover:not(:disabled) {
+    filter: brightness(1.12);
+  }
+
+  &:active:not(:disabled) {
+    filter: brightness(0.95);
+  }
+
+  &:disabled {
+    cursor: default;
+  }
 
   &.is-playback {
     color: #fff;
     background: var(--gradient-brand);
   }
+}
+
+/* 文字与链环同位交叉淡换，徽章尺寸不跳 */
+.fw-kind-label {
+  transition: opacity 0.15s ease;
+}
+
+.fw-kind-icon {
+  position: absolute;
+  inset: 0;
+  width: 1.1em;
+  height: 1.1em;
+  margin: auto;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.fw-kind:hover:not(:disabled) .fw-kind-label {
+  opacity: 0;
+}
+
+.fw-kind:hover:not(:disabled) .fw-kind-icon {
+  opacity: 1;
 }
 
 .fw-avatar {

@@ -12,7 +12,7 @@
 
 import type { MessageFontSize } from '@common/app-config'
 import type { PocketRoom } from '@renderer/composables/use-pocket-rooms'
-import type { PocketRoomCopyKey, PocketRoomMessageKind, PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
+import type { PocketRoomCopyKey, PocketRoomMessageKind, PocketRoomMessageView, PocketRoomQuoteTone } from '@renderer/utils/pocket-room-message'
 import type { InputInstance } from 'element-plus'
 import type { Component, ComponentPublicInstance, VNode } from 'vue'
 import { MESSAGE_FONT_TIERS } from '@common/app-config'
@@ -42,7 +42,7 @@ import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { copyText } from '@renderer/utils/clipboard'
 import { debugLog } from '@renderer/utils/debug'
-import { isPlaceholderText, liveShareTitle, pocketRoomCopyTargets } from '@renderer/utils/pocket-room-message'
+import { isPlaceholderText, liveShareTitle, pocketRoomCopyTargets, resolvePocketRoomQuoteTone } from '@renderer/utils/pocket-room-message'
 import { arrivalIdsAfter } from '@renderer/utils/room-arrivals'
 import { resolveDateChannel, resolveRoomArchiveStart } from '@renderer/utils/room-date-jump'
 import { shouldTrackRoomEnter } from '@renderer/utils/room-enter-tracker'
@@ -622,6 +622,21 @@ watch([selectedUserId, viewMode], () => {
 
 /** 在直播的房间数：列表头部一句话说明 */
 const liveCount = ref(0)
+/** 置顶房间数：数列表现成的 pinned 标记（与房间条目同源，不重读置顶名单） */
+const pinnedRoomCount = computed(() => displayRooms.value.filter(room => room.pinned).length)
+
+/** 左栏副标题悬浮提示：展示完整统计明细，头部本身保持单行精简 */
+const sideSummaryTooltip = computed(() => {
+  const parts = [`${rooms.value.length} 个房间`]
+  if (liveCount.value)
+    parts.push(`${liveCount.value} 个正在直播`)
+  if (pinnedRoomCount.value)
+    parts.push(`${pinnedRoomCount.value} 个置顶`)
+  if (hiddenRoomCount.value)
+    parts.push(`已隐藏 ${hiddenRoomCount.value} 个未开通 / 已关闭房间`)
+  return parts.join(' · ')
+})
+
 watch(rooms, (list) => {
   liveCount.value = list.filter(room => room.live).length
   // 参数会在调用前求值，生产环境的 debugLog 是 no-op —— 用 dev 门控把整段构造成本挡掉
@@ -1235,6 +1250,36 @@ function avatarUrl(avatar: string) {
  */
 function isRoomOwner(message: PocketRoomMessageView): boolean {
   return selectedUserId.value !== null && message.userId === String(selectedUserId.value)
+}
+
+/**
+ * 引用块配色：按被回复消息的发送者身份（房主 / 串门成员 / 粉丝）或礼物类型着色。
+ * replyInfo 不携带角色，只能用 replyMessageId 回查当前窗口里的原消息；两端 ID 都收，
+ * 发送侧写的是 msgIdClient，历史回包可能只给 msgIdServer。查不到时由色调函数保守判为粉丝。
+ */
+const quoteToneByMessageId = computed(() => {
+  const byClientId = new Map<string, PocketRoomMessageView>()
+  const byServerId = new Map<string, PocketRoomMessageView>()
+  for (const item of messages.value) {
+    if (item.msgIdClient)
+      byClientId.set(item.msgIdClient, item)
+    if (item.msgIdServer)
+      byServerId.set(item.msgIdServer, item)
+  }
+  const tones = new Map<string, PocketRoomQuoteTone>()
+  for (const item of messages.value) {
+    if (!item.quote || item.kind === 'flip')
+      continue
+    const target = item.quote.messageId
+      ? byClientId.get(item.quote.messageId) ?? byServerId.get(item.quote.messageId) ?? null
+      : null
+    tones.set(item.id, resolvePocketRoomQuoteTone(item.quote, target, selectedUserId.value))
+  }
+  return tones
+})
+
+function quoteToneOf(message: PocketRoomMessageView): PocketRoomQuoteTone {
+  return quoteToneByMessageId.value.get(message.id) ?? 'fan'
 }
 
 // ===== 长文折叠：成员小作文超过 10 行先收起来 =====
@@ -2118,11 +2163,13 @@ onMounted(() => {
             <h2 class="side-title">
               关注房间
             </h2>
-            <p class="side-sub">
-              {{ rooms.length }} 个房间<template v-if="liveCount">
-                · {{ liveCount }} 个正在直播
-              </template>
-            </p>
+            <el-tooltip :content="sideSummaryTooltip" placement="bottom-start" :show-after="200">
+              <p class="side-sub ellipsis">
+                {{ rooms.length }} 个房间<template v-if="liveCount">
+                  · {{ liveCount }} 直播
+                </template>
+              </p>
+            </el-tooltip>
           </div>
           <el-tooltip content="刷新列表与直播状态" placement="top">
             <el-button
@@ -2535,7 +2582,7 @@ onMounted(() => {
                         <div
                           v-if="message.quote && message.kind !== 'flip'"
                           class="msg-quote"
-                          :class="{ 'msg-quote--gift': message.quote.isGift }"
+                          :class="`msg-quote--${quoteToneOf(message)}`"
                         >
                           <span class="msg-quote-nick">{{ message.quote.nick }}</span>
                           <span class="msg-quote-text">{{ message.quote.text || '引用了一条消息' }}</span>
@@ -4256,8 +4303,13 @@ onMounted(() => {
   }
 }
 
-/* ===== 引用块：被回复消息的摘要（昵称 + 内容），只读展示 ===== */
+/* ===== 引用块：被回复消息的摘要（昵称 + 内容），只读展示 =====
+   颜色编码「被回复的是谁」：房主青 / 串门成员树莓 / 礼物金 / 粉丝品牌紫。
+   竖线与昵称共用一套 accent/ink，延续消息行已有的身份色语义（.msg-row--member 等） */
 .msg-quote {
+  --msg-quote-accent: var(--color-rooms);
+  --msg-quote-ink: var(--msg-reply-ink);
+
   display: flex;
   align-items: baseline;
   gap: 6px;
@@ -4265,8 +4317,8 @@ onMounted(() => {
   max-width: 100%;
   margin-bottom: 4px;
   padding: 3px 10px;
-  /* 左侧竖线是引用块的视觉锚点（聊天软件通用语），颜色随房间色 */
-  border-left: 2px solid color-mix(in srgb, var(--color-rooms) 45%, transparent);
+  /* 左侧竖线是引用块的视觉锚点（聊天软件通用语），颜色随被回复方身份 */
+  border-left: 2px solid color-mix(in srgb, var(--msg-quote-accent) 55%, transparent);
   border-radius: var(--radius-xs) var(--msg-radius-sm) var(--msg-radius-sm) var(--radius-xs);
   font-size: var(--msg-font-sm);
   line-height: 1.5;
@@ -4274,14 +4326,12 @@ onMounted(() => {
   color: var(--el-text-color-secondary);
   background: var(--el-fill-color-lighter);
 
-  /* 昵称取中性色而非品牌紫：房间青在本页专指「成员」身份（见 .msg-row--member / .msg-member-tag），
-   * 而引用对象可能是任意用户，借色等于误标身份；强调色交由左侧竖线独自承担 */
   .msg-quote-nick {
     flex: none;
     max-width: 40%;
     overflow: hidden;
     font-weight: 600;
-    color: var(--el-text-color-regular);
+    color: var(--msg-quote-ink);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -4293,9 +4343,26 @@ onMounted(() => {
   }
 }
 
-/* 被引用的是礼物消息：摘要文案用礼物金（与礼物气泡同色系） */
-.msg-quote--gift .msg-quote-text {
-  color: var(--msg-gift-ink);
+/* 引用块按被回复方身份取色：与消息行身份色同源，避免「成员」在不同区域两套颜色。
+   ink 混黑保证小字号在浅底上过 AA；粉丝昵称本就是品牌紫，保持原色即可。 */
+.msg-quote--host {
+  --msg-quote-accent: var(--color-rooms);
+  --msg-quote-ink: color-mix(in srgb, var(--color-rooms) 55%, #000);
+}
+
+.msg-quote--member {
+  --msg-quote-accent: var(--color-member-guest);
+  --msg-quote-ink: color-mix(in srgb, var(--color-member-guest) 55%, #000);
+}
+
+.msg-quote--gift {
+  --msg-quote-accent: var(--el-color-warning);
+  --msg-quote-ink: var(--msg-gift-ink);
+}
+
+.msg-quote--fan {
+  --msg-quote-accent: var(--brand-primary);
+  --msg-quote-ink: var(--brand-primary);
 }
 
 /* ===== 翻牌卡：成员回答（上）+ 粉丝提问（下），中间一条分隔线 =====

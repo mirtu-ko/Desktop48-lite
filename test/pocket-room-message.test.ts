@@ -4,6 +4,7 @@ import {
   liveShareTitle,
   normalizePocketRoomMessage,
   pocketRoomCopyTargets,
+  resolvePocketRoomQuoteTone,
   type PocketRoomMessageView,
 } from '@renderer/utils/pocket-room-message'
 
@@ -136,6 +137,48 @@ describe('normalizePocketRoomMessage', () => {
     expect(message.text).toBe('是的')
     expect(message.quote?.nick).toBe('泡沫の')
     expect(message.quote?.text).toBe('明天播吗')
+    expect(message.quote?.messageId).toBe('')
+  })
+
+  it('replyInfo.replyMessageId 落进引用块，供 UI 回查被回复者身份', () => {
+    const raw = {
+      msgType: 'REPLY',
+      bodys: JSON.stringify({
+        text: '不客气～',
+        replyInfo: { replyName: '成员乙', replyText: '谢谢应援', replyMessageId: 'target-1' },
+      }),
+      extInfo: '{}',
+    }
+    expect(normalizePocketRoomMessage(raw)!.quote).toEqual({
+      nick: '成员乙',
+      text: '谢谢应援',
+      isGift: false,
+      messageId: 'target-1',
+    })
+  })
+
+  it('giftReplyInfo 即礼物回复：没有内嵌 giftInfo 也按礼物色渲染', () => {
+    const raw = {
+      msgType: 'GIFTREPLY',
+      bodys: JSON.stringify({
+        text: '谢谢存星星小宝的荧光棒呀',
+        giftReplyInfo: {
+          replyName: '存星星',
+          replyText: '送给 贺宇晨 1个荧光棒-NIII',
+          replyMessageId: '67cf02bb-72b5-4525-9859-d6413266abcb',
+        },
+      }),
+      extInfo: '{}',
+    }
+    const message = normalizePocketRoomMessage(raw)!
+    expect(message.quote).toEqual({
+      nick: '存星星',
+      text: '送给 贺宇晨 1个荧光棒-NIII',
+      isGift: true,
+      messageId: '67cf02bb-72b5-4525-9859-d6413266abcb',
+    })
+    // 原消息不在窗口内也能独立判定礼物色
+    expect(resolvePocketRoomQuoteTone(message.quote!, null, 184483894)).toBe('gift')
   })
 
   it('bodys 是裸文本（非 JSON）时整体作正文', () => {
@@ -227,5 +270,25 @@ describe('liveShareTitle', () => {
   it('剥掉归一层加的前缀并去空白', () => {
     expect(liveShareTitle('[直播分享]   今晚八点开播 ')).toBe('今晚八点开播')
     expect(liveShareTitle('没有前缀')).toBe('没有前缀')
+  })
+})
+
+describe('pocket-room-message / 引用块配色', () => {
+  const quote = { nick: '成员甲', text: '原消息', isGift: false, messageId: 'm1' }
+
+  it('按被回复消息的身份取色：房主 / 串门成员 / 粉丝', () => {
+    expect(resolvePocketRoomQuoteTone(quote, { kind: 'text', isMember: true, userId: '42' }, 42)).toBe('host')
+    expect(resolvePocketRoomQuoteTone(quote, { kind: 'text', isMember: true, userId: '7' }, 42)).toBe('member')
+    expect(resolvePocketRoomQuoteTone(quote, { kind: 'text', isMember: false, userId: '9' }, 42)).toBe('fan')
+  })
+
+  it('被回复的是礼物消息时优先取礼物色', () => {
+    expect(resolvePocketRoomQuoteTone({ ...quote, isGift: true }, null, 42)).toBe('gift')
+    expect(resolvePocketRoomQuoteTone(quote, { kind: 'gift', isMember: true, userId: '42' }, 42)).toBe('gift')
+  })
+
+  it('原消息不在窗口内时保守落到粉丝色（协议只给昵称，无法判定身份）', () => {
+    expect(resolvePocketRoomQuoteTone(quote, null, 42)).toBe('fan')
+    expect(resolvePocketRoomQuoteTone(quote, null, null)).toBe('fan')
   })
 })
