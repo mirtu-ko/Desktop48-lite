@@ -7,7 +7,7 @@
 //!
 //! UA / appInfo 拼错会直接 403 / HTML 拦截页，这是迁移里最容易静默失败的一环。
 
-use desktop48_lite_lib::{api::LIVE_LIST_URL, bridge::BridgeContext, database::Database};
+use desktop48_lite_lib::{bridge::BridgeContext, database::Database, pocket::LIVE_LIST_URL};
 use serde_json::{Value, json};
 
 #[tokio::main]

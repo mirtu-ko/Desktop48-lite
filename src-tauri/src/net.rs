@@ -150,23 +150,51 @@ pub fn new_client() -> Result<reqwest::Client, String> {
     new_client_with_timeout(REQUEST_TIMEOUT)
 }
 
-/// 指定整次请求超时的客户端（网络诊断用更短的 8s）。
-pub fn new_client_with_timeout(timeout: Duration) -> Result<reqwest::Client, String> {
-    let client = reqwest::Client::builder()
+fn build_redirect_client<F>(
+    timeout: Duration,
+    max_redirects: Option<usize>,
+    too_many_msg: &'static str,
+    allow: F,
+    err_prefix: &str,
+) -> Result<reqwest::Client, String>
+where
+    F: Fn(&reqwest::Url) -> Result<(), String> + Send + Sync + 'static,
+{
+    reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(8))
         .gzip(true)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let url = attempt.url().to_string();
-            if is_allowed_http_url(&url) {
-                attempt.follow()
-            } else {
-                attempt.error(io::Error::other(format!("重定向目标不在白名单中: {url}")))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if let Some(limit) = max_redirects
+                && attempt.previous().len() >= limit
+            {
+                return attempt.error(io::Error::other(too_many_msg));
+            }
+            match allow(attempt.url()) {
+                Ok(()) => attempt.follow(),
+                Err(msg) => attempt.error(io::Error::other(msg)),
             }
         }))
         .build()
-        .map_err(|err| format!("HTTP 客户端初始化失败: {err}"))?;
-    Ok(client)
+        .map_err(|err| format!("{err_prefix}: {err}"))
+}
+
+/// 指定整次请求超时的客户端（网络诊断用更短的 8s）。
+pub fn new_client_with_timeout(timeout: Duration) -> Result<reqwest::Client, String> {
+    build_redirect_client(
+        timeout,
+        None,
+        "",
+        |url| {
+            let raw = url.as_str();
+            if is_allowed_http_url(raw) {
+                Ok(())
+            } else {
+                Err(format!("重定向目标不在白名单中: {raw}"))
+            }
+        },
+        "HTTP 客户端初始化失败",
+    )
 }
 
 // ===== B 站（弹幕 / 房间信息）专用出口 =====
@@ -192,44 +220,32 @@ fn is_bilibili_host(host: &str) -> bool {
 
 /// 弹幕 / 房间信息共用客户端（12s 超时，重定向仅限 B 站域名）。
 pub fn new_bilibili_client() -> Result<reqwest::Client, String> {
-    const MAX_REDIRECTS: usize = 5;
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(8))
-        .gzip(true)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error(io::Error::other("B 站请求重定向次数过多"));
-            }
-            let url = attempt.url().clone();
+    build_redirect_client(
+        Duration::from_secs(12),
+        Some(5),
+        "B 站请求重定向次数过多",
+        |url| {
             let allowed = url.scheme() == "https"
                 && url
                     .host_str()
                     .is_some_and(|host| is_bilibili_host(&host.to_ascii_lowercase()));
             if allowed {
-                attempt.follow()
+                Ok(())
             } else {
-                attempt.error(io::Error::other(format!(
-                    "重定向目标不在 B 站域名内: {url}"
-                )))
+                Err(format!("重定向目标不在 B 站域名内: {url}"))
             }
-        }))
-        .build()
-        .map_err(|err| format!("B 站 HTTP 客户端初始化失败: {err}"))
+        },
+        "B 站 HTTP 客户端初始化失败",
+    )
 }
 
 /// 云信 LBS 地址解析专用客户端（12s 超时，重定向仅限云信域名）。
 pub fn new_nim_client() -> Result<reqwest::Client, String> {
-    const MAX_REDIRECTS: usize = 5;
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(8))
-        .gzip(true)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error(io::Error::other("云信请求重定向次数过多"));
-            }
-            let url = attempt.url().clone();
+    build_redirect_client(
+        Duration::from_secs(12),
+        Some(5),
+        "云信请求重定向次数过多",
+        |url| {
             let allowed = url.scheme() == "https"
                 && url.host_str().is_some_and(|host| {
                     let host = host.to_ascii_lowercase();
@@ -238,13 +254,13 @@ pub fn new_nim_client() -> Result<reqwest::Client, String> {
                         || host.ends_with(".netease.com")
                 });
             if allowed {
-                attempt.follow()
+                Ok(())
             } else {
-                attempt.error(io::Error::other(format!("重定向目标不在云信域名内: {url}")))
+                Err(format!("重定向目标不在云信域名内: {url}"))
             }
-        }))
-        .build()
-        .map_err(|err| format!("云信 HTTP 客户端初始化失败: {err}"))
+        },
+        "云信 HTTP 客户端初始化失败",
+    )
 }
 
 // ===== 出口限流 =====

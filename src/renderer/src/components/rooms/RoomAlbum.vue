@@ -3,7 +3,7 @@ import type { PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
 import { Download, Filter, Loading } from '@element-plus/icons-vue'
 import ImageViewerToolbar from '@renderer/components/ui/ImageViewerToolbar.vue'
 import { debugLog } from '@renderer/utils/debug'
-import { isSmallImage, SMALL_IMAGE_MIN_SIDE } from '@renderer/utils/image-download'
+import { isSmallImage, SMALL_IMAGE_MIN_SIDE } from '@common/image-download'
 import { countBucket, trackEvent } from '@renderer/utils/umami'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, h, onMounted, onUnmounted, reactive, ref } from 'vue'
@@ -301,7 +301,7 @@ async function downloadAll() {
         fit="cover"
         hide-on-click-modal
         @load="onPhotoLoad($event, photo)"
-        @click="trackEvent('image:view', { from: 'album' })"
+        @click="trackEvent('image:view', { from: 'album', starName: props.ownerName ?? '' })"
       >
         <!-- 预览时可按需下载当前这张（工具条由 rooms 共用组件提供） -->
         <template #toolbar="{ actions, reset, activeIndex }">

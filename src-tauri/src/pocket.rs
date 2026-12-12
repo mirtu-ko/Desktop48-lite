@@ -33,6 +33,7 @@ const FRIENDS_IDS_URL: &str = "https://pocketapi.48.cn/user/api/v1/friendships/f
 const FRIEND_ADD_URL: &str = "https://pocketapi.48.cn/user/api/v2/friendships/friends/add";
 const FRIEND_REMOVE_URL: &str = "https://pocketapi.48.cn/user/api/v2/friendships/friends/remove";
 const IM_USER_INFO_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/userinfo";
+pub const LIVE_LIST_URL: &str = "https://pocketapi.48.cn/live/api/v1/live/getLiveList";
 const LIVE_ONE_URL: &str = "https://pocketapi.48.cn/live/api/v1/live/getLiveOne";
 const LIVE_RESULT_URL: &str = "https://pocketapi.48.cn/live/api/v1/live/result";
 /// 主号 / 小号切换（`bigSmallInfo` 同一份 reload 回包给出账号列表）。

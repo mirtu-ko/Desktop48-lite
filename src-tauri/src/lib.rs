@@ -5,7 +5,6 @@
 //! `invoke('main_api', { channel: 'netRequest', args: [options] })`。
 
 pub mod allowed_path;
-pub mod api;
 pub mod app_log;
 pub mod bilibili;
 pub mod bilibili_danmaku;

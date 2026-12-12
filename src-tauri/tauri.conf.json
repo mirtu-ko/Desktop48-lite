@@ -33,7 +33,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' https: data:; media-src 'self' https: blob:; connect-src 'self' ipc: http://ipc.localhost https: http://127.0.0.1:*; worker-src blob:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      "csp": "default-src 'self'; img-src 'self' https: data:; media-src 'self' https: blob:; connect-src 'self' ipc: http://ipc.localhost https: http://127.0.0.1:*; worker-src blob:; style-src 'self' 'unsafe-inline'; script-src 'self' https://log.v2ing.com"
     }
   },
   "bundle": {

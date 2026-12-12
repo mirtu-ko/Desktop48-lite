@@ -30,11 +30,8 @@ declare global {
   }
 }
 
-/**
- * 上报主机名标记。本项目尚未接入统计服务（`window.umami` 从未被注入，
- * 所有上报都在 isTrackingContext 之外静默丢弃），这里留空而不是沿用原作者的域名。
- */
-const REPORT_HOSTNAME = ''
+/** 页面走 file://，Umami 自算的主机名是本机安装路径，固定成应用标识；与原版共用同一 website */
+const REPORT_HOSTNAME = 'Desktop48.lite'
 
 /** 上报依赖 hash 路由与脚本对象：测试环境可能只 stub 了 window，不保证 location 存在 */
 function isTrackingContext(): boolean {

@@ -47,7 +47,8 @@ export function useMemberActions() {
       return
     }
     await toggleFollow({ ...member, userId })
-    trackEvent('member:follow', { action: willFollow ? 'follow' : 'unfollow', from })
+    // realName 可能为空（官方号等），回落 nickname
+    trackEvent('member:follow', { action: willFollow ? 'follow' : 'unfollow', from, starName: member.realName || member.nickname || '' })
     // 双写口袋关注：登录态现读现刷新（本地读文件无网络）：ensurePocketAuthState 首调会同步返回
     // 刷新前的旧值，没打开过设置页就点关注的场景会静默丢双写
     const auth = await refreshPocketAuthState()

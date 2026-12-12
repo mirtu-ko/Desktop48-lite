@@ -1012,7 +1012,7 @@ onUnmounted(() => {
   }
   player.destroyPlayer()
   player.resetMediaElement()
-  // 组件真被卸载时兜底上报；窗口销毁走 FloatWindowApp 的 flushPlayDuration
+  // 兜底：窗口销毁走 FloatPlayer 的 flushPlayDuration
   flushPlayDuration()
   releaseSleepBlocker()
 })

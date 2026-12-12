@@ -11,8 +11,7 @@
  */
 
 import type { TaskSnapshot } from '@preload/ipc-contract'
-import type { TaskPayload } from '@renderer/services/task-payload'
-import type { TaskChannelAdapter, TaskState, TaskStatus } from '@renderer/services/task-runtime'
+import type { TaskChannelAdapter, TaskPayload, TaskState, TaskStatus } from '@renderer/services/task-runtime'
 import type { Ref } from 'vue'
 import { createTaskState, decideTaskMerge, isTaskActive, openSaveDirectory, restoreTask, startTask, stopTask } from '@renderer/services/task-runtime'
 

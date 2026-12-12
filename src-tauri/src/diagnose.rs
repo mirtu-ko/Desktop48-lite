@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::{api::LIVE_LIST_URL, identity, net};
+use crate::{identity, net, pocket::LIVE_LIST_URL};
 
 const MEMBER_SNAPSHOT_URL: &str = "https://h5.48.cn/resource/json/allmembers_0.jsonp";
 const MEMBER_JSONP_URL: &str = "https://h5.48.cn/resource/jsonp/allmembers.php?gid=00";

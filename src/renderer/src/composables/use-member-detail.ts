@@ -34,7 +34,7 @@ export function useMemberDetail() {
       return
     }
     selectedMember.value = member
-    trackEvent('member:detail_open', { from })
+    trackEvent('member:detail_open', { starName: member.realName || member.nickname, from })
   }
 
   function closeMemberDetail() {

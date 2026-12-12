@@ -7,9 +7,6 @@
 import type { ImageNameMeta } from '@common/image-download'
 import { pickDownloadFileName } from '@common/image-download'
 
-export { buildAlbumFileName, isSmallImage, pickDownloadFileName, pickFileExtension, pickFileName, SMALL_IMAGE_MIN_SIDE } from '@common/image-download'
-export type { ImageNameMeta } from '@common/image-download'
-
 interface FetchedImage {
   blob: Blob
   name: string

@@ -1038,7 +1038,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
- "tokio-util",
  "windows-sys 0.60.2",
 ]
 

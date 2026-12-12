@@ -1,4 +1,5 @@
 import type { ConfigKey } from '@common/app-config'
+import { trackEvent } from '@renderer/utils/umami'
 import { ElMessage } from 'element-plus'
 import { ref } from 'vue'
 
@@ -47,9 +48,17 @@ export function useAppConfig() {
   /** 选择下载目录并保存 */
   async function setDownloadDirectory() {
     const dir = await window.mainAPI.selectDirectory()
-    if (dir) {
-      downloadDirectory.value = dir
+    if (!dir)
+      return
+    downloadDirectory.value = dir
+    try {
       await saveConfig('downloadDirectory', dir)
+      // 只记成败，不记路径（可能带用户名）
+      trackEvent('setting:change', { key: 'downloadDir', result: 'ok' })
+    }
+    catch (error) {
+      trackEvent('setting:change', { key: 'downloadDir', result: 'fail' })
+      throw error
     }
   }
 

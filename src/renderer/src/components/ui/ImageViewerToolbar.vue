@@ -2,7 +2,7 @@
 // 全屏预览工具条：在 Element Plus 默认那排（缩放 / 原始尺寸 / 旋转）末尾追加「下载」。
 // 必须整排自己画：EP 的默认按钮是 `#toolbar` 插槽的 fallback，一旦提供插槽就全量替换。
 // 尺寸、配色、分隔线由 .el-image-viewer__actions__inner 的宿主样式提供，这里不重复定义。
-import type { ImageNameMeta } from '@renderer/utils/image-download'
+import type { ImageNameMeta } from '@common/image-download'
 import { Download, RefreshLeft, RefreshRight, ScaleToOriginal, ZoomIn, ZoomOut } from '@element-plus/icons-vue'
 import { debugLog } from '@renderer/utils/debug'
 import { downloadImage } from '@renderer/utils/image-download'

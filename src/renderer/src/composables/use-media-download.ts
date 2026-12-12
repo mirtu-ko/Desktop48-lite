@@ -1,4 +1,4 @@
-import type { TaskPayload } from '@renderer/services/task-payload'
+import type { TaskPayload } from '@renderer/services/task-runtime'
 import { isTaskActive, isTaskStopping } from '@renderer/services/task-runtime'
 import type { TaskKind } from '@renderer/stores/tasks'
 import useTasksStore from '@renderer/stores/tasks'

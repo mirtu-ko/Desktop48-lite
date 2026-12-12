@@ -155,6 +155,11 @@ function openDateDialog() {
   trackEvent('room:date_open')
 }
 
+/** starName 由调用方传：取关会 dropRoom 清空选中项，事后查不到名字 */
+function trackRoomFollow(action: 'follow' | 'unfollow', target: 'pocket' | 'local', starName: string) {
+  trackEvent('member:follow', { action, from: 'room', target, starName })
+}
+
 const { findMemberByUserId } = useMemberDirectoryStore()
 /** 成员详情卡：房间页只借它的打开/关闭与关注屏蔽态，数据仍走成员名录 */
 const { selectedMember, detailFollowed, detailBlocked, openMemberDetail, closeMemberDetail, toggleFollowMember, toggleBlockMember } = useMemberDetail()
@@ -162,6 +167,14 @@ const { followMember, unfollowMember } = useFollowedMembersStore()
 
 /** 置顶名单（本地展示偏好，见 stores/room-pins）：顺序由 composable 的 sortRooms 统一决定，这里只读标记与切换 */
 const { isRoomPinned, toggleRoomPin } = useRoomPinsStore()
+
+/** action 取点击前状态，颠倒就读不出来 */
+function onToggleRoomPin(userId: number, from: 'menu' | 'header') {
+  const action = isRoomPinned(userId) ? 'unpin' : 'pin'
+  toggleRoomPin(userId)
+  const starName = rooms.value.find(room => room.userId === userId)?.nickname || ''
+  trackEvent('room:pin', { action, from, starName })
+}
 const displayRooms = computed(() => rooms.value.map(room => ({
   ...room,
   pinned: isRoomPinned(room.userId),
@@ -300,6 +313,7 @@ async function togglePocketFollow() {
       notePocketFollow(room.userId, true)
       const localOk = await followMember({ userId: room.userId, realName: room.nickname, teamColor: room.teamColor })
       applyRoomFollowSource(room.userId, localOk ? 'both' : 'pocket')
+      trackRoomFollow('follow', 'pocket', room.nickname)
       ElMessage({
         message: localOk ? '已关注（口袋账号 + 本机）' : '已关注口袋账号，本机记录同步失败',
         type: localOk ? 'success' : 'warning',
@@ -309,6 +323,7 @@ async function togglePocketFollow() {
     await window.mainAPI.pocketUnfollowMember(room.userId, pocketAccountKey(pocketAuthState.value))
     notePocketFollow(room.userId, false)
     applyRoomFollowSource(room.userId, keepLocal ? 'local' : undefined)
+    trackRoomFollow('unfollow', 'pocket', room.nickname)
     ElMessage({
       message: keepLocal ? '已取消口袋关注，本地关注保留' : '已取消关注，房间已移出列表',
       type: 'success',
@@ -338,6 +353,7 @@ async function toggleLocalFollow() {
         return
       }
       applyRoomFollowSource(room.userId, 'local')
+      trackRoomFollow('follow', 'local', room.nickname)
       ElMessage({ message: '已在本机关注该成员', type: 'success' })
       return
     }
@@ -346,7 +362,9 @@ async function toggleLocalFollow() {
       ElMessage.error('本地取关失败，请稍后重试')
       return
     }
+    const starName = room.nickname
     applyRoomFollowSource(room.userId, undefined)
+    trackRoomFollow('unfollow', 'local', starName)
     ElMessage({ message: '已移出本机，房间不再显示', type: 'success' })
   }
   finally {
@@ -1809,7 +1827,7 @@ function onMenuPick(key: string) {
   const { target } = current
   if (target.kind === 'room') {
     if (key === 'pin' || key === 'unpin') {
-      toggleRoomPin(target.room.userId)
+      onToggleRoomPin(target.room.userId, 'menu')
       return
     }
     void markRoomRead(target.room.userId, key === 'read-small' ? 'small' : 'room')
@@ -2318,7 +2336,7 @@ onMounted(() => {
               class="head-pin-btn"
               :class="{ 'is-on': selectedRoomPinned }"
               :title="selectedRoomPinned ? '取消置顶：不再排在左列最前' : '置顶：把该房间排到左列最前'"
-              @click="toggleRoomPin(selectedRoom.userId)"
+              @click="onToggleRoomPin(selectedRoom.userId, 'header')"
             >
               <MediaIcon name="pushpinFilled" :size="13" />
               {{ selectedRoomPinned ? '已置顶' : '置顶' }}

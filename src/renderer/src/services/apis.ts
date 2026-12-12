@@ -9,12 +9,22 @@ import type {
   OpenLiveDetail,
   SyncInfoContent,
 } from './api-types'
+import {
+  ALL_MEMBER_SNAPSHOT_URL,
+  ALL_MEMBER_URL,
+  LIVE_LIST_URL,
+  LIVE_ONE_URL,
+  OPEN_LIVE_LIST_URL,
+  OPEN_LIVE_URL,
+  UPDATE_INFO_URL,
+} from '@common/pocket-api-urls'
 import { debugLog } from '@renderer/utils/debug'
 import { isLiveEndedMessage } from '@renderer/utils/live-stream'
 import { ElMessage } from 'element-plus'
-import ApiUrls from './api-urls'
 import EventBus from './event-bus'
 import Request, { HttpError } from './request'
+
+const MUSIC_LIST_URL = 'https://www.cgt48.com/json/music_snh.json'
 
 /**
  * 解析 h5.48.cn 的 jsonp 响应。真实接口返回形如 `callback({...})` 的包裹文本，
@@ -47,7 +57,7 @@ async function fetchAllMembers<T>(url: string): Promise<T[]> {
  * 快照是 `resource/json/` 下的静态文件，接口 502 期间它照常可用（2026-10-22 实测：接口 502、快照 200 / 941KB / 761 行），
  * 所以拿它当主源；接口只在快照尚未随发布更新时兜底。
  */
-const ALL_MEMBER_SOURCES = [ApiUrls.ALL_MEMBER_SNAPSHOT_URL, ApiUrls.ALL_MEMBER_URL]
+const ALL_MEMBER_SOURCES = [ALL_MEMBER_SNAPSHOT_URL, ALL_MEMBER_URL]
 
 /**
  * 补充源专用：按优先级逐个来源试，失败或拿到空名单就换下一个，全部失败返回 undefined（调用方据此不带该 key 上送）。
@@ -85,7 +95,7 @@ async function fetchAllMembersOrSkip(): Promise<AllMemberItem[] | undefined> {
 async function syncInfo(): Promise<SyncInfoContent> {
   debugLog('net', '开始更新成员信息')
   // 更新数据到数据库（UPDATE_INFO_URL，9 个分节）
-  const content = await request<SyncInfoContent>(ApiUrls.UPDATE_INFO_URL, {}, {})
+  const content = await request<SyncInfoContent>(UPDATE_INFO_URL, {}, {})
   debugLog('net', '更新成员信息', content)
   // 补充数据源：h5.48.cn 全量成员名单（独立信封，不参与 UPDATE 分节）
   const allmembers = await fetchAllMembersOrSkip()
@@ -143,7 +153,7 @@ function playbackList({
 
 /** 直播列表通用请求：参数原样透传（next 游标翻页 + 筛选） */
 function list(data: object, options?: RequestOptions): Promise<LiveListContent> {
-  return request<LiveListContent>(ApiUrls.LIVE_LIST_URL, data, {}, options)
+  return request<LiveListContent>(LIVE_LIST_URL, data, {}, options)
 }
 
 /**
@@ -158,7 +168,7 @@ function live(liveId: string, options?: RequestOptions): Promise<LiveDetail> {
     liveId,
   }
 
-  return request<LiveDetail>(ApiUrls.LIVE_ONE_URL, data, {}, options)
+  return request<LiveDetail>(LIVE_ONE_URL, data, {}, options)
 }
 
 /**
@@ -170,7 +180,7 @@ function openLive(liveId: string): Promise<OpenLiveDetail> {
   const data = {
     liveId,
   }
-  return request<OpenLiveDetail>(ApiUrls.OPEN_LIVE_URL, data, {})
+  return request<OpenLiveDetail>(OPEN_LIVE_URL, data, {})
 }
 
 /**
@@ -186,7 +196,7 @@ function barrage(barrageUrl: string): Promise<string> {
 async function musicAlbums(): Promise<MusicAlbum[]> {
   let data: unknown
   try {
-    data = await Request.get(ApiUrls.MUSIC_LIST_URL)
+    data = await Request.get(MUSIC_LIST_URL)
   }
   catch (e: any) {
     toastApiError(`获取专辑列表失败：${e?.message || '网络错误'}`)
@@ -220,7 +230,7 @@ function openLives(groupId: number = 0, next: string = '0', record: boolean = fa
     debug: false,
     record,
   }
-  return request<LiveListContent<OpenLive>>(ApiUrls.OPEN_LIVE_LIST_URL, data, {}, options)
+  return request<LiveListContent<OpenLive>>(OPEN_LIVE_LIST_URL, data, {}, options)
 }
 
 /**

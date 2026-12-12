@@ -1,6 +1,12 @@
 import type { TaskSnapshot } from '@preload/ipc-contract'
-import type { TaskPayload } from '@renderer/services/task-payload'
 import { debugLog } from '@renderer/utils/debug'
+
+/** 下载/录制任务公共载荷 */
+export interface TaskPayload {
+  url: string
+  filename: string
+  liveId: string
+}
 
 /**
  * 任务通道适配器：收敛下载/录制两组 IPC API 的差异

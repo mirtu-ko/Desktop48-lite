@@ -23,14 +23,10 @@ export function sanitizeFileName(name: string, replacement = '_'): string {
   return name.replace(INVALID_FILENAME_CHARS, replacement).trim()
 }
 
-function sanitize(name: string): string {
-  return sanitizeFileName(name)
-}
-
 function urlBaseName(url: string): string {
   try {
     const { pathname } = new URL(url)
-    const base = sanitize(decodeURIComponent(pathname.slice(pathname.lastIndexOf('/') + 1)))
+    const base = sanitizeFileName(decodeURIComponent(pathname.slice(pathname.lastIndexOf('/') + 1)))
     return base === '.' || base === '..' ? '' : base
   }
   catch {
@@ -93,7 +89,7 @@ function buildFileStem(options: NamedFileNameOptions): string {
   if (Number.isNaN(date.getTime()))
     date = new Date()
   const time = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
-  const nickname = sanitize(options.nickname ?? '').replace(/\s+/g, ' ').slice(0, 24)
+  const nickname = sanitizeFileName(options.nickname ?? '').replace(/\s+/g, ' ').slice(0, 24)
   const width = options.width ?? 0
   const height = options.height ?? 0
   const size = width > 0 && height > 0 ? `_${Math.round(width)}x${Math.round(height)}` : ''
@@ -101,7 +97,7 @@ function buildFileStem(options: NamedFileNameOptions): string {
 }
 
 function hasNameMeta(meta?: ImageNameMeta): boolean {
-  return Boolean(meta && (sanitize(meta.nickname ?? '')
+  return Boolean(meta && (sanitizeFileName(meta.nickname ?? '')
     || (typeof meta.timestamp === 'number' && Number.isFinite(meta.timestamp) && meta.timestamp > 0)))
 }
 
