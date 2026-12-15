@@ -200,12 +200,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!("d48-migrate-{tag}-{unique}"))
+    fn temp_dir(tag: &str) -> crate::test_temp::TempDir {
+        crate::test_temp::TempDir::with_tag("d48-migrate", tag)
     }
 
     fn write_json(path: &Path, value: serde_json::Value) {

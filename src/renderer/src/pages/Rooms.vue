@@ -1482,6 +1482,12 @@ const draft = computed({
 })
 const draftInput = ref<InputInstance | null>(null)
 
+watch(() => pocketAccountKey(pocketAuthState.value), () => {
+  // 换号 / 登出后草稿和翻牌弹层都属于上一个身份，不能留给新账号
+  drafts.clear()
+  fanpaiOpen.value = false
+})
+
 /**
  * 输入条挂载条件：已登录 + 已选房 + 小房间未锁 + 房间未关。
  *
@@ -1700,11 +1706,14 @@ async function onSendClick(via: 'enter' | 'button') {
   const text = draft.value.trim()
   if (!text)
     return
+  // 回复态必须在发送前取材：发送成功会清空 replyTarget，await 之后再读永远是 no，
+  // 回复成功会被记成「没在回复」，报表里就只剩失败样本带 hasReply=yes
+  const hasReply = replyTarget.value ? 'yes' : 'no'
   const result = await sendMessage(text)
   trackEvent('room:send', {
     result: result.ok ? 'ok' : 'fail',
     via,
-    hasReply: replyTarget.value ? 'yes' : 'no',
+    hasReply,
   })
   if (result.ok) {
     draft.value = ''

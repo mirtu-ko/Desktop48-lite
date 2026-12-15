@@ -5,6 +5,7 @@
  * **不随任何组件卸载而销毁**：专辑页负责入队/点播，FloatAudioBar 负责展示与移除，
  * 两边调用 useAudioPlayerStore() 拿到的是同一份状态。
  */
+import { readStoredJson, writeStoredJson } from '@renderer/utils/storage'
 import { computed, ref, shallowRef } from 'vue'
 
 /** 播放列表条目 */
@@ -37,28 +38,17 @@ interface StoredAudioPrefs {
 
 /** 读取本地记忆的音量与静音状态；无 localStorage（Node 测试）或脏数据时回退默认值 */
 function loadStoredAudioPrefs(): StoredAudioPrefs {
-  try {
-    const raw = globalThis.localStorage?.getItem(VOLUME_STORAGE_KEY)
-    if (!raw)
-      return { volume: 1, muted: false }
-    const parsed = JSON.parse(raw) as Partial<StoredAudioPrefs>
-    const vol = typeof parsed?.volume === 'number' && Number.isFinite(parsed.volume)
-      ? Math.round(Math.min(1, Math.max(0, parsed.volume)) * 100) / 100
-      : 1
-    return { volume: vol, muted: Boolean(parsed?.muted) }
-  }
-  catch {
+  const parsed = readStoredJson<StoredAudioPrefs>(VOLUME_STORAGE_KEY)
+  if (!parsed)
     return { volume: 1, muted: false }
-  }
+  const vol = typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)
+    ? Math.round(Math.min(1, Math.max(0, parsed.volume)) * 100) / 100
+    : 1
+  return { volume: vol, muted: Boolean(parsed.muted) }
 }
 
 function saveStoredAudioPrefs(vol: number, isMuted: boolean) {
-  try {
-    globalThis.localStorage?.setItem(VOLUME_STORAGE_KEY, JSON.stringify({ volume: vol, muted: isMuted }))
-  }
-  catch {
-    // 忽略存储配额 / 隐私模式异常
-  }
+  writeStoredJson(VOLUME_STORAGE_KEY, { volume: vol, muted: isMuted })
 }
 
 // ===== 模块级单例：跨页面（keep-alive 复用）共享播放列表与播放状态 =====

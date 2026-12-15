@@ -104,3 +104,12 @@ describe('umami.ts 的口径注释与代码同步', () => {
     expect(UMAMI).toContain('发言墙走 room:send_blocked')
   })
 })
+
+describe('房间发送埋点', () => {
+  it('hasReply 在发送前取材：发送成功会清空回复态，await 后再读永远是 no', () => {
+    // 取值早于 await：否则回复成功的样本全部落成 hasReply=no，只剩失败的带 yes
+    expect(ROOMS).toMatch(/const hasReply = replyTarget\.value \? 'yes' : 'no'[\s\S]{0,120}await sendMessage\(text\)/)
+    // 上报用的是快照变量，不是发送后的实时值
+    expect(ROOMS).toMatch(/trackEvent\('room:send', \{[\s\S]{0,160}hasReply,/)
+  })
+})

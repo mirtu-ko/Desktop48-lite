@@ -36,6 +36,24 @@ export interface TaskChannelAdapter {
  */
 export type TaskStatus = 'starting' | 'running' | 'stopping' | 'finished' | 'cancelled' | 'failed'
 
+/** 播放器“录制/下载”单按钮的点击判决 */
+export type MediaTaskClickAction = 'start' | 'stop' | 'ignore'
+
+/**
+ * 单按钮的点击语义：启动/停止异步窗口内禁用；启动完成后短暂忽略停止（防双击误取消）；
+ * 停止完成后同样短暂忽略启动（防双击“结束”的第二下落成重新开始）。
+ */
+export function decideMediaTaskClick(
+  input: { running: boolean, busy: boolean, now: number, startedAt: number, stoppedAt: number },
+  graceMs = 600,
+): MediaTaskClickAction {
+  if (input.busy)
+    return 'ignore'
+  if (input.running)
+    return input.now - input.startedAt < graceMs ? 'ignore' : 'stop'
+  return input.now - input.stoppedAt < graceMs ? 'ignore' : 'start'
+}
+
 /** 是否还在进行中（启动中 / 运行中 / 结束中）：决定按钮显示「下载」还是「取消」、卡片是否给「结束」 */
 export function isTaskActive(status: TaskStatus): boolean {
   return status === 'starting' || status === 'running' || status === 'stopping'

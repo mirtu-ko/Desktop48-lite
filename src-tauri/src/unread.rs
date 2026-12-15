@@ -3,12 +3,13 @@
 //! 每 60s 一轮：先批量预览各频道最新一条（`msgKey` 变化即触发），再对触发的频道拉一页消息
 //! 数出「比已读水位更新」的条数。水位只在首见锚定与 `markRead` 时推进，检测轮绝不推进。
 //!
-//! 持久化 `pocket48-unread.json`（原子写 + 坏档回退）：频道解析结果与水位一并落盘。
+//! 持久化 `pocket48-unread/<accountId>.json`（原子写 + 坏档回退）：频道解析结果与水位一并落盘；
+//! 旧版单文件 `pocket48-unread.json` 在首个激活账号挂载时迁移。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -167,12 +168,17 @@ pub struct UnreadTracker {
     /// 本进程内的检测轮次：0 = 首轮（名额与并发放宽，按预览时间从新到旧）
     probe_round: AtomicUsize,
     ticking: Mutex<bool>,
+    /// 当前是否仍是激活账号的未读状态：切走后的在途轮询只改旧内存，不落盘
+    active: AtomicBool,
 }
 
 impl UnreadTracker {
     /// 从磁盘加载；坏档按空状态处理（与 Electron `SafeJSONFileSync` 的回退同口径）。
     pub fn load(data_dir: &Path) -> Self {
-        let path = data_dir.join(UNREAD_FILE);
+        Self::load_path(data_dir.join(UNREAD_FILE))
+    }
+
+    fn load_path(path: PathBuf) -> Self {
         let state = std::fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<StoredUnread>(&text).ok())
@@ -186,6 +192,7 @@ impl UnreadTracker {
             access_denied_until: Mutex::new(HashMap::new()),
             probe_round: AtomicUsize::new(0),
             ticking: Mutex::new(false),
+            active: AtomicBool::new(true),
         }
     }
 
@@ -968,6 +975,9 @@ impl UnreadTracker {
     }
 
     fn persist(&self) {
+        if !self.active.load(Ordering::SeqCst) {
+            return;
+        }
         let serialized = {
             let guard = self.lock();
             match serde_json::to_string(&*guard) {
@@ -1760,6 +1770,224 @@ fn text_of(value: Option<&Value>) -> String {
     }
 }
 
+/// 多账号未读门面：每个账号独立文件（`pocket48-unread/<accountId>.json`），
+/// 同一时间只持有当前激活账号的 `UnreadTracker`；切走后的旧 tracker 标记 inactive，
+/// 在途轮询只改旧对象、不落盘，避免旧账号回包污染新账号角标。
+pub struct UnreadStore {
+    dir: PathBuf,
+    current: Mutex<CurrentUnread>,
+}
+
+struct CurrentUnread {
+    account_id: Option<String>,
+    account: Option<Arc<UnreadTracker>>,
+}
+
+fn sanitize_account_id(account_id: &str) -> String {
+    account_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+impl UnreadStore {
+    pub fn load(data_dir: &Path) -> Self {
+        Self {
+            dir: data_dir.to_path_buf(),
+            current: Mutex::new(CurrentUnread {
+                account_id: None,
+                account: None,
+            }),
+        }
+    }
+
+    fn account_path(&self, account_id: &str) -> PathBuf {
+        self.dir
+            .join("pocket48-unread")
+            .join(format!("{}.json", sanitize_account_id(account_id)))
+    }
+
+    fn load_account(&self, account_id: &str) -> Arc<UnreadTracker> {
+        let path = self.account_path(account_id);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // 旧版单文件在首个激活账号挂载时迁入该账号文件；目标已存在时以目标为准。
+        if !path.exists() {
+            let legacy = self.dir.join(UNREAD_FILE);
+            if let Ok(text) = std::fs::read_to_string(&legacy)
+                && serde_json::from_str::<StoredUnread>(&text).is_ok()
+                && std::fs::write(&path, text).is_ok()
+            {
+                let _ = std::fs::remove_file(&legacy);
+                log_line("[pocket-unread] 旧版未读文件已迁移到当前账号");
+            }
+        }
+        Arc::new(UnreadTracker::load_path(path))
+    }
+
+    fn current_account(&self) -> Option<Arc<UnreadTracker>> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .account
+            .clone()
+    }
+
+    /// 设置当前未读所属账号（`None` = 未登录 / 游客态）。
+    ///
+    /// `clear_unread` 用于同一条目内大/小号原地切换：清未读 / 水位 / 触发锚，保留频道解析缓存。
+    pub fn set_active_account(&self, account_id: Option<String>, force: bool, clear_unread: bool) {
+        let mut state = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = account_id.filter(|id| !id.is_empty());
+        if !force
+            && !clear_unread
+            && state.account_id == next
+            && (next.is_none() || state.account.is_some())
+        {
+            return;
+        }
+        if let Some(old) = state.account.take() {
+            old.active.store(false, Ordering::SeqCst);
+        }
+        if let Some(id) = next {
+            let account = self.load_account(&id);
+            if clear_unread {
+                account.clear_account_unread();
+            }
+            state.account_id = Some(id);
+            state.account = Some(account);
+        } else {
+            state.account_id = None;
+            state.account = None;
+        }
+    }
+
+    /// 当前激活账号 id（测试 / 桥层自查用）。
+    pub fn current_account_id(&self) -> Option<String> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .account_id
+            .clone()
+    }
+
+    /// 账号条目被移除后删掉它的未读文件（当前账号则同时取消挂载）。
+    pub fn remove_account_unread(&self, account_id: &str) {
+        if account_id.is_empty() {
+            return;
+        }
+        let path = self.account_path(account_id);
+        if let Err(err) = std::fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            log_line(&format!(
+                "[pocket-unread] 删除账号未读文件失败 {account_id}: {err}"
+            ));
+        }
+        let mut state = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.account_id.as_deref() == Some(account_id) {
+            if let Some(old) = state.account.take() {
+                old.active.store(false, Ordering::SeqCst);
+            }
+            state.account_id = None;
+        }
+    }
+
+    pub fn snapshot(&self) -> PocketUnreadBatch {
+        self.current_account()
+            .map(|account| account.snapshot())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_account_unread(&self) -> bool {
+        self.current_account()
+            .map(|account| account.clear_account_unread())
+            .unwrap_or(false)
+    }
+
+    pub fn invalidate_small_channel(&self, user_id: i64) -> bool {
+        self.current_account()
+            .map(|account| account.invalidate_small_channel(user_id))
+            .unwrap_or(false)
+    }
+
+    pub async fn refresh_small_channel(
+        &self,
+        pocket: &PocketAccount,
+        cache: &crate::room::RoomCache,
+        user_id: i64,
+        force: bool,
+    ) -> Result<Option<(String, String)>, String> {
+        match self.current_account() {
+            Some(account) => {
+                account
+                    .refresh_small_channel(pocket, cache, user_id, force)
+                    .await
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub async fn discover_small_channels(
+        &self,
+        pocket: &PocketAccount,
+        cache: &crate::room::RoomCache,
+        targets: Option<i64>,
+        force: bool,
+    ) -> Result<bool, String> {
+        match self.current_account() {
+            Some(account) => {
+                account
+                    .discover_small_channels(pocket, cache, targets, force)
+                    .await
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub async fn mark_read(
+        &self,
+        pocket: &PocketAccount,
+        user_id: i64,
+        target: &str,
+    ) -> Result<Option<Value>, String> {
+        match self.current_account() {
+            Some(account) => account.mark_read(pocket, user_id, target).await,
+            None => Ok(None),
+        }
+    }
+
+    pub async fn tick(
+        &self,
+        pocket: &PocketAccount,
+        followed_ids: &[i64],
+        followed_loaded: bool,
+        blocked_ids: &[i64],
+    ) -> Result<bool, String> {
+        match self.current_account() {
+            Some(account) => {
+                account
+                    .tick(pocket, followed_ids, followed_loaded, blocked_ids)
+                    .await
+            }
+            None => Ok(false),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2279,5 +2507,93 @@ mod tests {
         );
         assert!(!tracker.forget_closed("41128503"), "重复清理是幂等的");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unread_store_isolates_accounts_and_migrates_legacy_file() {
+        let dir = crate::test_temp::TempDir::with_tag("d48-unread-store", "isolation");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = serde_json::json!({
+            "channels": { "63": { "serverId": "1", "channelId": "c-a", "resolvedAt": 1 } },
+            "readMarks": { "c-a": { "msgTime": 1, "msgIdServer": "m" } },
+            "seenKeys": { "c-a": "k" },
+            "unreadChannels": { "c-a": { "count": 2, "latestTime": 5 } },
+        });
+        let legacy_path = dir.join(UNREAD_FILE);
+        std::fs::write(&legacy_path, serde_json::to_string(&legacy).unwrap()).unwrap();
+
+        let store = UnreadStore::load(&dir);
+        assert_eq!(store.current_account_id(), None);
+        store.set_active_account(Some("acc".to_string()), true, false);
+        assert!(!legacy_path.exists(), "旧版单文件应迁入首个激活账号");
+        let acc_path = dir.join("pocket48-unread/acc.json");
+        assert!(acc_path.exists());
+        {
+            let account = store.current_account().unwrap();
+            let guard = account.lock();
+            assert_eq!(guard.channels["63"].channel_id, "c-a");
+            assert_eq!(guard.unread_channels["c-a"].count, 2);
+        }
+
+        // 另一个账号有自己的空文件，不受 acc 的数据影响
+        store.set_active_account(Some("b".to_string()), true, false);
+        {
+            let account = store.current_account().unwrap();
+            assert!(account.lock().channels.is_empty());
+            let mut guard = account.lock();
+            guard.channels.insert(
+                "64".to_string(),
+                StoredChannel {
+                    server_id: "2".to_string(),
+                    channel_id: "c-b".to_string(),
+                    resolved_at: 1,
+                    fail_count: None,
+                },
+            );
+            guard.unread_channels.insert(
+                "c-b".to_string(),
+                ChannelUnread {
+                    count: 1,
+                    latest_time: 1,
+                },
+            );
+            drop(guard);
+            account.persist();
+        }
+        let b_path = dir.join("pocket48-unread/b.json");
+        assert!(b_path.exists());
+        let b_old = store.current_account().unwrap();
+        // 切走后旧 tracker 的在途写入不得落盘
+        store.set_active_account(Some("acc".to_string()), true, false);
+        {
+            let mut guard = b_old.lock();
+            guard
+                .unread_channels
+                .get_mut("c-b")
+                .expect("b 的未读应存在")
+                .count = 99;
+        }
+        b_old.persist();
+        let stored_b: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&b_path).unwrap()).unwrap();
+        assert_eq!(stored_b["unreadChannels"]["c-b"]["count"], 1);
+
+        // 切回 acc 时换身份清未读，但保留频道缓存
+        store.set_active_account(Some("acc".to_string()), true, true);
+        let account = store.current_account().unwrap();
+        let guard = account.lock();
+        assert!(guard.channels.contains_key("63"), "频道解析缓存应保留");
+        assert!(guard.unread_channels.is_empty(), "旧身份未读应清空");
+        assert!(guard.read_marks.is_empty());
+        assert!(guard.seen_keys.is_empty());
+        assert!(guard.previews.is_empty());
+        drop(guard);
+
+        // 移除当前账号未读文件并卸载挂载
+        store.set_active_account(Some("b".to_string()), true, false);
+        store.remove_account_unread("b");
+        assert!(!b_path.exists());
+        assert_eq!(store.current_account_id(), None);
+        assert!(store.current_account().is_none());
     }
 }

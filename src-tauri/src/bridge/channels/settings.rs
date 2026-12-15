@@ -10,6 +10,64 @@ use serde_json::{Value, json};
 
 use super::super::{BridgeContext, arg, caller_label, to_value};
 use crate::identity;
+use crate::pocket::PocketAuthState;
+
+#[derive(Clone)]
+struct AuthSnapshot {
+    state: PocketAuthState,
+    generation: u64,
+}
+
+fn capture_auth(ctx: &BridgeContext) -> AuthSnapshot {
+    AuthSnapshot {
+        state: ctx.pocket.auth_state(),
+        generation: ctx.pocket.session_generation(),
+    }
+}
+
+fn reset_account_connections(
+    ctx: &BridgeContext,
+    account_id: Option<String>,
+    force: bool,
+    clear_unread: bool,
+) {
+    ctx.room_cache.clear_account_cache();
+    ctx.room_qchat.reset();
+    ctx.danmaku.reset();
+    ctx.unread
+        .set_active_account(account_id, force, clear_unread);
+    ctx.publish_unread();
+}
+
+/// 账号激活态变化后的统一收尾：重置长连接会话、切换未读文件、广播登录态与账号列表。
+/// 以 sessionGeneration 为权威判据（token 更换、同账号重登也会变化）；状态字段比较作为兜底。
+/// 没有实际变化（如刷新、移除未激活账号）时只同步账号列表，不打断连接。
+fn after_active_account_changed(
+    ctx: &BridgeContext,
+    previous: AuthSnapshot,
+    next: PocketAuthState,
+) -> PocketAuthState {
+    let changed = previous.generation != ctx.pocket.session_generation()
+        || previous.state.account_id != next.account_id
+        || previous.state.user_id != next.user_id
+        || previous.state.saved_at != next.saved_at
+        || previous.state.logged_in != next.logged_in;
+    if changed {
+        // 同一条目内大/小号原地切换（userId 变、accountId 不变）沿用同一未读文件会把旧身份水位带过去，
+        // 必须清未读但保留频道缓存；同账号重登（userId 不变）则保留未读。
+        let identity_changed =
+            previous.state.account_id == next.account_id && previous.state.user_id != next.user_id;
+        let account_id = if next.account_id.is_empty() {
+            None
+        } else {
+            Some(next.account_id.clone())
+        };
+        reset_account_connections(ctx, account_id, true, identity_changed);
+        ctx.broadcast("pocketAuthChanged", json!(&next));
+    }
+    ctx.broadcast("pocketAccountsChanged", json!(ctx.pocket.list_accounts()));
+    next
+}
 
 pub(crate) async fn dispatch(
     ctx: &BridgeContext,
@@ -64,69 +122,86 @@ pub(crate) async fn dispatch(
             let code: String = arg(args, 1)?;
             let area: Option<String> = arg(args, 2)?;
             let profile: Option<String> = arg(args, 3)?;
+            let previous = capture_auth(ctx);
             let state = ctx
                 .pocket
                 .login_by_code(&mobile, &code, area, profile)
                 .await?;
-            ctx.room_cache.clear_account_cache();
-            ctx.room_qchat.reset();
-            ctx.danmaku.reset();
+            let next = after_active_account_changed(ctx, previous, state);
             ctx.refresh_unread_after_login();
-            to_value(&state)
+            to_value(&next)
         }
         "pocketLoginByPassword" => {
             let mobile: String = arg(args, 0)?;
             let password: String = arg(args, 1)?;
+            let previous = capture_auth(ctx);
             let state = ctx
                 .pocket
                 .login_by_password(&mobile, &password, None)
                 .await?;
-            ctx.room_cache.clear_account_cache();
-            ctx.room_qchat.reset();
-            ctx.danmaku.reset();
+            let next = after_active_account_changed(ctx, previous, state);
             ctx.refresh_unread_after_login();
-            to_value(&state)
+            to_value(&next)
         }
         "pocketLoginByToken" => {
             let token: String = arg(args, 0)?;
             let mobile: Option<String> = arg(args, 1)?;
             let profile: Option<String> = arg(args, 2)?;
+            let previous = capture_auth(ctx);
             let state = ctx.pocket.login_by_token(&token, mobile, profile).await?;
-            ctx.room_cache.clear_account_cache();
-            ctx.room_qchat.reset();
-            ctx.danmaku.reset();
+            let next = after_active_account_changed(ctx, previous, state);
             ctx.refresh_unread_after_login();
-            to_value(&state)
+            to_value(&next)
         }
         // 主号 / 小号：列表读 user/info/reload 的 bigSmallInfo，切换由服务端换发 token。
         "pocketGetLinkedAccounts" => to_value(&ctx.pocket.linked_accounts().await?),
         "pocketSwitchLinkedAccount" => {
             let user_id: String = arg(args, 0)?;
-            let previous = ctx.pocket.auth_state();
+            let previous = capture_auth(ctx);
             let state = ctx.pocket.switch_linked_account(&user_id).await?;
-            // 只有「真换了账号」才清缓存：重复点同一个号时 saved_at 不变，缓存不该白失效。
-            if previous.user_id != state.user_id || previous.saved_at != state.saved_at {
-                ctx.room_cache.clear_account_cache();
-                ctx.room_qchat.reset();
-                ctx.danmaku.reset();
-                ctx.unread.clear_account_unread();
-                ctx.publish_unread();
-                ctx.broadcast("pocketAuthChanged", json!(state));
-            }
-            to_value(&state)
+            to_value(&after_active_account_changed(ctx, previous, state))
+        }
+        "pocketListAccounts" => to_value(&ctx.pocket.list_accounts()),
+        "pocketSwitchAccount" => {
+            let account_id: String = arg(args, 0)?;
+            let previous = capture_auth(ctx);
+            let state = ctx.pocket.switch_account(&account_id)?;
+            to_value(&after_active_account_changed(ctx, previous, state))
+        }
+        "pocketSwitchToGuest" => {
+            let previous = capture_auth(ctx);
+            let state = ctx.pocket.switch_to_guest()?;
+            to_value(&after_active_account_changed(ctx, previous, state))
+        }
+        "pocketRemoveAccount" => {
+            let account_id: String = arg(args, 0)?;
+            let previous = capture_auth(ctx);
+            let state = ctx.pocket.remove_account(&account_id)?;
+            let next = after_active_account_changed(ctx, previous, state);
+            ctx.unread.remove_account_unread(&account_id);
+            to_value(&next)
         }
         "pocketGetAuthState" => to_value(&ctx.pocket.auth_state()),
         "pocketLogout" => {
+            let previous = capture_auth(ctx);
             ctx.pocket.logout()?;
-            // 退出后断开旧账号的实时推送连接，并清空未读与预览。
-            ctx.room_cache.clear_account_cache();
-            ctx.room_qchat.reset();
-            ctx.danmaku.reset();
-            ctx.unread.clear_account_unread();
-            ctx.publish_unread();
+            let next = ctx.pocket.auth_state();
+            let next = after_active_account_changed(ctx, previous.clone(), next);
+            if !previous.state.account_id.is_empty() {
+                ctx.unread.remove_account_unread(&previous.state.account_id);
+            }
+            let _ = next;
             Ok(Value::Null)
         }
-        "pocketVerifyLogin" => to_value(&ctx.pocket.verify_login().await?),
+        "pocketVerifyLogin" => {
+            let previous = capture_auth(ctx);
+            let result = ctx.pocket.verify_login().await?;
+            if result.valid {
+                let state = ctx.pocket.auth_state();
+                let _ = after_active_account_changed(ctx, previous, state);
+            }
+            to_value(&result)
+        }
         "pocketCheckIn" => to_value(&ctx.pocket.check_in().await?),
         "pocketGetFollowedIds" => {
             let account = account_arg_at(args, 0);

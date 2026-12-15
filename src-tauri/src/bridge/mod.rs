@@ -90,6 +90,10 @@ pub const CHANNELS: &[&str] = &[
     "pocketLoginByPassword",
     "pocketLoginByToken",
     "pocketGetAuthState",
+    "pocketListAccounts",
+    "pocketSwitchAccount",
+    "pocketSwitchToGuest",
+    "pocketRemoveAccount",
     "pocketLogout",
     "pocketVerifyLogin",
     "pocketCheckIn",
@@ -224,7 +228,7 @@ pub struct BridgeContext {
     /// 房间 QChat 会话表（账号维度，按频道订阅）。
     room_qchat: crate::room_qchat::RoomQChatSessions,
     /// 房间未读检测（Rust 是唯一真相，渲染层只做镜像）。
-    unread: crate::unread::UnreadTracker,
+    unread: crate::unread::UnreadStore,
     /// B 站弹幕会话（按房间复用一条 WSS 连接）。
     danmaku_sessions: crate::bilibili_danmaku::DanmakuSessions,
     /// 下载 / 录制任务（内置 HLS / RTMP，事件广播给全部窗口）。
@@ -279,6 +283,14 @@ impl BridgeContext {
             http.clone(),
             vault,
         );
+        // 未读按账号分文件：启动时挂载当前激活账号（旧版单文件会在这里迁入）。
+        let active_account = pocket.active_account_id();
+        let unread = crate::unread::UnreadStore::load(data_dir);
+        unread.set_active_account(
+            (!active_account.is_empty()).then_some(active_account),
+            true,
+            false,
+        );
         // 出口闸门被任务下载器共用，先落地再分发
         let gate = Arc::new(net::NetGate::new());
         Ok(Self {
@@ -298,7 +310,7 @@ impl BridgeContext {
             danmaku: crate::danmaku::DanmakuSessions::new(),
             room_cache: crate::room::RoomCache::load(data_dir),
             room_qchat: crate::room_qchat::RoomQChatSessions::new(),
-            unread: crate::unread::UnreadTracker::load(data_dir),
+            unread,
             danmaku_sessions: crate::bilibili_danmaku::DanmakuSessions::new(),
             // 下载任务的 HLS 请求与服务端请求共用同一道出口闸门
             tasks: crate::tasks::TaskRuntime::new(gate.clone()),
@@ -359,8 +371,20 @@ impl BridgeContext {
     }
 
     /// 房间未读检测器（App 启动时挂轮询；测试 / 探针可直接读快照）。
-    pub fn unread(&self) -> &crate::unread::UnreadTracker {
+    pub fn unread(&self) -> &crate::unread::UnreadStore {
         &self.unread
+    }
+
+    /// 账号凭证失效（可能发生在任意请求里）：当前未读挂载卸下、长连接重置并广播账号列表。
+    pub fn handle_auth_expired(&self) {
+        self.room_cache.clear_account_cache();
+        self.room_qchat.reset();
+        self.danmaku.reset();
+        self.unread.set_active_account(None, true, false);
+        self.publish_unread();
+        if let Ok(accounts) = to_value(&self.pocket.list_accounts()) {
+            self.broadcast("pocketAccountsChanged", accounts);
+        }
     }
 
     /// 一轮未读检测：关注 = 口袋关注 ∪ 本地关注 − 屏蔽（与渲染层房间页同口径）。
@@ -711,6 +735,10 @@ impl BridgeContext {
             | "pocketLoginByPassword"
             | "pocketLoginByToken"
             | "pocketGetAuthState"
+            | "pocketListAccounts"
+            | "pocketSwitchAccount"
+            | "pocketSwitchToGuest"
+            | "pocketRemoveAccount"
             | "pocketGetLinkedAccounts"
             | "pocketSwitchLinkedAccount"
             | "pocketLogout"
@@ -793,20 +821,34 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::test_temp::TempDir;
 
-    fn context() -> BridgeContext {
+    /// 把临时目录生命期绑在上下文上：ctx 释放时同步删掉 d48-bridge-* 目录。
+    struct TestContext {
+        inner: BridgeContext,
+        _dir: TempDir,
+    }
+
+    impl std::ops::Deref for TestContext {
+        type Target = BridgeContext;
+
+        fn deref(&self) -> &BridgeContext {
+            &self.inner
+        }
+    }
+
+    fn context() -> TestContext {
         // 每个用例独立目录：并行执行时不能共用设备 ID 文件。
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("d48-bridge-{unique}"));
+        let dir = TempDir::new("d48-bridge");
         let ctx = BridgeContext::new_isolated(&dir).unwrap();
         // 生产环境由 setup 的后台线程装载成员库；测试里同步装好。
         // 数据目录不存在时 `Database::load` 给出可写的空库（与生产首次启动同一条路径）。
         ctx.database_slot()
             .store(crate::database::Database::load(dir.join("database.json")));
-        ctx
+        TestContext {
+            inner: ctx,
+            _dir: dir,
+        }
     }
 
     #[tokio::test]
@@ -957,6 +999,10 @@ mod tests {
             "floatWindowSetTopmost",
             "floatWindowSetTopmostPreference",
             "pocketGetAuthState",
+            "pocketListAccounts",
+            "pocketSwitchAccount",
+            "pocketSwitchToGuest",
+            "pocketRemoveAccount",
             "pocketSendSms",
             "pocketLoginByCode",
             "pocketLoginByPassword",
@@ -1037,6 +1083,10 @@ mod tests {
             "pocketLoginByCode",
             "pocketLoginByPassword",
             "pocketLoginByToken",
+            "pocketListAccounts",
+            "pocketSwitchAccount",
+            "pocketSwitchToGuest",
+            "pocketRemoveAccount",
             "pocketLogout",
             "pocketCheckIn",
             "pocketFollowMember",

@@ -2,7 +2,7 @@ import { type PocketChatMessage, type PocketDisableNotice, type PocketRankUser, 
 import { useLiveDanmakuOverlay } from '@renderer/composables/use-danmaku-overlay'
 import { connectPocketChatroom, disconnectPocketChatroom, sendPocketBarrage } from '@renderer/services/pocket-chatroom'
 import type { PocketChatStatus } from '@renderer/services/pocket-chatroom'
-import { ensurePocketAuthState, pocketAuthState } from '@renderer/stores/pocket-auth'
+import { ensurePocketAuthState, pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { debugLog } from '@renderer/utils/debug'
 import { trackEvent } from '@renderer/utils/umami'
 import { useIntervalFn } from '@vueuse/core'
@@ -289,8 +289,13 @@ export function useLiveDanmaku(options: {
   }
 
   watch(
-    () => [options.roomId(), options.pocketRoomId?.() || '', options.enabled(), pocketAuthState.value.loggedIn] as const,
-    sync,
+    () => [options.roomId(), options.pocketRoomId?.() || '', options.enabled(), pocketAccountKey(pocketAuthState.value)] as const,
+    ([, , , account], [, , , previousAccount]) => {
+      // 账号指纹变化（含换 token / 大小号切换）时断开旧口袋会话，让 sync 按新身份重建
+      if (previousAccount !== undefined && account !== previousAccount)
+        stopPocket()
+      sync()
+    },
   )
   // onScopeDispose 而非 onUnmounted：组件作用域与裸 effectScope 都能清理，便于直接单测
   onScopeDispose(stop)

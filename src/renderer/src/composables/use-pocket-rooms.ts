@@ -787,8 +787,8 @@ export function usePocketRooms() {
 
   /** 同房重选上次强制校正的时刻（按成员）：用于 SAME_ROOM_RECHECK_MS 时间门槛 */
   const sameRoomRecheckAt = new Map<number, number>()
-  /** 上次首灌时的账号 ID，换号时同步清掉账号相关的门禁与房间缓存 */
-  let lastAccountUserId = ''
+  /** 上次首灌时的账号指纹（含 accountId），换号 / 换 token 时同步清掉账号相关的门禁与房间缓存 */
+  let lastAccountKey = ''
 
   /** 清理与当前登录账号强绑定的缓存（登出 / 换号共用，避免门禁判定串号） */
   function clearAccountCaches(): void {
@@ -825,15 +825,15 @@ export function usePocketRooms() {
         selectedUserId.value = null
         clearChat()
         clearAccountCaches()
-        lastAccountUserId = ''
+        lastAccountKey = ''
         void syncQChatChannel()
         return
       }
       // 换号：账号强绑定的缓存（精华 / 门禁 / 题面 / 小房间归属）必须清掉，否则串号
-      const currentAccountUserId = pocketAuthState.value.userId
-      if (lastAccountUserId && currentAccountUserId !== lastAccountUserId)
+      const currentAccountKey = pocketAccountKey(pocketAuthState.value)
+      if (lastAccountKey && currentAccountKey !== lastAccountKey)
         clearAccountCaches()
-      lastAccountUserId = currentAccountUserId
+      lastAccountKey = currentAccountKey
 
       // 直播状态与关注名单互不依赖：并行发起，别前后脚等。
       // 直播只影响开播标记与排序，拉取失败按无标记降级（与频道 / 预览同一口径）

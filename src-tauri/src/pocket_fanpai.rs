@@ -308,6 +308,9 @@ pub async fn submit(pocket: &PocketAccount, input: &FanpaiQuestionInput) -> Resu
     if input.cost <= 0 {
         return Err("请输入鸡腿".to_string());
     }
+    let Some(request_token) = pocket.token() else {
+        return Err("请先登录口袋48账号".to_string());
+    };
     let price_list = if input.costs.is_empty() {
         costs(pocket, &member_id).await?
     } else {
@@ -332,9 +335,11 @@ pub async fn submit(pocket: &PocketAccount, input: &FanpaiQuestionInput) -> Resu
     if !permission.allowed {
         return Err(permission.message);
     }
-    let Some(token) = pocket.token() else {
-        return Err("请先登录口袋48账号".to_string());
-    };
+    // 价格 / 余额 / 发言闸门请求期间可能已切换账号：旧 token 仍有效，必须阻止把提问发到旧账号。
+    if pocket.token().as_deref() != Some(request_token.as_str()) {
+        return Err("登录状态已变更，请重试".to_string());
+    }
+    let token = request_token;
     let guard_key = acquire_duplicate_guard(&token, &member_id, &content)?;
     let envelope = match pocket
         .post_room(

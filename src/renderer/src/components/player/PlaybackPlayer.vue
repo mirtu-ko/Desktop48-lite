@@ -17,6 +17,7 @@ import { useVideoRotation } from '@renderer/composables/use-video-rotation'
 import { loadLiveDetail } from '@renderer/services/live-detail'
 import { danmakuPlacement, ensureDanmakuPlacement, setDanmakuPlacement } from '@renderer/stores/danmaku-placement'
 import { debugLog } from '@renderer/utils/debug'
+import { readStoredRaw, writeStoredRaw } from '@renderer/utils/storage'
 import { resolveCarouselImages } from '@renderer/utils/live-stream'
 import { flushPlayDuration, markPlayDurationStarted } from '@renderer/utils/play-duration'
 import { formatMediaTime } from '@renderer/utils/time-format'
@@ -443,15 +444,8 @@ watch(displayEntries, () => clearDanmakuCurrentFlash())
 const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2]
 const PLAYBACK_RATE_STORAGE_KEY = 'desktop48:playback:rate'
 function loadSavedPlaybackRate(): number {
-  try {
-    const raw = Number(globalThis.localStorage?.getItem(PLAYBACK_RATE_STORAGE_KEY))
-    if (PLAYBACK_RATES.includes(raw))
-      return raw
-  }
-  catch {
-    // 忽略存储读取失败
-  }
-  return 1
+  const raw = Number(readStoredRaw(PLAYBACK_RATE_STORAGE_KEY))
+  return PLAYBACK_RATES.includes(raw) ? raw : 1
 }
 const playbackRate = ref(loadSavedPlaybackRate())
 function applyPlaybackRate(target?: HTMLMediaElement | null) {
@@ -465,12 +459,7 @@ function onRateChange(rate: number) {
   playbackRate.value = rate
   applyPlaybackRate()
   showShortcutHint(`倍速 ${rate}x`)
-  try {
-    globalThis.localStorage?.setItem(PLAYBACK_RATE_STORAGE_KEY, String(rate))
-  }
-  catch {
-    // 忽略存储写入失败
-  }
+  writeStoredRaw(PLAYBACK_RATE_STORAGE_KEY, String(rate))
 }
 
 // 摆放偏好是全局单例，读一次即可（两个播放器并发调用共用同一次 IPC）

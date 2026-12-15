@@ -36,6 +36,8 @@ pub mod room_qchat;
 pub mod room_send;
 pub mod rtmp;
 pub mod tasks;
+#[cfg(test)]
+pub(crate) mod test_temp;
 pub mod unread;
 pub mod window_geometry;
 pub mod windows;
@@ -151,7 +153,7 @@ pub fn run() {
             ));
             app.manage(context);
 
-            // 先按**已落盘**的未读快照刷一次：未读状态是持久化的（`pocket48-unread.json`），
+            // 先按**已落盘**的未读快照刷一次：未读状态是持久化的（`pocket48-unread/<accountId>.json`），
             // 冷启动时就有内容，不该等到 8 秒后的首轮探测。
             if let Some(context) = app.try_state::<BridgeContext>() {
                 context.publish_unread();

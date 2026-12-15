@@ -1,12 +1,15 @@
 //! 口袋48 账号域（对照 Electron `main/pocket48/pocket-auth.ts`）。
 //!
-//! - **token 不落明文**：优先存系统钥匙串；不可用时退回 `pocket48-auth.json` 的 `tokenPlain`
-//!   并置 `plainFallback=true`。
-//! - 凭证文件只存展示用资料，磁盘是唯一事实来源。
-//! - token 失效即清空凭证并广播 `pocketAuthExpired`。
+//! - **token 不落明文**：优先按账号条目 id 存系统钥匙串；不可用时退回
+//!   `pocket48-accounts.json` 的 `tokenPlain` 并置 `plainFallback=true`。
+//! - `pocket48-accounts.json` 只存多账号资料与当前激活账号，磁盘是唯一事实来源；
+//!   同一时间只激活一个账号，其它账号的 token 留在钥匙串中。
+//! - token 失效只保留该账号资料并标记失效、取消激活，然后广播 `pocketAuthExpired`。
 //!
 //! 旧版 `safeStorage` 密文无法跨实现解密，因此不导入旧凭证：首次启动需重新登录或粘贴 token。
+//! 旧版单账号文件 `pocket48-auth.json` 与固定钥匙串条目会在首次加载时自动迁移。
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,7 +22,7 @@ use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::identity;
 
@@ -39,10 +42,13 @@ const LIVE_RESULT_URL: &str = "https://pocketapi.48.cn/live/api/v1/live/result";
 /// 主号 / 小号切换（`bigSmallInfo` 同一份 reload 回包给出账号列表）。
 const SWITCH_LINKED_ACCOUNT_URL: &str = "https://pocketapi.48.cn/user/api/v1/bigsmall/switch/user";
 
+/// 旧版单账号凭证文件：首次加载时迁入多账号文件。
 const AUTH_FILE_NAME: &str = "pocket48-auth.json";
-/// 钥匙串条目：service 用应用标识，account 固定，一个安装只有一份登录态。
+/// 多账号凭证文件：账号资料 + 当前激活账号；token 仍由系统钥匙串按账号 id 保管。
+const ACCOUNTS_FILE_NAME: &str = "pocket48-accounts.json";
+/// 钥匙串条目：service 用应用标识，account 为账号条目 id（旧版固定值为单账号迁移用）。
 const KEYRING_SERVICE: &str = "com.desktop48.lite.pocket48";
-const KEYRING_ACCOUNT: &str = "pocket48-auth";
+const LEGACY_KEYRING_ACCOUNT: &str = "pocket48-auth";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const TOKEN_INVALID_STATUSES: [i64; 3] = [401003, 401004, 401005];
@@ -63,40 +69,39 @@ fn insert_header(headers: &mut HeaderMap, name: &str, value: String) {
 // ===== 钥匙串抽象：生产走系统钥匙串，单测走内存，避免触摸真实钥匙串 =====
 
 pub trait TokenVault: Send + Sync {
-    fn save(&self, token: &str) -> Result<(), String>;
-    fn load(&self) -> Result<Option<String>, String>;
-    fn delete(&self) -> Result<(), String>;
+    fn save(&self, account: &str, token: &str) -> Result<(), String>;
+    fn load(&self, account: &str) -> Result<Option<String>, String>;
+    fn delete(&self, account: &str) -> Result<(), String>;
 }
 
 /// macOS Keychain / Linux Secret Service / Windows Credential Manager。
 pub struct KeyringVault;
 
 impl TokenVault for KeyringVault {
-    fn save(&self, token: &str) -> Result<(), String> {
-        entry()?
+    fn save(&self, account: &str, token: &str) -> Result<(), String> {
+        entry(account)?
             .set_password(token)
             .map_err(|err| format!("写入系统钥匙串失败: {err}"))
     }
 
-    fn load(&self) -> Result<Option<String>, String> {
-        match entry()?.get_password() {
+    fn load(&self, account: &str) -> Result<Option<String>, String> {
+        match entry(account)?.get_password() {
             Ok(token) => Ok(Some(token)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(err) => Err(format!("读取系统钥匙串失败: {err}")),
         }
     }
 
-    fn delete(&self) -> Result<(), String> {
-        match entry()?.delete_credential() {
+    fn delete(&self, account: &str) -> Result<(), String> {
+        match entry(account)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(err) => Err(format!("删除系统钥匙串条目失败: {err}")),
         }
     }
 }
 
-fn entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
-        .map_err(|err| format!("系统钥匙串不可用: {err}"))
+fn entry(account: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, account).map_err(|err| format!("系统钥匙串不可用: {err}"))
 }
 
 /// **开发期专用**：强制走明文降级。
@@ -106,47 +111,48 @@ fn entry() -> Result<keyring::Entry, String> {
 pub struct PlainOnlyVault;
 
 impl TokenVault for PlainOnlyVault {
-    fn save(&self, _token: &str) -> Result<(), String> {
+    fn save(&self, _account: &str, _token: &str) -> Result<(), String> {
         Err("开发模式不写入系统钥匙串".to_string())
     }
 
-    fn load(&self) -> Result<Option<String>, String> {
+    fn load(&self, _account: &str) -> Result<Option<String>, String> {
         Err("开发模式不读取系统钥匙串".to_string())
     }
 
-    fn delete(&self) -> Result<(), String> {
+    fn delete(&self, _account: &str) -> Result<(), String> {
         Ok(())
     }
 }
 
-/// 单测 / 探针用：不写系统钥匙串。
+/// 单测 / 探针用：不写系统钥匙串（按账号分开保存）。
 #[derive(Default)]
 pub struct MemoryVault {
-    token: Mutex<Option<String>>,
+    tokens: Mutex<HashMap<String, String>>,
 }
 
 impl TokenVault for MemoryVault {
-    fn save(&self, token: &str) -> Result<(), String> {
-        *self
-            .token
+    fn save(&self, account: &str, token: &str) -> Result<(), String> {
+        self.tokens
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token.to_string());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(account.to_string(), token.to_string());
         Ok(())
     }
 
-    fn load(&self) -> Result<Option<String>, String> {
+    fn load(&self, account: &str) -> Result<Option<String>, String> {
         Ok(self
-            .token
+            .tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone())
+            .get(account)
+            .cloned())
     }
 
-    fn delete(&self) -> Result<(), String> {
-        *self
-            .token
+    fn delete(&self, account: &str) -> Result<(), String> {
+        self.tokens
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(account);
         Ok(())
     }
 }
@@ -156,6 +162,8 @@ impl TokenVault for MemoryVault {
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PocketAuthState {
+    /// 当前激活账号条目的稳定 id；未登录 / 游客态 / 凭证失效时为空串
+    pub account_id: String,
     pub logged_in: bool,
     pub nickname: String,
     pub avatar: String,
@@ -182,6 +190,24 @@ pub struct PocketLinkedAccount {
 pub struct PocketAccountList {
     pub active_user_id: String,
     pub accounts: Vec<PocketLinkedAccount>,
+}
+
+/// 本地已保存的口袋48账号（多账号切换列表用，不含 token）。
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketAccountEntry {
+    pub id: String,
+    pub nickname: String,
+    pub avatar: String,
+    pub user_id: String,
+    pub mobile_masked: String,
+    /// true = 平台无加密能力，该账号 token 以明文落盘
+    pub plain_fallback: bool,
+    /// true = token 已失效，仅保留资料，点击需重新登录
+    pub expired: bool,
+    pub last_used_at: u64,
+    /// 当前激活账号
+    pub active: bool,
 }
 
 /// 房间发言者资料快照（QChat `ext.user` 用）。
@@ -274,6 +300,38 @@ fn default_profile() -> String {
     identity::PROFILE_POCKET48.to_string()
 }
 
+/// 多账号文件中的单条账号：凭证资料 + 稳定条目 id / 最近使用时间 / 失效标记。
+///
+/// token 本体不在这里：正常走系统钥匙串按条目 id 取，只有钥匙串不可用时才留 `token_plain`。
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct StoredAccount {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    last_used_at: u64,
+    /// token 已失效，仅保留资料
+    #[serde(default)]
+    expired: bool,
+    /// 钥匙串里应有一条该账号的 token（迁移 / 切换时据此判断账号可用性）
+    #[serde(default)]
+    has_token: bool,
+    #[serde(flatten)]
+    auth: StoredAuth,
+}
+
+/// 多账号文件：`activeId = null` 表示游客态；账号条目保留。
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AccountsFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    active_id: Option<String>,
+    #[serde(default)]
+    accounts: Vec<StoredAccount>,
+}
+
 #[derive(Default)]
 struct Inner {
     stored: Option<StoredAuth>,
@@ -281,6 +339,12 @@ struct Inner {
     /// 凭证状态是否已从钥匙串 / 磁盘装载完成。装载前 `logged_in` 恒为 false，
     /// 渲染层据此区分「真没登录」与「还没读完」。
     loaded: bool,
+    /// 当前激活账号条目 id；空串 = 未登录 / 游客态
+    account_id: String,
+    /// 全部已保存账号（磁盘 `pocket48-accounts.json` 的内存镜像）
+    accounts: Vec<StoredAccount>,
+    /// 会话代际：账号激活态每次变化都会自增，请求层据此丢弃旧账号的在途回包
+    generation: u64,
 }
 
 pub struct PocketAccount {
@@ -289,6 +353,8 @@ pub struct PocketAccount {
     http: reqwest::Client,
     vault: Box<dyn TokenVault>,
     inner: Mutex<Inner>,
+    /// 账号写操作串行化（登录落盘 / 切换 / 移出 / 失效）：避免两个流程交叉改写文件与钥匙串
+    account_ops: Mutex<()>,
     /// 切换账号为单飞：并发的第二次点击直接拿到「正在切换账号」。
     switch_busy: AtomicBool,
     /// 房间发言资料快照：一次登录内只补全一次，换号 / 注销即作废。
@@ -308,17 +374,13 @@ impl PocketAccount {
         http: reqwest::Client,
         vault: Box<dyn TokenVault>,
     ) -> Self {
-        let stored = read_auth(&dir);
         let account = Self {
             dir,
             device_id,
             http,
             vault,
-            inner: Mutex::new(Inner {
-                stored,
-                token: String::new(),
-                loaded: false,
-            }),
+            inner: Mutex::new(Inner::default()),
+            account_ops: Mutex::new(()),
             switch_busy: AtomicBool::new(false),
             sender_profile: Mutex::new(None),
             app: OnceLock::new(),
@@ -327,59 +389,250 @@ impl PocketAccount {
         account
     }
 
+    fn accounts_path(&self) -> PathBuf {
+        self.dir.join(ACCOUNTS_FILE_NAME)
+    }
+
+    /// 当前激活账号 id（空串 = 未登录 / 游客态）。
+    pub fn active_account_id(&self) -> String {
+        self.inner().account_id.clone()
+    }
+
+    /// 会话代际：账号激活态每次变化都会自增；在途请求凭它判断回包是否属于当前会话。
+    pub fn session_generation(&self) -> u64 {
+        self.inner().generation
+    }
+
+    /// 写多账号文件；`active_id` 为空串写 `null`。
+    fn persist_accounts_file(
+        &self,
+        accounts: &[StoredAccount],
+        active_id: &str,
+    ) -> Result<(), String> {
+        if accounts.is_empty() {
+            return match fs::remove_file(self.accounts_path()) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(format!("删除账号文件失败: {err}")),
+            };
+        }
+        let file = AccountsFile {
+            version: 1,
+            active_id: if active_id.is_empty() {
+                None
+            } else {
+                Some(active_id.to_string())
+            },
+            accounts: accounts.to_vec(),
+        };
+        write_accounts(&self.accounts_path(), &file)
+    }
+
+    /// 用「已落盘成功」的账号列表与激活态提交内存状态。
+    fn apply_accounts(
+        &self,
+        inner: &mut Inner,
+        accounts: Vec<StoredAccount>,
+        active_id: Option<String>,
+        token: String,
+        bump_generation: bool,
+    ) {
+        inner.accounts = accounts;
+        inner.account_id = active_id.clone().unwrap_or_default();
+        inner.stored = active_id
+            .as_ref()
+            .and_then(|id| inner.accounts.iter().find(|item| &item.id == id))
+            .map(|item| item.auth.clone());
+        inner.token = token;
+        if bump_generation {
+            inner.generation += 1;
+        }
+    }
+
+    /// 旧版单账号文件 → 多账号文件（首次加载迁移，成功后删除旧文件）。
+    ///
+    /// 返回 `(账号列表, 激活 id)`；写入账号文件失败时保留旧文件，并尽量回滚新钥匙串条目。
+    fn migrate_legacy_accounts(
+        &self,
+        mut auth: StoredAuth,
+        id: String,
+    ) -> Option<(Vec<StoredAccount>, Option<String>)> {
+        let mut token = String::new();
+        let mut new_entry_saved = false;
+        if !auth.token_plain.is_empty() {
+            // 历史遗留明文：先试着迁回钥匙串，成功才清掉明文；失败继续用明文。
+            let plain = std::mem::take(&mut auth.token_plain);
+            match self.vault.save(&id, &plain) {
+                Ok(()) => {
+                    token = plain;
+                    new_entry_saved = true;
+                }
+                Err(err) => {
+                    eprintln!("[pocket] 明文 token 迁回钥匙串失败，继续用明文: {err}");
+                    auth.token_plain = plain.clone();
+                    token = plain;
+                }
+            }
+        } else {
+            // 旧版 token 在固定钥匙串条目里：读出后迁到账号 id 条目，成功写盘后再删旧条目。
+            match self.vault.load(LEGACY_KEYRING_ACCOUNT) {
+                Ok(Some(legacy_token)) => match self.vault.save(&id, &legacy_token) {
+                    Ok(()) => {
+                        token = legacy_token;
+                        new_entry_saved = true;
+                    }
+                    Err(err) => {
+                        eprintln!("[pocket] 旧凭证迁入账号钥匙串失败，降级明文: {err}");
+                        auth.token_plain = legacy_token.clone();
+                        token = legacy_token;
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    // 钥匙串读取失败可能是临时的（未授权 / 被锁）：保留旧文件，下次启动再迁移，
+                    // 不能把「读不到 token」固化成一条没有 token 的账号并删掉旧凭证。
+                    eprintln!("[pocket] 读取旧版钥匙串失败，跳过迁移并保留旧凭证: {err}");
+                    return None;
+                }
+            }
+        }
+        let has_token = !token.is_empty();
+        let account = StoredAccount {
+            id: id.clone(),
+            last_used_at: if auth.saved_at > 0 {
+                auth.saved_at
+            } else {
+                now_ms()
+            },
+            expired: !has_token,
+            has_token,
+            auth,
+        };
+        let accounts = vec![account];
+        let active_id = has_token.then(|| id.clone());
+        match write_accounts(
+            &self.accounts_path(),
+            &AccountsFile {
+                version: 1,
+                active_id: active_id.clone(),
+                accounts: accounts.clone(),
+            },
+        ) {
+            Ok(()) => {
+                if new_entry_saved {
+                    let _ = self.vault.delete(LEGACY_KEYRING_ACCOUNT);
+                }
+                let _ = fs::remove_file(self.dir.join(AUTH_FILE_NAME));
+                Some((accounts, active_id))
+            }
+            Err(err) => {
+                eprintln!("[pocket] 旧版凭证迁移写盘失败，保留旧文件: {err}");
+                if new_entry_saved {
+                    let _ = self.vault.delete(&id);
+                }
+                Some((accounts, active_id))
+            }
+        }
+    }
+
     /// 读钥匙串里的 token（或把历史遗留的明文迁回钥匙串），完成后标记已装载。
     ///
     /// 阻塞调用：钥匙串被锁 / 首次授权时会一直等到用户在系统弹窗上做出选择。
     /// 用户拒绝时返回未登录，不算启动失败。
     pub fn unlock_vault(&self) {
         let started = std::time::Instant::now();
-        let mut stored = read_auth(&self.dir);
-        let mut token = String::new();
-        if let Some(auth) = stored.as_ref() {
-            if auth.token_plain.is_empty() {
-                match self.vault.load() {
-                    Ok(Some(value)) => token = value,
-                    Ok(None) => {}
-                    Err(err) => eprintln!("[pocket] 读取钥匙串失败（按未登录处理）: {err}"),
-                }
-            } else {
-                // 历史遗留的明文 token：先试着迁回钥匙串，成功才清掉明文。
-                // 迁移失败（钥匙串不可用）就继续用明文——这正是降级路径的语义，
-                // 不能因为迁移失败让用户掉登录。
-                let plain = auth.token_plain.clone();
-                match self.vault.save(&plain) {
-                    Ok(()) => {
-                        token = plain;
-                        if let Some(auth) = stored.as_mut() {
-                            auth.token_plain = String::new();
-                        }
-                        if let Some(auth) = stored.as_ref() {
-                            if let Err(err) = write_auth(&self.dir.join(AUTH_FILE_NAME), auth) {
-                                eprintln!("[pocket] 明文凭证迁移后回写失败: {err}");
-                            } else {
-                                eprintln!("[pocket] 已把明文 token 迁回系统钥匙串");
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("[pocket] 明文 token 迁回钥匙串失败，继续用明文: {err}");
-                        token = plain;
+        let mut inner = self.inner();
+        if inner.loaded {
+            return;
+        }
+        let mut accounts: Vec<StoredAccount> = Vec::new();
+        let mut active_id: Option<String> = None;
+        match read_accounts(&self.accounts_path()) {
+            Ok(Some(file)) => {
+                accounts = file.accounts;
+                active_id = file.active_id;
+            }
+            Ok(None) => {
+                if let Some(legacy) = read_auth(&self.dir)
+                    && legacy_auth_has_content(&legacy)
+                {
+                    let id = new_account_id();
+                    if let Some((migrated, migrated_active)) =
+                        self.migrate_legacy_accounts(legacy, id)
+                    {
+                        accounts = migrated;
+                        active_id = migrated_active;
                     }
                 }
             }
+            Err(err) => {
+                eprintln!("[pocket] 账号文件读取失败（按未登录处理）: {err}");
+            }
         }
-        let saved_post_key = stored
-            .as_ref()
-            .map(|auth| (auth.post_key.clone(), auth.post_key_version.clone()));
+        let saved_active = active_id.clone();
+        let mut token = String::new();
+        let mut persist_needed = false;
+        if let Some(id) = active_id.clone() {
+            if let Some(index) = accounts.iter().position(|item| item.id == id) {
+                let plain = accounts[index].auth.token_plain.clone();
+                if !plain.is_empty() {
+                    match self.vault.save(&id, &plain) {
+                        Ok(()) => {
+                            accounts[index].auth.token_plain.clear();
+                            accounts[index].has_token = true;
+                            accounts[index].expired = false;
+                            token = plain;
+                            persist_needed = true;
+                            eprintln!("[pocket] 已把明文 token 迁回系统钥匙串");
+                        }
+                        Err(err) => {
+                            eprintln!("[pocket] 明文 token 迁回钥匙串失败，继续用明文: {err}");
+                            accounts[index].has_token = true;
+                            token = plain;
+                        }
+                    }
+                } else if accounts[index].has_token {
+                    match self.vault.load(&id) {
+                        Ok(Some(value)) => {
+                            token = value;
+                            accounts[index].has_token = true;
+                            accounts[index].expired = false;
+                        }
+                        Ok(None) => {
+                            active_id = None;
+                        }
+                        Err(err) => {
+                            eprintln!("[pocket] 读取钥匙串失败（按未登录处理）: {err}");
+                            active_id = None;
+                        }
+                    }
+                } else {
+                    active_id = None;
+                }
+                if token.is_empty() {
+                    active_id = None;
+                }
+            } else {
+                active_id = None;
+            }
+        }
+        if active_id != saved_active {
+            persist_needed = true;
+        }
+        if persist_needed
+            && !accounts.is_empty()
+            && let Err(err) =
+                self.persist_accounts_file(&accounts, active_id.as_deref().unwrap_or_default())
         {
-            let mut inner = self.inner();
-            inner.stored = stored;
-            inner.token = token;
-            inner.loaded = true;
+            eprintln!("[pocket] 启动回写账号文件失败: {err}");
         }
-        if let Some((key, version)) = saved_post_key {
+        self.apply_accounts(&mut inner, accounts, active_id, token, false);
+        inner.loaded = true;
+        if let Some(stored) = inner.stored.as_ref() {
+            let (key, version) = (stored.post_key.clone(), stored.post_key_version.clone());
             identity::restore_post_key(&key, &version);
         }
+        drop(inner);
         crate::app_log::log_line(&format!(
             "[pocket] 凭证已就绪（{}）：{}ms",
             if self.authorized() {
@@ -415,10 +668,6 @@ impl PocketAccount {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn auth_path(&self) -> PathBuf {
-        self.dir.join(AUTH_FILE_NAME)
-    }
-
     /// 设备 ID：seine 等特殊接口需要单独覆盖身份头时用。
     pub fn device_id(&self) -> &str {
         &self.device_id
@@ -428,6 +677,7 @@ impl PocketAccount {
         let inner = self.inner();
         let stored = inner.stored.as_ref();
         PocketAuthState {
+            account_id: inner.account_id.clone(),
             logged_in: !inner.token.is_empty(),
             nickname: stored.map(|s| s.nickname.clone()).unwrap_or_default(),
             avatar: stored.map(|s| s.avatar.clone()).unwrap_or_default(),
@@ -480,6 +730,135 @@ impl PocketAccount {
         }
     }
 
+    fn op_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.account_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // ===== 多账号：列表 / 切换 / 游客 / 移除 =====
+
+    /// 本地已保存的口袋48账号列表（按文件顺序，不含 token）。
+    pub fn list_accounts(&self) -> Vec<PocketAccountEntry> {
+        let inner = self.inner();
+        inner
+            .accounts
+            .iter()
+            .map(|account| {
+                let plain_fallback = !account.auth.token_plain.is_empty();
+                PocketAccountEntry {
+                    id: account.id.clone(),
+                    nickname: account.auth.nickname.clone(),
+                    avatar: account.auth.avatar.clone(),
+                    user_id: account.auth.user_id.clone(),
+                    mobile_masked: mask_mobile(&account.auth.mobile, &account.auth.area),
+                    plain_fallback,
+                    expired: account.expired || (!account.has_token && !plain_fallback),
+                    last_used_at: if account.last_used_at > 0 {
+                        account.last_used_at
+                    } else {
+                        account.auth.saved_at
+                    },
+                    active: !inner.account_id.is_empty() && account.id == inner.account_id,
+                }
+            })
+            .collect()
+    }
+
+    /// 切换到指定已保存账号：只解密 / 读取目标账号的 token，其它账号保持原样。
+    pub fn switch_account(&self, account_id: &str) -> Result<PocketAuthState, String> {
+        let _ops = self.op_lock();
+        let mut inner = self.inner();
+        let target_id = account_id.trim().to_string();
+        if target_id.is_empty() {
+            return Err("该账号不存在或已被移除".to_string());
+        }
+        let mut accounts = inner.accounts.clone();
+        let Some(index) = accounts.iter().position(|item| item.id == target_id) else {
+            return Err("该账号不存在或已被移除".to_string());
+        };
+        let account = accounts[index].clone();
+        if account.expired || (!account.has_token && account.auth.token_plain.is_empty()) {
+            return Err("该账号登录已失效，请重新登录".to_string());
+        }
+        let token = if !account.auth.token_plain.is_empty() {
+            account.auth.token_plain.clone()
+        } else {
+            match self.vault.load(&target_id) {
+                Ok(Some(value)) if !value.is_empty() => value,
+                Ok(_) => return Err("该账号登录已失效，请重新登录".to_string()),
+                Err(err) => return Err(format!("读取系统钥匙串失败: {err}")),
+            }
+        };
+        accounts[index].last_used_at = now_ms();
+        self.persist_accounts_file(&accounts, &target_id)?;
+        self.apply_accounts(&mut inner, accounts, Some(target_id), token, true);
+        crate::identity::clear_post_key();
+        crate::identity::clear_im_key();
+        if let Some(stored) = inner.stored.as_ref() {
+            crate::identity::restore_post_key(&stored.post_key, &stored.post_key_version);
+        }
+        drop(inner);
+        self.reset_sender_profile();
+        Ok(self.auth_state())
+    }
+
+    /// 切换为游客身份：取消当前激活账号，已保存账号与凭证全部保留。
+    pub fn switch_to_guest(&self) -> Result<PocketAuthState, String> {
+        let _ops = self.op_lock();
+        let mut inner = self.inner();
+        if inner.account_id.is_empty() {
+            inner.token.clear();
+            inner.stored = None;
+            drop(inner);
+            return Ok(self.auth_state());
+        }
+        let accounts = inner.accounts.clone();
+        self.persist_accounts_file(&accounts, "")?;
+        self.apply_accounts(&mut inner, accounts, None, String::new(), true);
+        crate::identity::clear_post_key();
+        crate::identity::clear_im_key();
+        drop(inner);
+        self.reset_sender_profile();
+        Ok(self.auth_state())
+    }
+
+    /// 移除一个已保存账号；移除当前激活账号等同退出登录。
+    pub fn remove_account(&self, account_id: &str) -> Result<PocketAuthState, String> {
+        let _ops = self.op_lock();
+        let target_id = account_id.trim().to_string();
+        let mut inner = self.inner();
+        if target_id.is_empty() {
+            return Ok(self.auth_state());
+        }
+        let Some(index) = inner.accounts.iter().position(|item| item.id == target_id) else {
+            return Ok(self.auth_state());
+        };
+        let was_active = inner.account_id == target_id;
+        let mut accounts = inner.accounts.clone();
+        accounts.remove(index);
+        let next_active = if was_active {
+            String::new()
+        } else {
+            inner.account_id.clone()
+        };
+        self.persist_accounts_file(&accounts, &next_active)?;
+        if let Err(err) = self.vault.delete(&target_id) {
+            eprintln!("[pocket] {err}");
+        }
+        if was_active {
+            self.apply_accounts(&mut inner, accounts, None, String::new(), true);
+            crate::identity::clear_post_key();
+            crate::identity::clear_im_key();
+            drop(inner);
+            self.reset_sender_profile();
+        } else {
+            inner.accounts = accounts;
+            drop(inner);
+        }
+        Ok(self.auth_state())
+    }
+
     // ===== 登录态写盘 / 注销 =====
 
     fn save_auth(
@@ -491,133 +870,252 @@ impl PocketAccount {
         profile: &str,
         expected_token: Option<&str>,
     ) -> Result<(), String> {
+        let _ops = self.op_lock();
+        let mut inner = self.inner();
         // 换号 / 登录可能并发：写盘前确认当前 token 没有被别的流程换掉，
         // 否则会把旧流程的结果覆盖到新账号上（ORIGINAL 同口径）。
         if let Some(expected) = expected_token
-            && self.token().as_deref() != Some(expected)
+            && inner.token != expected
         {
             return Err("登录状态已变更，请重试".to_string());
         }
-        let (plain_fallback, token_plain) = match self.vault.save(token) {
-            Ok(()) => (false, String::new()),
+        let active_idx = inner
+            .accounts
+            .iter()
+            .position(|account| account.id == inner.account_id);
+        let matching_idx = if info.user_id.is_empty() {
+            None
+        } else {
+            inner
+                .accounts
+                .iter()
+                .position(|account| account.auth.user_id == info.user_id)
+        };
+        // 登录：同 userId 复用旧条目，否则新建并激活。
+        // 大/小号切换（expectedToken 给值）：目标 userId 已是另一条目则切换激活到它，
+        // 否则原地更新当前条目；不产生新账号条目。
+        let target_idx = if expected_token.is_some() {
+            match matching_idx {
+                Some(index) if Some(index) != active_idx => Some(index),
+                _ => active_idx.or(matching_idx),
+            }
+        } else {
+            matching_idx
+        };
+        let target_id = target_idx
+            .map(|index| inner.accounts[index].id.clone())
+            .unwrap_or_else(new_account_id);
+        let token_plain = match self.vault.save(&target_id, token) {
+            Ok(()) => String::new(),
             Err(err) => {
                 // 钥匙串写失败不能让用户登不上；降级为明文并明确标记。
                 eprintln!("[pocket] 钥匙串写入失败，降级明文: {err}");
-                let _ = self.vault.delete();
-                (true, token.to_string())
+                let _ = self.vault.delete(&target_id);
+                token.to_string()
             }
         };
-        let (post_key, post_key_version) = identity::current_pa_key();
-        let stored = StoredAuth {
-            mobile: mobile.trim().to_string(),
-            area: normalize_area(area),
-            client_profile: identity::resolve_client_profile(Some(profile)).to_string(),
-            token_plain,
-            nickname: info.nickname.clone(),
-            avatar: info.avatar.clone(),
-            user_id: info.user_id.clone(),
-            saved_at: now_ms(),
-            post_key,
-            post_key_version,
+        let keyring_saved = token_plain.is_empty();
+        let mut accounts = inner.accounts.clone();
+        let mut target = match target_idx {
+            Some(index) => accounts[index].clone(),
+            None => StoredAccount {
+                id: target_id.clone(),
+                ..Default::default()
+            },
         };
-        if let Err(err) = write_auth(&self.auth_path(), &stored) {
-            if !plain_fallback {
-                let _ = self.vault.delete();
+        let previous_user_id = target.auth.user_id.clone();
+        if target_idx.is_some() && !previous_user_id.is_empty() && previous_user_id != info.user_id
+        {
+            target.auth.post_key.clear();
+            target.auth.post_key_version.clear();
+        }
+        target.auth.mobile = mobile.trim().to_string();
+        target.auth.area = normalize_area(area);
+        target.auth.client_profile = identity::resolve_client_profile(Some(profile)).to_string();
+        target.auth.token_plain = token_plain;
+        target.auth.nickname = info.nickname.clone();
+        target.auth.avatar = info.avatar.clone();
+        target.auth.user_id = info.user_id.clone();
+        target.auth.saved_at = now_ms();
+        target.last_used_at = now_ms();
+        target.expired = false;
+        target.has_token = true;
+        if let Some(index) = target_idx {
+            accounts[index] = target;
+        } else {
+            accounts.push(target);
+        }
+        if let Err(err) = self.persist_accounts_file(&accounts, &target_id) {
+            if keyring_saved {
+                let _ = self.vault.delete(&target_id);
             }
             return Err(err);
         }
-        let mut inner = self.inner();
-        inner.token = token.to_string();
-        inner.stored = Some(stored);
+        self.apply_accounts(
+            &mut inner,
+            accounts,
+            Some(target_id),
+            token.to_string(),
+            true,
+        );
         inner.loaded = true;
+        // 保存即激活新会话：旧会话的签名密钥、弹幕盐都要清掉，再恢复目标账号自己的 postKey
+        crate::identity::clear_post_key();
+        crate::identity::clear_im_key();
+        if let Some(stored) = inner.stored.as_ref() {
+            crate::identity::restore_post_key(&stored.post_key, &stored.post_key_version);
+        }
         drop(inner);
         self.reset_sender_profile();
         Ok(())
     }
 
-    fn update_profile(&self, info: &PocketUserInfo) {
-        let stored = {
-            let mut inner = self.inner();
-            let Some(stored) = inner.stored.as_mut() else {
-                return;
-            };
-            if stored.nickname == info.nickname
-                && stored.avatar == info.avatar
-                && stored.user_id == info.user_id
-            {
-                return;
-            }
-            stored.nickname = info.nickname.clone();
-            stored.avatar = info.avatar.clone();
-            stored.user_id = info.user_id.clone();
-            stored.clone()
-        };
-        if let Err(err) = write_auth(&self.auth_path(), &stored) {
-            eprintln!("[pocket] 回写资料失败（不影响登录态）: {err}");
+    fn update_profile(&self, info: &PocketUserInfo, expected_generation: u64) {
+        let _ops = self.op_lock();
+        let mut inner = self.inner();
+        if inner.generation != expected_generation || inner.account_id.is_empty() {
+            return;
         }
+        let active_id = inner.account_id.clone();
+        let Some(index) = inner
+            .accounts
+            .iter()
+            .position(|account| account.id == active_id)
+        else {
+            return;
+        };
+        let current = &inner.accounts[index].auth;
+        if current.nickname == info.nickname
+            && current.avatar == info.avatar
+            && current.user_id == info.user_id
+        {
+            return;
+        }
+        let mut accounts = inner.accounts.clone();
+        accounts[index].auth.nickname = info.nickname.clone();
+        accounts[index].auth.avatar = info.avatar.clone();
+        accounts[index].auth.user_id = info.user_id.clone();
+        if let Err(err) = self.persist_accounts_file(&accounts, &active_id) {
+            eprintln!("[pocket] 回写资料失败（不影响登录态）: {err}");
+            return;
+        }
+        inner.accounts = accounts;
+        inner.stored = inner
+            .accounts
+            .get(index)
+            .map(|account| account.auth.clone());
     }
 
-    /// 凭证失效：清内存 + 删文件 + 删钥匙串，然后广播给所有窗口。
+    /// 凭证失效：当前账号只保留资料并标记失效、取消激活，其它账号不受影响。
     pub fn expire(&self) {
-        {
-            let mut inner = self.inner();
+        let _ops = self.op_lock();
+        let mut inner = self.inner();
+        let active_id = inner.account_id.clone();
+        if !active_id.is_empty() {
+            let mut accounts = inner.accounts.clone();
+            if let Some(index) = accounts.iter().position(|item| item.id == active_id) {
+                accounts[index].auth.token_plain.clear();
+                accounts[index].expired = true;
+                accounts[index].has_token = false;
+                if let Err(err) = self.persist_accounts_file(&accounts, "") {
+                    eprintln!("[pocket] 失效账号回写失败: {err}");
+                }
+                inner.accounts = accounts;
+            }
+            inner.account_id.clear();
+            inner.stored = None;
+            inner.token.clear();
+            inner.loaded = true;
+            inner.generation += 1;
+            if let Err(err) = self.vault.delete(&active_id) {
+                eprintln!("[pocket] {err}");
+            }
+        } else {
             inner.token.clear();
             inner.stored = None;
             inner.loaded = true;
         }
+        drop(inner);
         self.reset_sender_profile();
         crate::identity::clear_post_key();
         crate::identity::clear_im_key();
-        let _ = fs::remove_file(self.auth_path());
-        if let Err(err) = self.vault.delete() {
-            eprintln!("[pocket] {err}");
-        }
         if let Some(app) = self.app.get() {
             let _ = app.emit("pocketAuthExpired", ());
+            // 失效可能发生在任意请求里：如果桥层已就绪，立即同步卸下当前账号的未读挂载、
+            // 重置长连接并广播账号列表，避免在途轮询把旧账号数据写成当前快照。
+            if let Some(context) = app.try_state::<crate::bridge::BridgeContext>() {
+                context.handle_auth_expired();
+            }
         }
     }
 
+    /// 退出登录：只移除当前激活账号条目，其它已保存账号保留。
     pub fn logout(&self) -> Result<(), String> {
-        // 先删磁盘再清内存：删除失败时仍保留登录态，避免出现「界面已退出但磁盘还有 token」。
-        match fs::remove_file(self.auth_path()) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("删除登录凭证失败: {err}")),
-        }
+        let _ops = self.op_lock();
         let mut inner = self.inner();
-        inner.token.clear();
-        inner.stored = None;
+        let active_id = inner.account_id.clone();
+        if active_id.is_empty() {
+            inner.token.clear();
+            inner.stored = None;
+            inner.loaded = true;
+            drop(inner);
+            self.reset_sender_profile();
+            crate::identity::clear_post_key();
+            crate::identity::clear_im_key();
+            return Ok(());
+        }
+        let mut accounts = inner.accounts.clone();
+        if let Some(index) = accounts.iter().position(|item| item.id == active_id) {
+            accounts.remove(index);
+        }
+        if let Err(err) = self.persist_accounts_file(&accounts, "") {
+            return Err(format!("删除登录凭证失败: {err}"));
+        }
+        if let Err(err) = self.vault.delete(&active_id) {
+            eprintln!("[pocket] {err}");
+        }
+        self.apply_accounts(&mut inner, accounts, None, String::new(), true);
         inner.loaded = true;
         drop(inner);
         self.reset_sender_profile();
         crate::identity::clear_post_key();
         crate::identity::clear_im_key();
-        if let Err(err) = self.vault.delete() {
-            eprintln!("[pocket] {err}");
-        }
         Ok(())
     }
 
     // ===== HTTP =====
 
-    /// 动态 `klbrsk` 变化后回写凭证文件；未登录（还没有凭证）时什么都不做。
+    /// 动态 `klbrsk` 变化后回写当前激活账号的凭证文件；未登录（游客态）时什么都不做。
     fn persist_post_key(&self) {
         let (post_key, post_key_version) = crate::identity::current_pa_key();
-        let snapshot = {
-            let mut inner = self.inner();
-            let Some(stored) = inner.stored.as_mut() else {
-                return;
-            };
-            if stored.post_key == post_key && stored.post_key_version == post_key_version {
-                return;
-            }
-            stored.post_key = post_key;
-            stored.post_key_version = post_key_version;
-            stored.clone()
-        };
-        if let Err(err) = write_auth(&self.auth_path(), &snapshot) {
-            eprintln!("[pocket] 回写 postKey 失败（不影响本次请求）: {err}");
+        let mut inner = self.inner();
+        if inner.account_id.is_empty() {
+            return;
         }
+        let active_id = inner.account_id.clone();
+        let Some(index) = inner
+            .accounts
+            .iter()
+            .position(|account| account.id == active_id)
+        else {
+            return;
+        };
+        let current = &inner.accounts[index].auth;
+        if current.post_key == post_key && current.post_key_version == post_key_version {
+            return;
+        }
+        let mut accounts = inner.accounts.clone();
+        accounts[index].auth.post_key = post_key;
+        accounts[index].auth.post_key_version = post_key_version;
+        if let Err(err) = self.persist_accounts_file(&accounts, &active_id) {
+            eprintln!("[pocket] 回写 postKey 失败（不影响本次请求）: {err}");
+            return;
+        }
+        inner.accounts = accounts;
+        inner.stored = inner
+            .accounts
+            .get(index)
+            .map(|account| account.auth.clone());
     }
 
     async fn post(
@@ -633,6 +1131,11 @@ impl PocketAccount {
         }
         let request = self.http.post(url);
         let _ = profile; // 身份已收敛为单档，保留形参只为不改调用点
+        // 请求发起时的会话快照：回包只能更新「当前激活会话」的签名密钥 / 资料，
+        // 账号切换后旧会话的回包必须被丢弃（防止串号）。
+        let generation = self.inner().generation;
+        let current_token_at_start = self.token();
+        let uses_active_session = token.is_some() && current_token_at_start.as_deref() == token;
         // 先收进 HeaderMap 再一次性写入：extra 需要覆盖同名公共头（如 seine 的 UA / appInfo），
         // 直接逐个 append 会发出两个同名头，服务端取到哪一个不确定。
         let mut headers = HeaderMap::new();
@@ -660,32 +1163,53 @@ impl PocketAccount {
                     format!("网络请求失败: {err}")
                 }
             })?;
-        // 服务端可能在任何响应里刷新 `klbrsk`（`postKey|postKeyVersion`），
-        // 后续请求的 `pa` 要用最新值；缺失时沿用上一次 / 2021 年快照。
-        if let Some(raw) = response
-            .headers()
-            .get("klbrsk")
-            .and_then(|value| value.to_str().ok())
-            && crate::identity::update_post_key(raw)
+        // 服务端可能在任何响应里刷新 `klbrsk`（`postKey|postKeyVersion`）/ `klbrmk`（聊天室 imKey）。
+        // 响应头只允许写回「当前激活会话」：游客态（尚无激活账号）的候选登录请求可以写；
+        // 已有账号时，携带别的 token 的请求（含候选登录）不能碰当前账号的密钥。
         {
-            self.persist_post_key();
-        }
-        // `klbrmk` 是聊天室 imKey（`key|version`），发弹幕算 md5 用；与 `klbrsk` 不是一回事。
-        if let Some(raw) = response
-            .headers()
-            .get("klbrmk")
-            .and_then(|value| value.to_str().ok())
-        {
-            crate::identity::update_im_key(raw);
+            let _ops = self.op_lock();
+            let may_update = {
+                let inner = self.inner();
+                inner.generation == generation
+                    && (!uses_active_session || token.is_some_and(|value| inner.token == value))
+                    && (uses_active_session || inner.token.is_empty())
+            };
+            if may_update {
+                if let Some(raw) = response
+                    .headers()
+                    .get("klbrsk")
+                    .and_then(|value| value.to_str().ok())
+                    && crate::identity::update_post_key(raw)
+                {
+                    self.persist_post_key();
+                }
+                if let Some(raw) = response
+                    .headers()
+                    .get("klbrmk")
+                    .and_then(|value| value.to_str().ok())
+                {
+                    crate::identity::update_im_key(raw);
+                }
+            }
         }
         let status = response.status();
-        if !status.is_success() {
-            return Err(format!("接口异常（HTTP {}）", status.as_u16()));
-        }
         let text = response
             .text()
             .await
             .map_err(|err| format!("读取响应失败: {err}"))?;
+        if token.is_some() {
+            let unchanged = {
+                let inner = self.inner();
+                inner.generation == generation
+                    && (!uses_active_session || token.is_some_and(|value| inner.token == value))
+            };
+            if !unchanged {
+                return Err("登录状态已变更，请重试".to_string());
+            }
+        }
+        if !status.is_success() {
+            return Err(format!("接口异常（HTTP {}）", status.as_u16()));
+        }
         serde_json::from_str::<Envelope>(&text).map_err(|err| format!("接口返回数据异常: {err}"))
     }
 
@@ -969,7 +1493,8 @@ impl PocketAccount {
                 });
             }
         };
-        let envelope = self
+        let generation = self.session_generation();
+        let envelope = match self
             .post(
                 TOKEN_CHECK_URL,
                 &json!({ "from": "appstart" }),
@@ -977,7 +1502,25 @@ impl PocketAccount {
                 profile,
                 &[],
             )
-            .await?;
+            .await
+        {
+            Ok(envelope) => envelope,
+            Err(err) if err.contains("登录状态已变更") => {
+                return Ok(PocketVerifyResult {
+                    message: "登录状态已变更，请重试".to_string(),
+                    ..PocketVerifyResult::default()
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        if self.session_generation() != generation
+            || self.token().as_deref() != Some(token.as_str())
+        {
+            return Ok(PocketVerifyResult {
+                message: "登录状态已变更，请重试".to_string(),
+                ..PocketVerifyResult::default()
+            });
+        }
         if self.check_invalid(&envelope) {
             self.expire();
             return Ok(PocketVerifyResult {
@@ -1003,7 +1546,7 @@ impl PocketAccount {
             verified,
         );
         // 校验通过即回写服务端最新资料（头像/昵称可能已改），token 不动。
-        self.update_profile(&info);
+        self.update_profile(&info, generation);
 
         let mut im_ok = false;
         let mut im_accid = String::new();
@@ -1034,6 +1577,16 @@ impl PocketAccount {
             }
             Ok(_) => {}
             Err(err) => eprintln!("[pocket] 钱包接口失败（不影响登录态）: {err}"),
+        }
+
+        // 钱包请求期间若已切换账号，不能再把旧账号的验证结果返回给新会话。
+        if self.session_generation() != generation
+            || self.token().as_deref() != Some(token.as_str())
+        {
+            return Ok(PocketVerifyResult {
+                message: "登录状态已变更，请重试".to_string(),
+                ..PocketVerifyResult::default()
+            });
         }
 
         Ok(PocketVerifyResult {
@@ -1267,7 +1820,14 @@ pub fn account_key(state: &PocketAuthState) -> String {
     } else {
         state.user_id.clone()
     };
-    format!("{}|{}|{}", state.logged_in, identity, state.saved_at)
+    if state.account_id.is_empty() {
+        format!("{}|{}|{}", state.logged_in, identity, state.saved_at)
+    } else {
+        format!(
+            "{}|{}|{}|{}",
+            state.account_id, state.logged_in, identity, state.saved_at
+        )
+    }
 }
 
 /// 数字型 ID 按 JS 习惯还原：纯数字串转 Number，其余原样。
@@ -1736,22 +2296,35 @@ fn non_negative(content: &Value, key: &str) -> f64 {
 
 // ===== 凭证文件读写 =====
 
+/// 旧版单账号凭证（只在首次迁移时读取）。
 fn read_auth(dir: &Path) -> Option<StoredAuth> {
     let path = dir.join(AUTH_FILE_NAME);
     let text = fs::read_to_string(&path).ok()?;
     match serde_json::from_str::<StoredAuth>(&text) {
         Ok(stored) => Some(stored),
         Err(err) => {
-            eprintln!("[pocket] 凭证文件解析失败（按未登录处理）: {err}");
+            eprintln!("[pocket] 旧版凭证文件解析失败（按未登录处理）: {err}");
             None
         }
     }
 }
 
+/// 多账号凭证文件：不存在返回 `Ok(None)`；存在但解析失败返回错误（不拿旧文件覆盖它）。
+fn read_accounts(path: &Path) -> Result<Option<AccountsFile>, String> {
+    match fs::read_to_string(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("读取账号文件失败: {err}")),
+        Ok(text) => match serde_json::from_str::<AccountsFile>(&text) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) => Err(format!("账号文件解析失败: {err}")),
+        },
+    }
+}
+
 /// 原子写：tmp + fsync + rename；Unix 上文件权限固定 0600（token 可能明文）。
-fn write_auth(path: &Path, stored: &StoredAuth) -> Result<(), String> {
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<(), String> {
     let serialized =
-        serde_json::to_string(stored).map_err(|err| format!("凭证序列化失败: {err}"))?;
+        serde_json::to_string(value).map_err(|err| format!("{label}序列化失败: {err}"))?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("创建数据目录失败: {err}"))?;
     }
@@ -1771,9 +2344,44 @@ fn write_auth(path: &Path, stored: &StoredAuth) -> Result<(), String> {
     })();
     if let Err(err) = result {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("写入登录凭证失败: {err}"));
+        return Err(format!("写入{label}失败: {err}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn write_auth(path: &Path, stored: &StoredAuth) -> Result<(), String> {
+    write_json_atomic(path, stored, "登录凭证")
+}
+
+fn write_accounts(path: &Path, file: &AccountsFile) -> Result<(), String> {
+    write_json_atomic(path, file, "账号文件")
+}
+
+fn legacy_auth_has_content(auth: &StoredAuth) -> bool {
+    !auth.mobile.is_empty()
+        || !auth.user_id.is_empty()
+        || !auth.nickname.is_empty()
+        || !auth.avatar.is_empty()
+        || !auth.token_plain.is_empty()
+        || auth.saved_at > 0
+        || !auth.post_key.is_empty()
+}
+
+/// 账号条目稳定 id：随机 UUID v4（不依赖额外 crate）。
+fn new_account_id() -> String {
+    let mut bytes: [u8; 16] = rand::random();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = |chunk: &[u8]| -> String { chunk.iter().map(|byte| format!("{byte:02x}")).collect() };
+    format!(
+        "{}-{}-{}-{}-{}",
+        hex(&bytes[0..4]),
+        hex(&bytes[4..6]),
+        hex(&bytes[6..8]),
+        hex(&bytes[8..10]),
+        hex(&bytes[10..16])
+    )
 }
 
 // ===== 小工具 =====
@@ -1844,23 +2452,19 @@ mod tests {
     struct FailingVault;
 
     impl TokenVault for FailingVault {
-        fn save(&self, _: &str) -> Result<(), String> {
+        fn save(&self, _account: &str, _token: &str) -> Result<(), String> {
             Err("no keyring".to_string())
         }
-        fn load(&self) -> Result<Option<String>, String> {
+        fn load(&self, _account: &str) -> Result<Option<String>, String> {
             Err("no keyring".to_string())
         }
-        fn delete(&self) -> Result<(), String> {
+        fn delete(&self, _account: &str) -> Result<(), String> {
             Ok(())
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!("d48-pocket-{tag}-{unique}"))
+    fn temp_dir(tag: &str) -> crate::test_temp::TempDir {
+        crate::test_temp::TempDir::with_tag("d48-pocket", tag)
     }
 
     /// 构造并**同步**装载钥匙串（生产里由后台线程调用）。
@@ -1919,12 +2523,12 @@ mod tests {
         assert!(state.plain_fallback);
         assert_eq!(state.client_profile, "pocket48");
 
-        let text = fs::read_to_string(dir.join(AUTH_FILE_NAME)).unwrap();
+        let text = fs::read_to_string(dir.join(ACCOUNTS_FILE_NAME)).unwrap();
         assert!(text.contains("token-2"), "钥匙串不可用时应降级明文");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(dir.join(AUTH_FILE_NAME))
+            let mode = fs::metadata(dir.join(ACCOUNTS_FILE_NAME))
                 .unwrap()
                 .permissions()
                 .mode();
@@ -1939,29 +2543,54 @@ mod tests {
 
     /// 记录写入的假钥匙串：用于验证「明文 token 迁回钥匙串」。
     struct RecordingVault {
-        saved: Mutex<Option<String>>,
+        saved: Mutex<HashMap<String, String>>,
     }
 
     impl RecordingVault {
         fn new() -> Self {
             Self {
-                saved: Mutex::new(None),
+                saved: Mutex::new(HashMap::new()),
             }
+        }
+
+        fn with_token(account: &str, token: &str) -> Self {
+            let vault = Self::new();
+            vault
+                .saved
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), token.to_string());
+            vault
         }
     }
 
     impl TokenVault for RecordingVault {
-        fn save(&self, token: &str) -> Result<(), String> {
-            *self.saved.lock().unwrap() = Some(token.to_string());
+        fn save(&self, account: &str, token: &str) -> Result<(), String> {
+            self.saved
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), token.to_string());
             Ok(())
         }
-        fn load(&self) -> Result<Option<String>, String> {
-            Ok(self.saved.lock().unwrap().clone())
+        fn load(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.saved.lock().unwrap().get(account).cloned())
         }
-        fn delete(&self) -> Result<(), String> {
-            *self.saved.lock().unwrap() = None;
+        fn delete(&self, account: &str) -> Result<(), String> {
+            self.saved.lock().unwrap().remove(account);
             Ok(())
         }
+    }
+
+    /// 读出当前激活账号的凭证（测试断言用）。
+    fn active_auth(dir: &Path) -> Option<StoredAuth> {
+        let file = read_accounts(&dir.join(ACCOUNTS_FILE_NAME))
+            .ok()
+            .flatten()?;
+        let id = file.active_id?;
+        file.accounts
+            .into_iter()
+            .find(|item| item.id == id)
+            .map(|item| item.auth)
     }
 
     #[test]
@@ -1983,15 +2612,24 @@ mod tests {
         write_auth(&dir.join(AUTH_FILE_NAME), &stored).unwrap();
 
         let pocket = account(&dir, Box::new(RecordingVault::new()));
-        // 加载时应当把明文迁回钥匙串，并清空文件里的 tokenPlain
+        // 加载时应当把旧单账号文件迁入多账号文件、把明文迁回钥匙串，并清空 tokenPlain
         assert!(pocket.auth_state().logged_in);
-        let text = fs::read_to_string(dir.join(AUTH_FILE_NAME)).unwrap();
+        assert!(!dir.join(AUTH_FILE_NAME).exists(), "迁移后旧文件应删除");
+        let text = fs::read_to_string(dir.join(ACCOUNTS_FILE_NAME)).unwrap();
         assert!(
             !text.contains("legacy-plain-token"),
             "迁移后文件不该再有明文 token"
         );
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["tokenPlain"], "");
+        let file = read_accounts(&dir.join(ACCOUNTS_FILE_NAME))
+            .unwrap()
+            .unwrap();
+        assert_eq!(file.accounts.len(), 1);
+        assert_eq!(file.accounts[0].auth.token_plain, "");
+        assert!(file.accounts[0].has_token);
+        assert_eq!(
+            file.active_id.as_deref(),
+            Some(file.accounts[0].id.as_str())
+        );
 
         // 迁移失败（钥匙串不可用）时继续用明文，不能让用户掉登录
         let dir2 = temp_dir("migrate-fail");
@@ -1999,9 +2637,50 @@ mod tests {
         let fallback = account(&dir2, Box::new(FailingVault));
         assert!(fallback.auth_state().logged_in);
         assert!(fallback.auth_state().plain_fallback);
+        let legacy_path_removed = !dir2.join(AUTH_FILE_NAME).exists();
+        assert!(legacy_path_removed);
+        let file2 = read_accounts(&dir2.join(ACCOUNTS_FILE_NAME))
+            .unwrap()
+            .unwrap();
+        assert_eq!(file2.accounts[0].auth.token_plain, "legacy-plain-token");
+        assert_eq!(
+            file2.active_id.as_deref(),
+            Some(file2.accounts[0].id.as_str())
+        );
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn legacy_migration_keeps_old_file_when_keyring_read_fails() {
+        let dir = temp_dir("migrate-keyring-error");
+        let stored = StoredAuth {
+            mobile: "13912345678".to_string(),
+            area: "86".to_string(),
+            client_profile: "pocket48".to_string(),
+            token_plain: String::new(),
+            nickname: "海市".to_string(),
+            avatar: String::new(),
+            user_id: "42".to_string(),
+            saved_at: 1,
+            post_key: String::new(),
+            post_key_version: String::new(),
+        };
+        write_auth(&dir.join(AUTH_FILE_NAME), &stored).unwrap();
+
+        let pocket = account(&dir, Box::new(FailingVault));
+        assert!(!pocket.auth_state().logged_in);
+        assert!(
+            dir.join(AUTH_FILE_NAME).exists(),
+            "钥匙串读取失败时应保留旧凭证，等下次启动再迁移"
+        );
+        assert!(
+            !dir.join(ACCOUNTS_FILE_NAME).exists(),
+            "不能把可重试的钥匙串故障固化成没有 token 的账号文件"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 回归：钥匙串读取可能阻塞数十秒，所以启动时只做同步构造，装载放到后台。
@@ -2026,7 +2705,7 @@ mod tests {
         write_auth(&dir.join(AUTH_FILE_NAME), &stored).unwrap();
 
         let pocket = PocketAccount::load(
-            dir.clone(),
+            dir.to_path_buf(),
             "0123456789abcdef".to_string(),
             reqwest::Client::new(),
             Box::new(MemoryVault::default()),
@@ -2045,9 +2724,9 @@ mod tests {
         pocket
             .save_auth("13912345678", "token-3", &info(), "86", "pocket48", None)
             .unwrap();
-        assert!(dir.join(AUTH_FILE_NAME).exists());
+        assert!(dir.join(ACCOUNTS_FILE_NAME).exists());
         pocket.logout().unwrap();
-        assert!(!dir.join(AUTH_FILE_NAME).exists());
+        assert!(!dir.join(ACCOUNTS_FILE_NAME).exists());
         assert!(!pocket.auth_state().logged_in);
         assert!(pocket.token().is_none());
     }
@@ -2063,20 +2742,22 @@ mod tests {
         let _guard = ClearPostKey;
 
         let dir = temp_dir("post-key");
-        let pocket = account(&dir, Box::new(MemoryVault::default()));
+        let pocket = account(&dir, Box::new(RecordingVault::new()));
         pocket
             .save_auth("13912345678", "token-5", &info(), "86", "pocket48", None)
             .unwrap();
+        let saved_account_id = pocket.auth_state().account_id;
         assert!(crate::identity::update_post_key("dynamic-key|2024010101"));
         pocket.persist_post_key();
 
-        let stored = read_auth(&dir).expect("凭证文件应存在");
+        let stored = active_auth(&dir).expect("当前账号凭证应存在");
         assert_eq!(stored.post_key, "dynamic-key");
         assert_eq!(stored.post_key_version, "2024010101");
 
-        // 重新装载凭证时应把动态密钥恢复到进程内
+        // 重新装载凭证时应把动态密钥恢复到进程内（同一个钥匙串实例可读到 token）
+        let vault = RecordingVault::with_token(&saved_account_id, "token-5");
         crate::identity::clear_post_key();
-        let _reloaded = account(&dir, Box::new(MemoryVault::default()));
+        let _reloaded = account(&dir, Box::new(vault));
         assert_eq!(
             crate::identity::current_pa_key(),
             ("dynamic-key".to_string(), "2024010101".to_string())
@@ -2093,8 +2774,15 @@ mod tests {
             .save_auth("13912345678", "token-4", &info(), "86", "pocket48", None)
             .unwrap();
         pocket.expire();
-        assert!(!dir.join(AUTH_FILE_NAME).exists());
         assert!(!pocket.auth_state().logged_in);
+        let file = read_accounts(&dir.join(ACCOUNTS_FILE_NAME))
+            .unwrap()
+            .expect("失效后应保留账号资料");
+        assert!(file.active_id.is_none());
+        assert_eq!(file.accounts.len(), 1);
+        assert!(file.accounts[0].expired);
+        assert!(!file.accounts[0].has_token);
+        assert!(file.accounts[0].auth.token_plain.is_empty());
     }
 
     #[test]
@@ -2139,5 +2827,142 @@ mod tests {
         assert_eq!(mask_mobile("123456789", "852"), "+852 12****89");
         assert_eq!(normalize_area("+852"), "852");
         assert_eq!(normalize_area(""), "86");
+    }
+
+    fn info_of(user_id: &str, nickname: &str) -> PocketUserInfo {
+        PocketUserInfo {
+            nickname: nickname.to_string(),
+            avatar: format!("https://example.com/{user_id}.png"),
+            user_id: user_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn multi_account_switch_guest_and_remove() {
+        let dir = temp_dir("multi");
+        let pocket = account(&dir, Box::new(FailingVault));
+        pocket
+            .save_auth(
+                "13912345678",
+                "token-a",
+                &info_of("42", "甲"),
+                "86",
+                "pocket48",
+                None,
+            )
+            .unwrap();
+        let a = pocket.auth_state();
+        assert!(!a.account_id.is_empty());
+        assert!(a.plain_fallback);
+        pocket
+            .save_auth(
+                "13900000000",
+                "token-b",
+                &info_of("99", "乙"),
+                "86",
+                "pocket48",
+                None,
+            )
+            .unwrap();
+        let b = pocket.auth_state();
+        assert_ne!(a.account_id, b.account_id);
+        let list = pocket.list_accounts();
+        assert_eq!(list.len(), 2);
+        assert!(
+            list.iter()
+                .find(|item| item.id == b.account_id)
+                .map(|item| item.active)
+                .unwrap_or(false)
+        );
+
+        let switched = pocket.switch_account(&a.account_id).unwrap();
+        assert_eq!(switched.user_id, "42");
+        assert_eq!(pocket.token().as_deref(), Some("token-a"));
+
+        // 游客态：保留全部已保存账号，但不再激活
+        let guest = pocket.switch_to_guest().unwrap();
+        assert!(!guest.logged_in);
+        assert!(guest.account_id.is_empty());
+        assert!(pocket.token().is_none());
+        assert_eq!(pocket.list_accounts().len(), 2);
+        assert!(pocket.list_accounts().iter().all(|item| !item.active));
+
+        let back = pocket.switch_account(&b.account_id).unwrap();
+        assert_eq!(back.user_id, "99");
+        // 移除未激活账号不影响当前登录
+        let state = pocket.remove_account(&a.account_id).unwrap();
+        assert_eq!(state.user_id, "99");
+        assert_eq!(pocket.list_accounts().len(), 1);
+        // 移除当前激活账号等同退出；最后一个账号删完时凭证文件也应删除
+        let state = pocket.remove_account(&b.account_id).unwrap();
+        assert!(!state.logged_in);
+        assert!(pocket.list_accounts().is_empty());
+        assert!(!dir.join(ACCOUNTS_FILE_NAME).exists());
+        assert!(pocket.token().is_none());
+    }
+
+    #[test]
+    fn login_and_linked_switch_reuse_existing_account() {
+        let dir = temp_dir("reuse");
+        let pocket = account(&dir, Box::new(MemoryVault::default()));
+        pocket
+            .save_auth(
+                "13912345678",
+                "token-a",
+                &info_of("42", "甲"),
+                "86",
+                "pocket48",
+                None,
+            )
+            .unwrap();
+        let a = pocket.auth_state();
+        pocket
+            .save_auth(
+                "13900000000",
+                "token-b",
+                &info_of("99", "乙"),
+                "86",
+                "pocket48",
+                None,
+            )
+            .unwrap();
+        let b = pocket.auth_state();
+        pocket.switch_account(&a.account_id).unwrap();
+
+        // 大/小号切换到已是另一条已保存账号的 userId：激活目标条目，不产生第三条
+        pocket
+            .save_auth(
+                "13912345678",
+                "token-b2",
+                &info_of("99", "乙"),
+                "86",
+                "pocket48",
+                Some("token-a"),
+            )
+            .unwrap();
+        let state = pocket.auth_state();
+        assert_eq!(state.account_id, b.account_id);
+        assert_eq!(pocket.list_accounts().len(), 2);
+        assert_eq!(pocket.token().as_deref(), Some("token-b2"));
+
+        // 同一账号内切换到新的 userId：原地更新当前条目，不新增账号
+        pocket
+            .save_auth(
+                "13912345678",
+                "token-77",
+                &info_of("77", "丙"),
+                "86",
+                "pocket48",
+                Some("token-b2"),
+            )
+            .unwrap();
+        let state = pocket.auth_state();
+        assert_eq!(state.account_id, b.account_id);
+        assert_eq!(state.user_id, "77");
+        assert_eq!(pocket.list_accounts().len(), 2);
+
+        let generation = pocket.session_generation();
+        pocket.switch_to_guest().unwrap();
+        assert!(pocket.session_generation() > generation);
     }
 }

@@ -1,8 +1,8 @@
-import type { PocketAuthState, PocketCheckInResult, PocketClientProfileId, PocketVerifyResult } from '@preload/ipc-contract'
+import type { PocketAccountEntry, PocketAuthState, PocketCheckInResult, PocketClientProfileId, PocketVerifyResult } from '@preload/ipc-contract'
 /**
  * 口袋48登录态的共享实现（模块级单例，与 stores/member-flags.ts 同一模式）。
  *
- * 状态镜像自主进程 pocket48-auth.json：本 store 只负责拉取/登录/退出的接线与提示，
+ * 状态镜像自主进程 pocket48-accounts.json 的当前激活账号：本 store 只负责拉取/登录/退出的接线与提示，
  * 不持有凭证本体——token 只留在主进程，渲染层拿到的永远是脱敏登录态。
  * 登录态一律经 applyAuthState 写入，账号身份变化时顺带作废小房间暗号的解锁态。
  */
@@ -12,6 +12,7 @@ import { ElMessage } from 'element-plus'
 import { ref } from 'vue'
 
 const LOGGED_OUT: PocketAuthState = {
+  accountId: '',
   loggedIn: false,
   nickname: '',
   avatar: '',
@@ -25,17 +26,43 @@ const LOGGED_OUT: PocketAuthState = {
 /** 登录态快照；启动后由调用方（设置页）refresh 一次 */
 export const pocketAuthState = ref<PocketAuthState>({ ...LOGGED_OUT })
 
-// 主进程清失效凭证时广播（对端 pocket-auth.ts）：各窗镜像复位，两页登录态不分叉。
-// 可选调用兜底单测桩（stub 只提供 pocketGetAuthState / pocketLogout）
-if (typeof window !== 'undefined')
-  window.mainAPI.pocketAuthExpired?.(() => applyAuthState({ ...LOGGED_OUT }))
-
-// 主进程换号成功（大号 ⇄ 小号）时广播：登录态镜像换成新账号，账号维度缓存按 revision 作废。
-if (typeof window !== undefined)
-  window.mainAPI.pocketAuthChanged?.(state => applyAuthState(state))
-
+/** 已保存账号列表是否已从主进程拉取过（独立于登录态初始化） */
+let accountsInitialized = false
 /** 是否已拉取过一次登录态（避免未初始化时直播页误判未登录） */
 let initialized = false
+
+/** 本地已保存的账号列表（多账号切换用） */
+export const pocketAccounts = ref<PocketAccountEntry[]>([])
+
+// 主进程清失效凭证时广播（对端 pocket-auth.ts）：各窗镜像复位，两页登录态不分叉。
+// 可选调用兜底单测桩（stub 只提供 pocketGetAuthState / pocketLogout）
+if (typeof window !== 'undefined') {
+  window.mainAPI.pocketAuthExpired?.(() => applyAuthState({ ...LOGGED_OUT }))
+  // 主进程换号成功（大号 ⇄ 小号 / 多账号切换）时广播：登录态镜像换成新账号，账号维度缓存按 revision 作废。
+  window.mainAPI.pocketAuthChanged?.(state => applyAuthState(state))
+  window.mainAPI.pocketAccountsChanged?.((accounts) => {
+    pocketAccounts.value = accounts
+  })
+}
+
+function hasAccountListIpc(): boolean {
+  return typeof window !== 'undefined'
+    && typeof window.mainAPI?.pocketListAccounts === 'function'
+}
+
+/** 拉取本地已保存账号列表 */
+export async function refreshPocketAccounts(): Promise<PocketAccountEntry[]> {
+  accountsInitialized = true
+  if (!hasAccountListIpc())
+    return pocketAccounts.value
+  try {
+    pocketAccounts.value = await window.mainAPI.pocketListAccounts()
+  }
+  catch (error) {
+    console.error('[pocket-auth] 读取已保存账号列表失败:', error)
+  }
+  return pocketAccounts.value
+}
 
 /**
  * 账号身份指纹：优先 userId（换号必变），早期凭证没有 userId 时退回「脱敏手机号 + 昵称」。
@@ -44,7 +71,9 @@ let initialized = false
  */
 export function pocketAccountKey(state: PocketAuthState): string {
   const identity = state.userId || `${state.mobileMasked}|${state.nickname}`
-  return `${state.loggedIn}|${identity}|${state.savedAt}`
+  return state.accountId
+    ? `${state.accountId}|${state.loggedIn}|${identity}|${state.savedAt}`
+    : `${state.loggedIn}|${identity}|${state.savedAt}`
 }
 
 /**
@@ -82,6 +111,8 @@ export async function refreshPocketAuthState(): Promise<PocketAuthState> {
 export function ensurePocketAuthState(): PocketAuthState {
   if (!initialized)
     void refreshPocketAuthState()
+  if (!accountsInitialized)
+    void refreshPocketAccounts()
   return pocketAuthState.value
 }
 
@@ -118,20 +149,47 @@ export async function loginByPastedToken(
   return state
 }
 
-/**
- * 切换大号 / 小号：主进程调 bigsmall 接口换 token 并落盘，成功后广播 pocketAuthChanged；
- * 这里同步写一次镜像，避免广播到达前有一段「旧账号」窗口。
- */
-export async function switchPocketAccount(userId: string): Promise<PocketAuthState> {
-  const state = await window.mainAPI.pocketSwitchLinkedAccount(userId)
+/** 切换到指定已保存账号（多账号切换） */
+export async function switchPocketAccount(accountId: string): Promise<PocketAuthState> {
+  const state = await window.mainAPI.pocketSwitchAccount(accountId)
   applyAuthState(state)
+  await refreshPocketAccounts()
   return state
 }
 
-/** 退出登录：主进程删除凭证文件，本地状态复位 */
+/** 切换为游客身份：当前账号保留在列表中，但不再处于登录态 */
+export async function switchToGuest(): Promise<PocketAuthState> {
+  const state = await window.mainAPI.pocketSwitchToGuest()
+  applyAuthState(state)
+  await refreshPocketAccounts()
+  return state
+}
+
+/**
+ * 切换当前账号绑定的主号 / 小号（大小号切换，不产生新账号条目）：
+ * 主进程调 bigsmall 接口换 token 并落盘，成功后广播 pocketAuthChanged；
+ * 这里同步写一次镜像，避免广播到达前有一段「旧账号」窗口。
+ */
+export async function switchPocketLinkedAccount(userId: string): Promise<PocketAuthState> {
+  const state = await window.mainAPI.pocketSwitchLinkedAccount(userId)
+  applyAuthState(state)
+  await refreshPocketAccounts()
+  return state
+}
+
+/** 移除已保存账号；移除当前激活账号等同退出 */
+export async function removePocketAccount(accountId: string): Promise<PocketAuthState> {
+  const state = await window.mainAPI.pocketRemoveAccount(accountId)
+  applyAuthState(state)
+  await refreshPocketAccounts()
+  return state
+}
+
+/** 退出登录：只移除当前激活账号，其它已保存账号保留 */
 export async function logoutPocket(): Promise<void> {
   await window.mainAPI.pocketLogout()
   applyAuthState({ ...LOGGED_OUT })
+  await refreshPocketAccounts()
 }
 
 /**

@@ -171,6 +171,10 @@ pub(crate) async fn dispatch(
             let channel_id: String = arg(args, 1)?;
             let text: String = arg(args, 2)?;
             let reply: Option<ReplyArgs> = arg(args, 3)?;
+            let request_token = ctx
+                .pocket
+                .token()
+                .ok_or_else(|| "未登录口袋48账号".to_string())?;
             let profile = ctx.pocket.sender_profile().await;
             let reply = reply.map(|reply| crate::room_send::ReplyTarget {
                 msg_id_client: reply.msg_id_client,
@@ -193,6 +197,10 @@ pub(crate) async fn dispatch(
                 .get("cdTime")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            // 等资料 / 权限期间若切换账号，旧会话已被 reset：不要拿旧输入继续发到新账号。
+            if ctx.pocket.token().as_deref() != Some(request_token.as_str()) {
+                return Err("登录状态已变更，请重新进入房间".to_string());
+            }
             let accid = ctx
                 .room_qchat
                 .accid_for(&server_id, &channel_id)
@@ -234,7 +242,15 @@ pub(crate) async fn dispatch(
             let channel_id: String = arg(args, 0)?;
             let msg_id_client: String = arg(args, 1)?;
             let msg_time: i64 = arg(args, 2)?;
+            let request_token = ctx
+                .pocket
+                .token()
+                .ok_or_else(|| "未登录口袋48账号".to_string())?;
             let (accid, _) = ctx.pocket.im_credentials().await?;
+            // IM 凭证请求期间若切换账号，旧 accId 不能配新账号的 token 使用。
+            if ctx.pocket.token().as_deref() != Some(request_token.as_str()) {
+                return Err("登录状态已变更，请重试".to_string());
+            }
             let envelope = ctx
                 .pocket
                 .post_room(

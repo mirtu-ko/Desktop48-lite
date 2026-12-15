@@ -186,6 +186,8 @@ export interface FloatPlayerPayload {
 
 /** 口袋48登录态（不含 token 本体；token 只留在主进程） */
 export interface PocketAuthState {
+  /** 当前激活账号条目的稳定 id；未登录 / 游客态为空串 */
+  accountId: string
   loggedIn: boolean
   nickname: string
   avatar: string
@@ -216,6 +218,22 @@ export interface PocketAccountList {
   /** 当前生效的账号 userId；未登录为空串 */
   activeUserId: string
   accounts: PocketLinkedAccount[]
+}
+
+/** 本地已保存的口袋48账号（多账号切换列表用，不含 token） */
+export interface PocketAccountEntry {
+  id: string
+  nickname: string
+  avatar: string
+  userId: string
+  mobileMasked: string
+  /** true = 平台无加密能力，该账号的 token 以明文保存 */
+  plainFallback: boolean
+  /** true = token 已失效，仅保留资料，点击需重新登录 */
+  expired: boolean
+  lastUsedAt: number
+  /** 当前激活账号 */
+  active: boolean
 }
 
 /** 私信会话（消息盒列表项）：preview 已把语音 / 视频替换成占位文案 */
@@ -643,7 +661,14 @@ interface StaticIpcInvokeMap {
   pocketLoginByToken: InvokeSpec<[token: string, mobile?: string, clientProfile?: PocketClientProfileId], PocketAuthState>
   /** 当前登录态（读本地凭证，不做网络校验） */
   pocketGetAuthState: InvokeSpec<[], PocketAuthState>
-  /** 退出登录：删除本地凭证 */
+  /** 列出本地已保存的口袋48账号（用于多账号切换） */
+  pocketListAccounts: InvokeSpec<[], PocketAccountEntry[]>
+  /** 切换到指定已保存账号；失效账号 reject */
+  pocketSwitchAccount: InvokeSpec<[accountId: string], PocketAuthState>
+  pocketSwitchToGuest: InvokeSpec<[], PocketAuthState>
+  /** 移除指定已保存账号；移除当前账号等同退出登录 */
+  pocketRemoveAccount: InvokeSpec<[accountId: string], PocketAuthState>
+  /** 退出登录：只移除当前激活账号，其它已保存账号保留 */
   pocketLogout: InvokeSpec<[], void>
   /** 已绑定的大号 / 小号列表（读 user/info/reload 的 bigSmallInfo）；未登录 reject */
   pocketGetLinkedAccounts: InvokeSpec<[], PocketAccountList>
@@ -821,8 +846,10 @@ export type IpcEventMap = {
   pocketUnreadBatch: [state: PocketUnreadBatch]
   /** 登录凭证已因 token 失效被清除（对端：pocket-auth.ts），各窗镜像据此复位 */
   pocketAuthExpired: []
-  /** 换号成功（大号 ⇄ 小号）：新登录态广播全窗，渲染层据 savedAt 变更加载各账号维度数据 */
+  /** 换号成功（大号 ⇄ 小号 / 多账号切换）：新登录态广播全窗，渲染层据 savedAt 变更加载各账号维度数据 */
   pocketAuthChanged: [state: PocketAuthState]
+  /** 已保存账号列表变化（登录 / 切换 / 游客 / 移除 / 失效） */
+  pocketAccountsChanged: [accounts: PocketAccountEntry[]]
 } & TaskEventMap
 
 export type IpcEventChannel = keyof IpcEventMap
