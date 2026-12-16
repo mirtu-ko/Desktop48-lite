@@ -84,7 +84,24 @@ pub(crate) async fn dispatch(
         "pocketGetServerChannels" => {
             let server_id: String = arg(args, 0)?;
             let force: bool = arg(args, 1).unwrap_or(false);
-            crate::room::server_channels(&ctx.room_cache, &ctx.pocket, &server_id, force).await
+            to_value(
+                &crate::room::server_channels(&ctx.room_cache, &ctx.pocket, &server_id, force)
+                    .await?,
+            )
+        }
+        "pocketGetServerDetail" => {
+            let server_id: String = arg(args, 0)?;
+            let force: bool = arg(args, 1).unwrap_or(false);
+            to_value(
+                &crate::room::server_detail(&ctx.room_cache, &ctx.pocket, &server_id, force)
+                    .await?,
+            )
+        }
+        "pocketGetRoomServerIcons" => {
+            let server_ids: Vec<String> = arg(args, 0)?;
+            to_value(
+                &crate::room::room_server_icons(&ctx.room_cache, &ctx.pocket, &server_ids).await?,
+            )
         }
         "pocketGetRoomPermissions" => {
             let channel_id: String = arg(args, 0)?;

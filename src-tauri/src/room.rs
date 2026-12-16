@@ -4,9 +4,10 @@
 //!
 //! 两条缓存：发言权限 30s，server 频道列表 5min。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -19,6 +20,11 @@ const SERVER_JUMP_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/server/jump"
 /// 删除自己发出的房间消息（走 HTTP，不走 QChat）。
 pub const ROOM_MSG_DELETE_URL: &str = "https://pocketapi.48.cn/im/api/v1/team/msg/delete";
 const ROOM_INFO_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/team/room/info";
+/// 关注成员 userId → serverId 映射（Android 聚聚 login 流程）。
+const TEAM_STAR_SERVER_MAP_URL: &str = "https://pocketapi.48.cn/im/api/v1/team/star/server/map/get";
+/// team server 分区与列表（左列房间头像取 serverIcon）。
+const TEAM_TAB_LIST_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/team/tab/list";
+const TEAM_SERVER_LIST_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/team/server/list";
 const ROOM_ANSWER_VERIFY_URL: &str =
     "https://pocketapi.48.cn/im/api/v1/team/channel/question/answer/verify";
 const SEINE_SERVER_DETAIL_URL: &str = "https://pocketapi.48.cn/im/api/seine/server/detail";
@@ -34,8 +40,13 @@ const ROOM_LAST_MESSAGE_URL: &str =
 pub const ROOM_MESSAGE_LIMIT: i64 = 50;
 /// 发言权限缓存
 const ROOM_PERMISSION_TTL: Duration = Duration::from_secs(30);
-/// server 频道列表缓存
+/// 频道与 server 详情缓存（server/detail，渲染层与未读枚举共用）
 const SERVER_CHANNEL_TTL: Duration = Duration::from_secs(5 * 60);
+/// 关注成员 → serverId 映射缓存：空映射不缓存（接口异常 / 无映射时回退逐个 jump）
+const STAR_SERVER_MAP_TTL: Duration = Duration::from_secs(5 * 60);
+/// team server 分区 / 列表图标缓存
+const SERVER_ICON_TTL: Duration = Duration::from_secs(5 * 60);
+const SERVER_TAB_CONCURRENCY: usize = 3;
 
 /// 账号接口地址越界校验用（与 `pocket.rs` 的 ORIGIN 一致）。
 #[allow(dead_code)]
@@ -46,13 +57,6 @@ const _ORIGIN_CHECK: &str = ORIGIN;
 const EMPTY_CHANNEL_TTL: Duration = Duration::from_secs(30 * 60);
 // 关注人数通常在个位数，逐个解析已足够快；不再手写并发池
 // （Electron 用 RESOLVE_CONCURRENCY = 4 限制并发，这里顺序执行同样不会打爆出口限流）
-
-#[derive(Clone)]
-struct ChannelEntry {
-    server_id: String,
-    channel_id: String,
-    resolved_at: Instant,
-}
 
 /// 频道缓存的落盘形态：`server/jump` 的结果几乎不变，冷启动不该重跑一遍。
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -78,13 +82,131 @@ const CHANNEL_CACHE_FILE: &str = "pocket48-room-channels.json";
 /// 落盘条目的最长信任期：超过就重解析（房间可能换过频道）
 const STORED_CHANNEL_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// 频道自定义信息（seine 频道详情的 channelCustom）。
+#[derive(serde::Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketServerChannelCustom {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_pocket_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_function_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jump_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mina_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_type: Option<String>,
+}
+
+/// team server 下的频道：channelId + 服务端频道名 + 可用于过滤的元数据。
+#[derive(serde::Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketServerChannel {
+    pub channel_id: String,
+    pub channel_name: String,
+    /// 0 = 系统频道，1 = 自定义频道；缺失 = 回包没给
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub channel_type: Option<i64>,
+    /// 频道图标（seine GroupChannel.icon）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// 频道自定义元数据（类型 / 功能 / 图标）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_custom: Option<PocketServerChannelCustom>,
+    /// 频道房主 userId（部分回包提供；缺失 = 无法据此归属）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<i64>,
+}
+
+/// team server 资料 + 频道列表（seine server/detail 的 chatServerInfo 与 channelInfoList）。
+#[derive(serde::Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketServerDetail {
+    pub server_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_default_icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_bg_wall_img: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_owner_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fans_num: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_num: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_name: Option<String>,
+    /// 当前登录用户对该 server 的关注天数
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visitor_follow_days: Option<String>,
+    /// 当前登录用户的连续守护天数
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visitor_card_month_days: Option<String>,
+    pub channels: Vec<PocketServerChannel>,
+}
+
+/// 房间服务器图标（team/server/list 的 serverIcon）。
+#[derive(serde::Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketRoomServerIcon {
+    pub server_id: String,
+    pub avatar: String,
+}
+
+#[derive(Clone)]
+struct ChannelEntry {
+    server_id: String,
+    channel_id: String,
+    resolved_at: Instant,
+    /// 空占位来源：star-map = 关注成员映射里没有（短 TTL 重试）
+    negative_source: Option<&'static str>,
+}
+
+/// 星图映射缓存里没有占位多久后重试：映射本身缓存 5 分钟，不能锁 30 分钟。
+const STAR_MAP_MISS_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// 服务器列表回包解析出的 serverId → serverIcon。
+type ServerIconMap = HashMap<String, String>;
+/// 带写入时刻的图标映射（tab 级缓存）。
+type TimedServerIconMap = (Instant, ServerIconMap);
+/// 同一成员的在途 `server/jump` 合并表（会话代际 + userId）。
+type RoomChannelKey = (u64, i64);
+type RoomChannelInflightMap = HashMap<RoomChannelKey, Arc<RoomChannelInflight>>;
+
 pub struct RoomCache {
     permissions: Mutex<HashMap<String, (Instant, Value)>>,
-    server_channels: Mutex<HashMap<String, (Instant, Value)>>,
     /// `userId → 房间频道` 缓存（批量解析用）；空频道按 TTL 重试
     channels: Mutex<HashMap<i64, ChannelEntry>>,
     /// 落盘路径；`None` = 不持久化（单测 / 探针隔离目录）
     path: Option<PathBuf>,
+    /// serverId → 完整 server/detail（频道名 / 图标 / 资料卡共用；TTL 5 分钟）
+    server_details: Mutex<HashMap<String, (Instant, PocketServerDetail)>>,
+    /// 同一 server 的在途详情请求串行合并：后到者拿到前者的缓存
+    server_detail_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// 关注成员 → serverId 映射缓存（空映射不缓存）
+    star_server_map: Mutex<Option<(Instant, HashMap<String, String>)>>,
+    star_server_map_lock: tokio::sync::Mutex<()>,
+    star_map_generation: AtomicU64,
+    /// team/tab/list 的分区 id
+    server_tabs: Mutex<Option<(Instant, Vec<i64>)>>,
+    server_tabs_lock: tokio::sync::Mutex<()>,
+    /// 分区 tabId → (serverId → serverIcon)
+    server_icons_by_tab: Mutex<HashMap<i64, TimedServerIconMap>>,
+    server_icons_tab_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// serverId → serverIcon：server/detail 与 team/server/list 两个来源汇总
+    server_icon_by_server: Mutex<HashMap<String, (Instant, String)>>,
+    server_icon_generation: AtomicU64,
 }
 
 impl Default for RoomCache {
@@ -97,9 +219,19 @@ impl RoomCache {
     pub fn new() -> Self {
         Self {
             permissions: Mutex::new(HashMap::new()),
-            server_channels: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             path: None,
+            server_details: Mutex::new(HashMap::new()),
+            server_detail_locks: Mutex::new(HashMap::new()),
+            star_server_map: Mutex::new(None),
+            star_server_map_lock: tokio::sync::Mutex::new(()),
+            star_map_generation: AtomicU64::new(0),
+            server_tabs: Mutex::new(None),
+            server_tabs_lock: tokio::sync::Mutex::new(()),
+            server_icons_by_tab: Mutex::new(HashMap::new()),
+            server_icons_tab_locks: Mutex::new(HashMap::new()),
+            server_icon_by_server: Mutex::new(HashMap::new()),
+            server_icon_generation: AtomicU64::new(0),
         }
     }
 
@@ -155,6 +287,7 @@ impl RoomCache {
                         server_id: entry.server_id,
                         channel_id: entry.channel_id,
                         resolved_at: restored_at,
+                        negative_source: None,
                     },
                 );
                 restored += 1;
@@ -219,11 +352,16 @@ impl RoomCache {
     fn cached_channel(&self, user_id: i64) -> Option<ChannelEntry> {
         let guard = self.channels.lock().ok()?;
         let entry = guard.get(&user_id)?;
-        // 有频道的条目长期有效；空占位过期后重试解析
-        if !entry.channel_id.is_empty() || entry.resolved_at.elapsed() < EMPTY_CHANNEL_TTL {
+        // 有频道的条目长期有效；空占位按来源使用短/长 TTL 重试
+        if !entry.channel_id.is_empty() {
             Some(entry.clone())
         } else {
-            None
+            let ttl = if entry.negative_source == Some("star-map") {
+                STAR_MAP_MISS_TTL
+            } else {
+                EMPTY_CHANNEL_TTL
+            };
+            (entry.resolved_at.elapsed() < ttl).then(|| entry.clone())
         }
     }
 
@@ -235,10 +373,26 @@ impl RoomCache {
                     server_id,
                     channel_id,
                     resolved_at: Instant::now(),
+                    negative_source: None,
                 },
             );
         }
         self.persist();
+    }
+
+    /// 写入无房间空占位（star-map 来源用短 TTL 重试；其它空占位走默认长 TTL）。
+    fn store_channel_placeholder(&self, user_id: i64, negative_source: Option<&'static str>) {
+        if let Ok(mut guard) = self.channels.lock() {
+            guard.insert(
+                user_id,
+                ChannelEntry {
+                    server_id: String::new(),
+                    channel_id: String::new(),
+                    resolved_at: Instant::now(),
+                    negative_source,
+                },
+            );
+        }
     }
 
     fn cached(
@@ -261,20 +415,655 @@ impl RoomCache {
         Self::store(&self.permissions, key, value);
     }
 
-    fn store_server_channels(&self, key: String, value: Value) {
-        Self::store(&self.server_channels, key, value);
+    fn server_detail_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .server_detail_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
-    /// 登出 / 切号时清空账号维度的房间权限缓存。
+    fn tab_icons_lock(&self, tab_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .server_icons_tab_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(tab_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn cached_server_detail(&self, server_id: &str) -> Option<PocketServerDetail> {
+        let guard = self.server_details.lock().ok()?;
+        let (at, detail) = guard.get(server_id)?;
+        (at.elapsed() < SERVER_CHANNEL_TTL).then(|| detail.clone())
+    }
+
+    fn store_server_detail(&self, detail: PocketServerDetail) {
+        if let Ok(mut guard) = self.server_details.lock() {
+            guard.insert(detail.server_id.clone(), (Instant::now(), detail));
+        }
+    }
+
+    fn server_icon_generation(&self) -> u64 {
+        self.server_icon_generation.load(Ordering::SeqCst)
+    }
+
+    /// 记录单个 server 图标；空值 / 旧会话回包忽略，避免串号。
+    fn remember_server_icon(&self, server_id: &str, avatar: &str, generation: u64) {
+        if generation != self.server_icon_generation() {
+            return;
+        }
+        let id = server_id.trim();
+        let value = avatar.trim();
+        if !id.is_empty()
+            && !value.is_empty()
+            && let Ok(mut guard) = self.server_icon_by_server.lock()
+        {
+            guard.insert(id.to_string(), (Instant::now(), value.to_string()));
+        }
+    }
+
+    /// server/detail 也带 serverIcon；汇总进同一个 serverId 图标索引。
+    fn remember_detail_icon(&self, detail: &PocketServerDetail, generation: u64) {
+        if let Some(raw) = detail
+            .server_icon
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                detail
+                    .server_default_icon
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+            })
+        {
+            self.remember_server_icon(&detail.server_id, raw, generation);
+        }
+    }
+
+    fn cached_server_icon(&self, server_id: &str) -> Option<String> {
+        let guard = self.server_icon_by_server.lock().ok()?;
+        let (at, avatar) = guard.get(server_id)?;
+        (at.elapsed() < SERVER_ICON_TTL).then(|| avatar.clone())
+    }
+
+    fn cached_star_server_map(&self) -> Option<HashMap<String, String>> {
+        let guard = self.star_server_map.lock().ok()?;
+        let (at, map) = guard.as_ref()?;
+        (at.elapsed() < STAR_SERVER_MAP_TTL).then(|| map.clone())
+    }
+
+    fn store_star_server_map(&self, map: HashMap<String, String>) {
+        if let Ok(mut guard) = self.star_server_map.lock() {
+            *guard = Some((Instant::now(), map));
+        }
+    }
+
+    /// 关注 / 取关后调用：下一次解析立即重拉映射，避免新关注成员被旧映射挡住。
+    pub fn invalidate_star_server_map(&self) {
+        self.star_map_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.star_server_map.lock() {
+            *guard = None;
+        }
+    }
+
+    fn cached_server_tabs(&self) -> Option<Vec<i64>> {
+        let guard = self.server_tabs.lock().ok()?;
+        let (at, ids) = guard.as_ref()?;
+        (at.elapsed() < SERVER_ICON_TTL).then(|| ids.clone())
+    }
+
+    fn store_server_tabs(&self, ids: Vec<i64>) {
+        if let Ok(mut guard) = self.server_tabs.lock() {
+            *guard = Some((Instant::now(), ids));
+        }
+    }
+
+    fn cached_server_tab_icons(&self, tab_id: i64) -> Option<HashMap<String, String>> {
+        let guard = self.server_icons_by_tab.lock().ok()?;
+        let (at, icons) = guard.get(&tab_id)?;
+        (at.elapsed() < SERVER_ICON_TTL).then(|| icons.clone())
+    }
+
+    fn store_server_tab_icons(&self, tab_id: i64, icons: HashMap<String, String>) {
+        if let Ok(mut guard) = self.server_icons_by_tab.lock() {
+            guard.insert(tab_id, (Instant::now(), icons));
+        }
+    }
+
+    /// 登出 / 切号时清空账号维度的房间权限、服务器详情与图标缓存。
     pub fn clear_account_cache(&self) {
         if let Ok(mut guard) = self.permissions.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.server_details.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.server_detail_locks.lock() {
+            guard.clear();
+        }
+        self.star_map_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.star_server_map.lock() {
+            *guard = None;
+        }
+        self.server_icon_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.server_tabs.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.server_icons_by_tab.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.server_icons_tab_locks.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.server_icon_by_server.lock() {
             guard.clear();
         }
     }
 }
 
-/// 房间频道（`{ serverId, channelId }`）。
-pub async fn room_channel(pocket: &PocketAccount, user_id: i64) -> Result<Value, String> {
+fn read_channel_text(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .map(|_| number.to_string()),
+        _ => None,
+    }
+}
+
+/// 只认明确的整数 / 整数字符串；null、空串、非数字不能变成 0。
+fn parse_integer_value(value: Option<&Value>) -> Option<i64> {
+    let integral = |number: f64| {
+        (number.is_finite()
+            && number.fract() == 0.0
+            && number >= i64::MIN as f64
+            && number <= i64::MAX as f64)
+            .then_some(number as i64)
+    };
+    match value {
+        Some(Value::Number(number)) => number.as_f64().and_then(integral),
+        Some(Value::String(text)) => text.trim().parse::<f64>().ok().and_then(integral),
+        _ => None,
+    }
+}
+
+fn parse_positive_integer(value: Option<&Value>) -> Option<i64> {
+    parse_integer_value(value).filter(|number| *number > 0)
+}
+
+fn parse_channel_custom(raw: Option<&Value>) -> Option<PocketServerChannelCustom> {
+    let object = raw.and_then(Value::as_object)?;
+    let custom = PocketServerChannelCustom {
+        channel_pocket_type: read_channel_text(object.get("channelPocketType")),
+        channel_function_type: read_channel_text(object.get("channelFunctionType")),
+        channel_icon: read_channel_text(object.get("channelIcon")),
+        channel_status: read_channel_text(object.get("channelStatus")),
+        jump_path: read_channel_text(object.get("jumpPath")),
+        mina_id: read_channel_text(object.get("minaId")),
+        open_type: read_channel_text(object.get("openType")),
+    };
+    let has_value = [
+        custom.channel_pocket_type.is_some(),
+        custom.channel_function_type.is_some(),
+        custom.channel_icon.is_some(),
+        custom.channel_status.is_some(),
+        custom.jump_path.is_some(),
+        custom.mina_id.is_some(),
+        custom.open_type.is_some(),
+    ]
+    .into_iter()
+    .any(|present| present);
+    has_value.then_some(custom)
+}
+
+fn parse_server_channel(item: &Value) -> Option<PocketServerChannel> {
+    let object = item.as_object()?;
+    let channel_id = loose_text(object.get("channelId"));
+    if channel_id.is_empty() {
+        return None;
+    }
+    Some(PocketServerChannel {
+        channel_id,
+        channel_name: loose_text(object.get("channelName")),
+        channel_type: parse_integer_value(object.get("type")),
+        icon: read_channel_text(object.get("icon")),
+        channel_custom: parse_channel_custom(object.get("channelCustom")),
+        owner_id: parse_positive_integer(object.get("ownerId")),
+    })
+}
+
+/// 解析 team/star/server/map/get 回包：`content.userServerMap` 为 userId → serverId。
+fn parse_star_server_map(content: Option<&Value>) -> HashMap<String, String> {
+    let Some(map) = content
+        .and_then(|value| value.get("userServerMap"))
+        .and_then(Value::as_object)
+    else {
+        return HashMap::new();
+    };
+    let mut parsed = HashMap::new();
+    for (raw_user_id, raw_server_id) in map {
+        let user_id = raw_user_id.trim();
+        if user_id.is_empty() {
+            continue;
+        }
+        let server_id = match raw_server_id {
+            Value::String(text) => text.trim().to_string(),
+            Value::Number(number) => number.to_string(),
+            _ => continue,
+        };
+        if !server_id.is_empty() {
+            parsed.insert(user_id.to_string(), server_id);
+        }
+    }
+    parsed
+}
+
+/// 解析 team/server/list 回包：优先 serverIcon，缺失时退 serverDefaultIcon。
+fn parse_server_icons(content: Option<&Value>) -> HashMap<String, String> {
+    let Some(content) = content else {
+        return HashMap::new();
+    };
+    let raw_list = content
+        .get("serverApiList")
+        .and_then(Value::as_array)
+        .or_else(|| content.get("userTeamServerList").and_then(Value::as_array));
+    let Some(raw_list) = raw_list else {
+        return HashMap::new();
+    };
+    let mut icons = HashMap::new();
+    for item in raw_list {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let server_id = loose_text(object.get("serverId"));
+        if server_id.is_empty() {
+            continue;
+        }
+        let icon = ["serverIcon", "serverDefaultIcon"]
+            .into_iter()
+            .find_map(|key| {
+                let Some(Value::String(text)) = object.get(key) else {
+                    return None;
+                };
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            });
+        if let Some(icon) = icon {
+            icons.insert(server_id, icon);
+        }
+    }
+    icons
+}
+
+/// 解析 team/tab/list 回包：只取合法正整数 tabId 并去重。
+fn parse_server_tab_ids(content: Option<&Value>) -> Vec<i64> {
+    let Some(list) = content
+        .and_then(|value| value.get("serverTabList"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    for item in list {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let Some(tab_id) = parse_positive_integer(object.get("tabId")) else {
+            continue;
+        };
+        if seen.insert(tab_id) {
+            ids.push(tab_id);
+        }
+    }
+    ids
+}
+
+fn parse_server_info(server_id: &str, raw: Option<&Value>) -> PocketServerDetail {
+    let object = raw.and_then(Value::as_object);
+    let get = |key: &str| object.and_then(|map| map.get(key));
+    PocketServerDetail {
+        server_id: read_channel_text(get("serverId")).unwrap_or_else(|| server_id.to_string()),
+        server_name: read_channel_text(get("serverName")),
+        server_icon: read_channel_text(get("serverIcon")),
+        server_default_icon: read_channel_text(get("serverDefaultIcon")),
+        server_bg_wall_img: read_channel_text(get("serverBgWallImg")),
+        server_owner: read_channel_text(get("serverOwner")),
+        server_owner_name: read_channel_text(get("serverOwnerName")),
+        fans_num: read_channel_text(get("fansNum")),
+        guard_num: read_channel_text(get("guardNum")),
+        guard_icon: read_channel_text(get("guardIcon")),
+        guard_name: read_channel_text(get("guardName")),
+        visitor_follow_days: None,
+        visitor_card_month_days: None,
+        channels: Vec::new(),
+    }
+}
+
+fn parse_server_detail(server_id: &str, content: Option<&Value>) -> PocketServerDetail {
+    let Some(content) = content else {
+        return PocketServerDetail {
+            server_id: server_id.to_string(),
+            channels: Vec::new(),
+            ..Default::default()
+        };
+    };
+    let mut detail = parse_server_info(server_id, content.get("chatServerInfo"));
+    if let Some(visitor) = content.get("visitorInfo").and_then(Value::as_object) {
+        detail.visitor_follow_days = read_channel_text(visitor.get("visitorFollowDays"));
+        detail.visitor_card_month_days = read_channel_text(visitor.get("visitorCardMonthDays"));
+    }
+    detail.channels = content
+        .get("channelInfoList")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(parse_server_channel).collect())
+        .unwrap_or_default();
+    detail
+}
+
+fn is_auth_error(err: &str) -> bool {
+    err.contains("登录已过期") || err.contains("登录状态已变更")
+}
+
+/// 关注成员 userId → serverId 映射（带缓存与并发合并）；未登录返回空对象。
+pub async fn star_server_map(
+    cache: &RoomCache,
+    pocket: &PocketAccount,
+) -> Result<HashMap<String, String>, String> {
+    if pocket.token().is_none() {
+        return Ok(HashMap::new());
+    }
+    if let Some(map) = cache.cached_star_server_map() {
+        return Ok(map);
+    }
+    let _guard = cache.star_server_map_lock.lock().await;
+    if let Some(map) = cache.cached_star_server_map() {
+        return Ok(map);
+    }
+    let generation = cache.star_map_generation.load(Ordering::SeqCst);
+    let map = fetch_star_server_map(pocket).await?;
+    if !map.is_empty() && generation == cache.star_map_generation.load(Ordering::SeqCst) {
+        cache.store_star_server_map(map.clone());
+    }
+    Ok(map)
+}
+
+async fn fetch_star_server_map(pocket: &PocketAccount) -> Result<HashMap<String, String>, String> {
+    let Some(envelope) = pocket
+        .post_room(TEAM_STAR_SERVER_MAP_URL, &json!({}))
+        .await?
+    else {
+        return Ok(HashMap::new());
+    };
+    if envelope.success == Some(false) {
+        return Err(envelope.message_or("获取关注成员房间映射失败"));
+    }
+    Ok(parse_star_server_map(envelope.content.as_ref()))
+}
+
+/// team server 资料与全部频道（页签频道名 / 图标、频道资料卡与未读枚举共用）。
+pub async fn server_detail(
+    cache: &RoomCache,
+    pocket: &PocketAccount,
+    server_id: &str,
+    force: bool,
+) -> Result<PocketServerDetail, String> {
+    if server_id.is_empty() || pocket.token().is_none() {
+        return Ok(PocketServerDetail {
+            server_id: server_id.to_string(),
+            channels: Vec::new(),
+            ..Default::default()
+        });
+    }
+    let generation = cache.server_icon_generation();
+    if !force && let Some(detail) = cache.cached_server_detail(server_id) {
+        cache.remember_detail_icon(&detail, generation);
+        return Ok(detail);
+    }
+    let lock = cache.server_detail_lock(server_id);
+    let _guard = lock.lock().await;
+    if !force && let Some(detail) = cache.cached_server_detail(server_id) {
+        cache.remember_detail_icon(&detail, generation);
+        return Ok(detail);
+    }
+    let detail = fetch_server_detail(pocket, server_id).await?;
+    if generation == cache.server_icon_generation() {
+        cache.store_server_detail(detail.clone());
+    }
+    cache.remember_detail_icon(&detail, generation);
+    Ok(detail)
+}
+
+async fn fetch_server_detail(
+    pocket: &PocketAccount,
+    server_id: &str,
+) -> Result<PocketServerDetail, String> {
+    // seine 服务不认口袋48 身份：只对这条请求覆盖整套塞纳河48 特征头。
+    let seine_headers = identity::seine_identity_headers(pocket.device_id());
+    let seine_extra: Vec<(&str, &str)> = seine_headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let Some(envelope) = pocket
+        .post_room_with_headers(
+            SEINE_SERVER_DETAIL_URL,
+            &json!({ "serverId": api_id(server_id) }),
+            &seine_extra,
+        )
+        .await?
+    else {
+        return Ok(PocketServerDetail {
+            server_id: server_id.to_string(),
+            channels: Vec::new(),
+            ..Default::default()
+        });
+    };
+    if envelope.success == Some(false) {
+        return Err(envelope.message_or("获取频道列表失败"));
+    }
+    Ok(parse_server_detail(server_id, envelope.content.as_ref()))
+}
+
+/// 兼容旧调用方：只取 server 下的频道列表（与 [`server_detail`] 共用缓存）。
+pub async fn server_channels(
+    cache: &RoomCache,
+    pocket: &PocketAccount,
+    server_id: &str,
+    force: bool,
+) -> Result<Vec<PocketServerChannel>, String> {
+    Ok(server_detail(cache, pocket, server_id, force)
+        .await?
+        .channels)
+}
+
+async fn fetch_server_tab_ids(pocket: &PocketAccount) -> Result<Vec<i64>, String> {
+    let Some(envelope) = pocket.post_room(TEAM_TAB_LIST_URL, &json!({})).await? else {
+        return Ok(Vec::new());
+    };
+    if envelope.success == Some(false) {
+        return Err(envelope.message_or("获取服务端分区失败"));
+    }
+    Ok(parse_server_tab_ids(envelope.content.as_ref()))
+}
+
+async fn server_tab_ids(cache: &RoomCache, pocket: &PocketAccount) -> Result<Vec<i64>, String> {
+    if let Some(ids) = cache.cached_server_tabs() {
+        return Ok(ids);
+    }
+    let _guard = cache.server_tabs_lock.lock().await;
+    if let Some(ids) = cache.cached_server_tabs() {
+        return Ok(ids);
+    }
+    let generation = cache.server_icon_generation();
+    let ids = fetch_server_tab_ids(pocket).await?;
+    if generation == cache.server_icon_generation() {
+        cache.store_server_tabs(ids.clone());
+    }
+    Ok(ids)
+}
+
+async fn fetch_server_tab_icons(
+    pocket: &PocketAccount,
+    tab_id: i64,
+) -> Result<HashMap<String, String>, String> {
+    let Some(envelope) = pocket
+        .post_room(TEAM_SERVER_LIST_URL, &json!({ "tabId": tab_id }))
+        .await?
+    else {
+        return Ok(HashMap::new());
+    };
+    if envelope.success == Some(false) {
+        return Err(envelope.message_or("获取服务端列表失败"));
+    }
+    Ok(parse_server_icons(envelope.content.as_ref()))
+}
+
+async fn server_tab_icons(
+    cache: &RoomCache,
+    pocket: &PocketAccount,
+    tab_id: i64,
+) -> Result<HashMap<String, String>, String> {
+    if let Some(icons) = cache.cached_server_tab_icons(tab_id) {
+        return Ok(icons);
+    }
+    let lock = cache.tab_icons_lock(tab_id);
+    let _guard = lock.lock().await;
+    if let Some(icons) = cache.cached_server_tab_icons(tab_id) {
+        return Ok(icons);
+    }
+    let generation = cache.server_icon_generation();
+    let icons = fetch_server_tab_icons(pocket, tab_id).await?;
+    if generation == cache.server_icon_generation() {
+        cache.store_server_tab_icons(tab_id, icons.clone());
+    }
+    Ok(icons)
+}
+
+/// 拉取指定房间的服务器图标（serverId → serverIcon）。先用 server/detail 回填的图标直接命中，
+/// 其余才查 tab 下 server 列表；找到即提前结束。单分区失败只记日志，登录过期上抛。
+pub async fn room_server_icons(
+    cache: &RoomCache,
+    pocket: &PocketAccount,
+    server_ids: &[String],
+) -> Result<Vec<PocketRoomServerIcon>, String> {
+    if pocket.token().is_none() {
+        return Ok(Vec::new());
+    }
+    let mut targets: Vec<String> = Vec::new();
+    for raw in server_ids {
+        let server_id = raw.trim();
+        if !server_id.is_empty() && !targets.iter().any(|item| item == server_id) {
+            targets.push(server_id.to_string());
+        }
+    }
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let generation = cache.server_icon_generation();
+    let mut found: HashMap<String, String> = HashMap::new();
+    let mut wanted: HashSet<String> = HashSet::new();
+    for server_id in &targets {
+        if let Some(avatar) = cache.cached_server_icon(server_id) {
+            found.insert(server_id.clone(), avatar);
+        } else {
+            wanted.insert(server_id.clone());
+        }
+    }
+    if !wanted.is_empty() {
+        let tab_ids = server_tab_ids(cache, pocket).await?;
+        let mut index = 0;
+        while index < tab_ids.len() && !wanted.is_empty() {
+            let end = (index + SERVER_TAB_CONCURRENCY).min(tab_ids.len());
+            let batch = tab_ids[index..end].to_vec();
+            index = end;
+            let mut pages: Vec<Option<HashMap<String, String>>> = Vec::with_capacity(batch.len());
+            for tab_id in batch {
+                match server_tab_icons(cache, pocket, tab_id).await {
+                    Ok(icons) => pages.push(Some(icons)),
+                    Err(err) => {
+                        if is_auth_error(&err) {
+                            return Err(err);
+                        }
+                        crate::app_log::log_line(&format!(
+                            "[pocket-auth] 拉取 team server 列表失败 tab={tab_id}: {err}"
+                        ));
+                        pages.push(None);
+                    }
+                }
+            }
+            for icons in pages.into_iter().flatten() {
+                let current: Vec<String> = wanted.iter().cloned().collect();
+                for server_id in current {
+                    let Some(avatar) = icons
+                        .get(&server_id)
+                        .map(|value| value.trim())
+                        .filter(|value| !value.is_empty())
+                    else {
+                        continue;
+                    };
+                    found.insert(server_id.clone(), avatar.to_string());
+                    cache.remember_server_icon(&server_id, avatar, generation);
+                    wanted.remove(&server_id);
+                }
+            }
+        }
+    }
+    Ok(targets
+        .into_iter()
+        .filter_map(|server_id| {
+            found
+                .remove(&server_id)
+                .map(|avatar| PocketRoomServerIcon { server_id, avatar })
+        })
+        .collect())
+}
+
+/// 当前毫秒时刻（落盘时间戳用）。
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+struct RoomChannelInflight {
+    result: tokio::sync::watch::Sender<Option<Result<Value, String>>>,
+}
+
+fn room_channel_inflight() -> &'static Mutex<RoomChannelInflightMap> {
+    static INFLIGHT: OnceLock<Mutex<RoomChannelInflightMap>> = OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct RoomChannelGuard {
+    key: RoomChannelKey,
+    inflight: Arc<RoomChannelInflight>,
+}
+
+impl Drop for RoomChannelGuard {
+    fn drop(&mut self) {
+        let mut map = room_channel_inflight()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.inflight))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+async fn fetch_room_channel(pocket: &PocketAccount, user_id: i64) -> Result<Value, String> {
     let Some(envelope) = pocket
         .post_room(
             SERVER_JUMP_URL,
@@ -294,12 +1083,54 @@ pub async fn room_channel(pocket: &PocketAccount, user_id: i64) -> Result<Value,
     }))
 }
 
-/// 当前毫秒时刻（落盘时间戳用）。
-fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+/// 房间频道（`{ serverId, channelId }`）。
+///
+/// 同一成员并发请求共用一次 `server/jump`（房间页 / 未读检测 / IPC 可能同时命中），
+/// 失败不缓存，调用方各自处理错误；会话代际变化后旧请求不会串给新账号。
+pub async fn room_channel(pocket: &PocketAccount, user_id: i64) -> Result<Value, String> {
+    if pocket.token().is_none() {
+        return Ok(json!({ "serverId": "", "channelId": "" }));
+    }
+    let key = (pocket.session_generation(), user_id);
+    loop {
+        enum Role {
+            Owner(Arc<RoomChannelInflight>),
+            Waiter(tokio::sync::watch::Receiver<Option<Result<Value, String>>>),
+        }
+        let role = {
+            let mut map = room_channel_inflight()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(inflight) = map.get(&key) {
+                Role::Waiter(inflight.result.subscribe())
+            } else {
+                let (result, _) = tokio::sync::watch::channel(None);
+                let inflight = Arc::new(RoomChannelInflight { result });
+                map.insert(key, inflight.clone());
+                Role::Owner(inflight)
+            }
+        };
+        match role {
+            Role::Owner(inflight) => {
+                let guard = RoomChannelGuard {
+                    key,
+                    inflight: inflight.clone(),
+                };
+                let result = fetch_room_channel(pocket, user_id).await;
+                let _ = inflight.result.send(Some(result.clone()));
+                drop(guard);
+                return result;
+            }
+            Role::Waiter(mut receiver) => loop {
+                if let Some(result) = receiver.borrow_and_update().clone() {
+                    return result;
+                }
+                if receiver.changed().await.is_err() {
+                    break;
+                }
+            },
+        }
+    }
 }
 
 /// 频道解析的并发度：与 `net.rs` 的单域名在途上限一致，再高只会排队。
@@ -330,47 +1161,82 @@ pub async fn room_channels_batch(
     ids.sort_unstable();
 
     if !missing.is_empty() {
-        // 并发解析，但**不无限并发**：`net.rs` 对单域名限制 5 req/s、在途 4，
-        // 一次放几十个只会全挤在令牌桶前排队，还容易撞 429。并发度取在途上限。
-        let results: Vec<(i64, Result<Value, String>)> = {
-            use futures_util::StreamExt;
-            futures_util::stream::iter(missing.iter().copied())
-                .map(|user_id| async move { (user_id, room_channel(pocket, user_id).await) })
-                .buffer_unordered(CHANNEL_FETCH_CONCURRENCY)
-                .collect()
-                .await
-        };
-
-        let mut failed = 0usize;
-        let mut first_error: Option<String> = None;
-        for (user_id, result) in results {
-            match result {
-                Ok(value) => {
-                    let server_id = loose_text(value.get("serverId"));
-                    let channel_id = loose_text(value.get("channelId"));
-                    cache.store_channel(user_id, server_id, channel_id);
-                }
-                Err(err) => {
-                    // 登录失效直接上抛，让上层整轮放弃
-                    if err.contains("登录已过期") {
-                        return Err(err);
+        // 一次取关注成员 → serverId 映射：映射非空时，不在映射里的成员直接写短 TTL 空占位，
+        // 不再逐个 server/jump；映射为空或失败则回退原逻辑（不能因优化影响可用性）。
+        let candidates = match star_server_map(cache, pocket).await {
+            Ok(map) if !map.is_empty() => {
+                let mut candidates = Vec::new();
+                for user_id in &missing {
+                    if map.contains_key(&user_id.to_string()) {
+                        candidates.push(*user_id);
+                    } else {
+                        cache.store_channel_placeholder(*user_id, Some("star-map"));
                     }
-                    cache.store_channel(user_id, String::new(), String::new());
-                    failed += 1;
-                    if first_error.is_none() {
-                        first_error = Some(err);
+                }
+                candidates
+            }
+            Ok(_) => missing.clone(),
+            Err(err) if is_auth_error(&err) => return Err(err),
+            Err(err) => {
+                crate::app_log::log_line(&format!(
+                    "[pocket-unread] 获取关注成员房间映射失败，回退逐成员解析: {err}"
+                ));
+                missing.clone()
+            }
+        };
+        let attempted = candidates.len();
+        if attempted > 0 {
+            // 并发解析，但**不无限并发**：`net.rs` 对单域名限制 5 req/s、在途 4，
+            // 一次放几十个只会全挤在令牌桶前排队，还容易撞 429。并发度取在途上限。
+            let results: Vec<(i64, Result<Value, String>)> = {
+                use futures_util::StreamExt;
+                futures_util::stream::iter(candidates.iter().copied())
+                    .map(|user_id| async move { (user_id, room_channel(pocket, user_id).await) })
+                    .buffer_unordered(CHANNEL_FETCH_CONCURRENCY)
+                    .collect()
+                    .await
+            };
+
+            let mut failed = 0usize;
+            let mut first_error: Option<String> = None;
+            for (user_id, result) in results {
+                // 并发窗口内可能已被别的入口（IPC / 检测轮）填上有效频道，不覆盖新结果
+                if cache
+                    .cached_channel(user_id)
+                    .map(|entry| !entry.channel_id.is_empty())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                match result {
+                    Ok(value) => {
+                        let server_id = loose_text(value.get("serverId"));
+                        let channel_id = loose_text(value.get("channelId"));
+                        cache.store_channel(user_id, server_id, channel_id);
+                    }
+                    Err(err) => {
+                        // 登录失效直接上抛，让上层整轮放弃
+                        if is_auth_error(&err) {
+                            return Err(err);
+                        }
+                        cache.store_channel(user_id, String::new(), String::new());
+                        failed += 1;
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
                     }
                 }
             }
-        }
-        let has_valid = ids.iter().any(|id| {
-            cache
-                .cached_channel(*id)
-                .map(|entry| !entry.channel_id.is_empty())
-                .unwrap_or(false)
-        });
-        if failed == missing.len() && !has_valid {
-            return Err(first_error.unwrap_or_else(|| "房间频道解析失败".to_string()));
+            let has_valid = ids.iter().any(|id| {
+                cache
+                    .cached_channel(*id)
+                    .map(|entry| !entry.channel_id.is_empty())
+                    .unwrap_or(false)
+            });
+            // 映射里明确没有的成员会计入 missing 但不进入候选，不能用 missing.len() 判断候选全失败。
+            if failed == attempted && !has_valid {
+                return Err(first_error.unwrap_or_else(|| "房间频道解析失败".to_string()));
+            }
         }
     }
 
@@ -703,65 +1569,6 @@ pub async fn room_permissions(
         "hasMsgBoard": channel_info.get("hasMsgBoard").and_then(Value::as_f64).map(|n| n > 0.0),
     });
     cache.store_permission(channel_id.to_string(), value.clone());
-    Ok(value)
-}
-
-/// server 下的频道列表（channelId + 频道显示名）。
-pub async fn server_channels(
-    cache: &RoomCache,
-    pocket: &PocketAccount,
-    server_id: &str,
-    force: bool,
-) -> Result<Value, String> {
-    if server_id.is_empty() {
-        return Ok(json!([]));
-    }
-    if !force
-        && let Some(cached) =
-            RoomCache::cached(&cache.server_channels, server_id, SERVER_CHANNEL_TTL)
-    {
-        return Ok(cached);
-    }
-    // seine 服务不认口袋48 身份：只对这条请求覆盖整套塞纳河48 特征头。
-    let seine_headers = identity::seine_identity_headers(pocket.device_id());
-    let seine_extra: Vec<(&str, &str)> = seine_headers
-        .iter()
-        .map(|(name, value)| (*name, value.as_str()))
-        .collect();
-    let Some(envelope) = pocket
-        .post_room_with_headers(
-            SEINE_SERVER_DETAIL_URL,
-            &json!({ "serverId": api_id(server_id) }),
-            &seine_extra,
-        )
-        .await?
-    else {
-        return Ok(json!([]));
-    };
-    if envelope.success == Some(false) {
-        return Err(envelope.message_or("获取频道列表失败"));
-    }
-    let content = envelope.content.unwrap_or_else(|| json!({}));
-    let list = content
-        .get("channelInfoList")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let items: Vec<Value> = list
-        .iter()
-        .filter_map(|item| {
-            let channel_id = loose_text(item.get("channelId"));
-            if channel_id.is_empty() {
-                return None;
-            }
-            Some(json!({
-                "channelId": channel_id,
-                "channelName": loose_text(item.get("channelName")),
-            }))
-        })
-        .collect();
-    let value = Value::Array(items);
-    cache.store_server_channels(server_id.to_string(), value.clone());
     Ok(value)
 }
 
@@ -1121,5 +1928,216 @@ mod tests {
         let b = room_messages_payload(json!({ "messageList": [2] }));
         assert_eq!(b["messages"].as_array().unwrap().len(), 1);
         assert_eq!(b["nextTime"], 0.0);
+    }
+
+    #[test]
+    fn star_server_map_keeps_nonempty_string_and_number_values() {
+        let map = parse_star_server_map(Some(&json!({
+            "userServerMap": {
+                "1": "s1",
+                " 2 ": 2002,
+                "3": "",
+                "4": "  ",
+                "": "s5",
+                "5": null,
+            }
+        })));
+        assert_eq!(
+            map,
+            HashMap::from([
+                ("1".to_string(), "s1".to_string()),
+                ("2".to_string(), "2002".to_string()),
+            ])
+        );
+        assert!(parse_star_server_map(None).is_empty());
+        assert!(parse_star_server_map(Some(&json!({}))).is_empty());
+    }
+
+    #[test]
+    fn server_icons_and_tabs_are_parsed_safely() {
+        let icons = parse_server_icons(Some(&json!({
+            "serverApiList": [
+                { "serverId": 2001, "serverIcon": " /icon/a.jpg " },
+                { "serverId": "s2", "serverIcon": "", "serverDefaultIcon": "/icon/default.jpg" },
+                { "serverId": "s3", "serverIcon": 123 },
+                { "serverId": "", "serverIcon": "/icon/x.jpg" },
+            ]
+        })));
+        assert_eq!(
+            icons,
+            HashMap::from([
+                ("2001".to_string(), "/icon/a.jpg".to_string()),
+                ("s2".to_string(), "/icon/default.jpg".to_string()),
+            ])
+        );
+        let fallback = parse_server_icons(Some(&json!({
+            "userTeamServerList": [{ "serverId": "s4", "serverIcon": "/icon/s4.jpg" }]
+        })));
+        assert_eq!(fallback.get("s4").map(String::as_str), Some("/icon/s4.jpg"));
+        assert!(parse_server_icons(None).is_empty());
+
+        let tabs = parse_server_tab_ids(Some(&json!({
+            "serverTabList": [
+                { "tabId": 1 },
+                { "tabId": "2" },
+                { "tabId": 1 },
+                { "tabId": 1.5 },
+                { "tabId": 0 },
+                { "tabId": "abc" },
+                null,
+            ]
+        })));
+        assert_eq!(tabs, vec![1, 2]);
+        assert!(parse_server_tab_ids(None).is_empty());
+    }
+
+    #[test]
+    fn server_detail_parses_chat_info_visitor_info_and_channels() {
+        let detail = parse_server_detail(
+            "fallback",
+            Some(&json!({
+                "chatServerInfo": {
+                    "serverId": 1213763,
+                    "serverName": " Team SII ",
+                    "serverIcon": "/server-icon.png",
+                    "serverDefaultIcon": "/default.png",
+                    "serverBgWallImg": "/bg.jpg",
+                    "serverOwner": 63,
+                    "serverOwnerName": " 袋王 ",
+                    "fansNum": 9867,
+                    "guardNum": 4,
+                    "guardIcon": "/guard.png",
+                    "guardName": "守护",
+                },
+                "visitorInfo": {
+                    "visitorFollowDays": 61,
+                    "visitorCardMonthDays": 0,
+                },
+                "channelInfoList": [
+                    {
+                        "channelId": 101,
+                        "channelName": "主频道",
+                        "type": 1,
+                        "icon": "/channel.png",
+                        "ownerId": 10001,
+                        "channelCustom": { "channelIcon": "/custom.png", "channelFunctionType": "CHAT_CHANNEL" },
+                    },
+                    { "channelId": "102", "channelName": "系统频道", "type": 0, "ownerId": 0 },
+                    { "channelId": "", "channelName": "空频道" },
+                ],
+            })),
+        );
+        let value = serde_json::to_value(&detail).unwrap();
+        assert_eq!(value["serverId"], "1213763");
+        assert_eq!(value["serverName"], "Team SII");
+        assert_eq!(value["serverIcon"], "/server-icon.png");
+        assert_eq!(value["serverOwner"], "63");
+        assert_eq!(value["fansNum"], "9867");
+        assert_eq!(value["guardNum"], "4");
+        assert_eq!(value["visitorFollowDays"], "61");
+        assert_eq!(value["visitorCardMonthDays"], "0");
+        assert_eq!(value["channels"].as_array().unwrap().len(), 2);
+        assert_eq!(value["channels"][0]["channelId"], "101");
+        assert_eq!(value["channels"][0]["type"], 1);
+        assert_eq!(value["channels"][0]["ownerId"], 10001);
+        assert_eq!(value["channels"][0]["icon"], "/channel.png");
+        assert_eq!(
+            value["channels"][0]["channelCustom"]["channelIcon"],
+            "/custom.png"
+        );
+        assert_eq!(value["channels"][1]["channelId"], "102");
+        assert_eq!(value["channels"][1]["type"], 0);
+        assert!(value["channels"][1].get("ownerId").is_none());
+        assert!(value["channels"][1].get("icon").is_none());
+        assert!(value["channels"][1].get("channelCustom").is_none());
+
+        // 只有频道列表的旧回包也要兼容
+        let legacy = parse_server_detail("s-old", Some(&json!({ "channelInfoList": [] })));
+        assert_eq!(legacy.server_id, "s-old");
+        assert!(legacy.server_name.is_none());
+        assert!(legacy.channels.is_empty());
+    }
+
+    #[test]
+    fn room_cache_icon_and_star_map_invalidate_by_generation() {
+        let cache = RoomCache::new();
+        let generation = cache.server_icon_generation();
+        cache.remember_server_icon("s1", "  /icon.jpg  ", generation);
+        assert_eq!(cache.cached_server_icon("s1").as_deref(), Some("/icon.jpg"));
+        // 空值不写缓存，旧世代回包被忽略
+        cache.remember_server_icon("s2", "  ", generation);
+        assert!(cache.cached_server_icon("s2").is_none());
+        cache.clear_account_cache();
+        assert!(cache.cached_server_icon("s1").is_none());
+        cache.remember_server_icon("s1", "/stale.jpg", generation);
+        assert!(cache.cached_server_icon("s1").is_none());
+        cache.remember_server_icon("s1", "/fresh.jpg", cache.server_icon_generation());
+        assert_eq!(
+            cache.cached_server_icon("s1").as_deref(),
+            Some("/fresh.jpg")
+        );
+
+        let detail = parse_server_detail(
+            "s3",
+            Some(&json!({
+                "chatServerInfo": { "serverDefaultIcon": "/default.jpg" }
+            })),
+        );
+        cache.remember_detail_icon(&detail, cache.server_icon_generation());
+        assert_eq!(
+            cache.cached_server_icon("s3").as_deref(),
+            Some("/default.jpg")
+        );
+
+        let map = HashMap::from([("1".to_string(), "s1".to_string())]);
+        cache.store_star_server_map(map.clone());
+        assert_eq!(cache.cached_star_server_map(), Some(map));
+        cache.invalidate_star_server_map();
+        assert!(cache.cached_star_server_map().is_none());
+    }
+
+    #[test]
+    fn cached_channel_uses_short_ttl_for_star_map_placeholders() {
+        let cache = RoomCache::new();
+        let six_minutes_ago = Instant::now() - Duration::from_secs(6 * 60);
+        {
+            let mut guard = cache.channels.lock().unwrap();
+            guard.insert(
+                1,
+                ChannelEntry {
+                    server_id: String::new(),
+                    channel_id: String::new(),
+                    resolved_at: six_minutes_ago,
+                    negative_source: Some("star-map"),
+                },
+            );
+            guard.insert(
+                2,
+                ChannelEntry {
+                    server_id: String::new(),
+                    channel_id: String::new(),
+                    resolved_at: six_minutes_ago,
+                    negative_source: None,
+                },
+            );
+            guard.insert(
+                3,
+                ChannelEntry {
+                    server_id: "s3".to_string(),
+                    channel_id: "c3".to_string(),
+                    resolved_at: six_minutes_ago,
+                    negative_source: None,
+                },
+            );
+        }
+        assert!(
+            cache.cached_channel(1).is_none(),
+            "star-map 空占位 5 分钟后应重试"
+        );
+        assert!(
+            cache.cached_channel(2).is_some(),
+            "普通空占位按 30 分钟 TTL"
+        );
+        assert_eq!(cache.cached_channel(3).unwrap().channel_id, "c3");
     }
 }

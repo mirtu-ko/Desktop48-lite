@@ -212,6 +212,8 @@ pub(crate) async fn dispatch(
             ctx.pocket
                 .follow_member(user_id, account_arg_at(args, 1).as_deref())
                 .await?;
+            // 关注名单变了：成员 → server 映射立即作废，下一次解析重拉映射
+            ctx.room_cache.invalidate_star_server_map();
             Ok(Value::Null)
         }
         "pocketUnfollowMember" => {
@@ -219,6 +221,7 @@ pub(crate) async fn dispatch(
             ctx.pocket
                 .unfollow_member(user_id, account_arg_at(args, 1).as_deref())
                 .await?;
+            ctx.room_cache.invalidate_star_server_map();
             Ok(Value::Null)
         }
 

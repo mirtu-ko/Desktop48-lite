@@ -21,6 +21,7 @@ import RoomAlbum from '@renderer/components/rooms/RoomAlbum.vue'
 import RoomDateDialog from '@renderer/components/rooms/RoomDateDialog.vue'
 import RoomEssenceDialog from '@renderer/components/rooms/RoomEssenceDialog.vue'
 import FanpaiComposer from '@renderer/components/rooms/FanpaiComposer.vue'
+import RoomChannelCard from '@renderer/components/rooms/RoomChannelCard.vue'
 import RoomMessageMenu from '@renderer/components/rooms/RoomMessageMenu.vue'
 import RoomProfileCard from '@renderer/components/rooms/RoomProfileCard.vue'
 
@@ -42,6 +43,7 @@ import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { copyText } from '@renderer/utils/clipboard'
 import { debugLog } from '@renderer/utils/debug'
+import { pocketAvatarUrl } from '@renderer/utils/pocket-avatar'
 import { isPlaceholderText, liveShareTitle, pocketRoomCopyTargets, resolvePocketRoomQuoteTone } from '@renderer/utils/pocket-room-message'
 import { arrivalIdsAfter } from '@renderer/utils/room-arrivals'
 import { resolveDateChannel, resolveRoomArchiveStart } from '@renderer/utils/room-date-jump'
@@ -74,6 +76,10 @@ const {
   smallChannel,
   roomChannelName,
   smallChannelName,
+  roomChannelIcon,
+  smallChannelIcon,
+  selectedServerMeta,
+  channelMetaLoading,
   smallRequiresAnswer,
   smallLocked,
   smallQuestion,
@@ -338,11 +344,12 @@ async function togglePocketFollow() {
   }
 }
 
-/** 本地关注只写本机名单；口袋已关注时锁定，避免删掉同步会补回来的记录 */
+/** 本地关注只写本机名单；口袋已关注时仍可单独管理本机收藏（来源保持 both / pocket） */
 async function toggleLocalFollow() {
   const room = selectedRoom.value
-  if (!room || localFollowBusy.value || pocketFollowBusy.value || selectedPocketFollowed.value)
+  if (!room || localFollowBusy.value || pocketFollowBusy.value)
     return
+  const inPocket = selectedPocketFollowed.value
   const willFollow = !selectedLocalFollowed.value
   localFollowBusy.value = true
   try {
@@ -352,7 +359,7 @@ async function toggleLocalFollow() {
         ElMessage.error('本地关注失败，请稍后重试')
         return
       }
-      applyRoomFollowSource(room.userId, 'local')
+      applyRoomFollowSource(room.userId, inPocket ? 'both' : 'local')
       trackRoomFollow('follow', 'local', room.nickname)
       ElMessage({ message: '已在本机关注该成员', type: 'success' })
       return
@@ -363,9 +370,9 @@ async function toggleLocalFollow() {
       return
     }
     const starName = room.nickname
-    applyRoomFollowSource(room.userId, undefined)
+    applyRoomFollowSource(room.userId, inPocket ? 'pocket' : undefined)
     trackRoomFollow('unfollow', 'local', starName)
-    ElMessage({ message: '已移出本机，房间不再显示', type: 'success' })
+    ElMessage({ message: inPocket ? '已移出本机关注，仍保留口袋关注' : '已移出本机，房间不再显示', type: 'success' })
   }
   finally {
     localFollowBusy.value = false
@@ -553,24 +560,51 @@ async function onViewModeChange(mode: 'room' | 'small') {
  * ensureChannelNames），未取到退回通用名；未读按频道分计，落在各自页签上。
  * 小房间未发现时也渲染整条页签栏（只剩大房间一个页签），保持头部结构稳定。
  */
-const roomTabs = computed<Array<{ mode: 'room' | 'small', name: string, unread: number, locked: boolean }>>(() => {
+const roomTabs = computed<Array<{ mode: 'room' | 'small', name: string, icon: string, unread: number, locked: boolean }>>(() => {
   const userId = selectedRoom.value?.userId
   if (userId === undefined)
     return []
   const unread = unreadChannelOf(userId)
-  const tabs: Array<{ mode: 'room' | 'small', name: string, unread: number, locked: boolean }> = [
-    { mode: 'room', name: roomChannelName.value || '房间', unread: unread.big, locked: false },
+  const tabs: Array<{ mode: 'room' | 'small', name: string, icon: string, unread: number, locked: boolean }> = [
+    { mode: 'room', name: roomChannelName.value || '房间', icon: roomChannelIcon.value, unread: unread.big, locked: false },
   ]
   if (smallChannel.value) {
     tabs.push({
       mode: 'small',
       name: smallChannelName.value || '小房间',
+      icon: smallChannelIcon.value,
       unread: unread.small,
       // 与当前视图无关：只要该频道被暗号拦着且本会话未解锁，锁就一直挂在页签上
       locked: smallRequiresAnswer.value,
     })
   }
   return tabs
+})
+
+/** 记录加载失败的页签图标 URL；图标换了地址会自动重试 */
+const failedTabIcons = ref<Set<string>>(new Set())
+function tabIconUrl(tab: { icon: string }): string {
+  if (!tab.icon || failedTabIcons.value.has(tab.icon))
+    return ''
+  return pocketAvatarUrl(tab.icon)
+}
+function markTabIconFailed(tab: { icon: string }): void {
+  if (!tab.icon)
+    return
+  const next = new Set(failedTabIcons.value)
+  next.add(tab.icon)
+  failedTabIcons.value = next
+}
+
+/** 头部副标题：直播中优先显示直播标题，否则显示 server · 当前频道，信息未到时退回通用文案 */
+const roomHeadSubtitle = computed(() => {
+  if (selectedRoom.value?.live?.title)
+    return selectedRoom.value.live.title
+  const serverName = selectedServerMeta.value?.serverName || ''
+  const channelName = viewMode.value === 'small' ? smallChannelName.value : roomChannelName.value
+  if (serverName && channelName)
+    return `${serverName} · ${channelName}`
+  return serverName || channelName || '房间留言'
 })
 
 /** 不可作答门禁的说明：原文已转述，这里只说「本地无从解锁、条件满足后自动放行」 */
@@ -1237,11 +1271,6 @@ watch(unreadIndex, (index) => {
   if (index === 0)
     void fillUnreadWindow()
 })
-
-/** 头像 URL：口袋扩展给的是相对/完整路径混杂，统一过 sourceUrl */
-function avatarUrl(avatar: string) {
-  return avatar ? Tools.sourceUrl(avatar) : ''
-}
 
 /**
  * 是否当前房间的房主本人。
@@ -2353,7 +2382,7 @@ onMounted(() => {
                 <span v-if="selectedRoom.live" class="main-live-tag">直播中</span>
               </div>
               <p class="main-head-sub ellipsis">
-                {{ selectedRoom.live?.title || '房间留言' }}
+                {{ roomHeadSubtitle }}
               </p>
             </div>
 
@@ -2376,6 +2405,17 @@ onMounted(() => {
                 :title="tab.locked ? `「${tab.name}」需要暗号，点击后输入` : `切换到「${tab.name}」`"
                 @click="onViewModeChange(tab.mode)"
               >
+                <img
+                  v-if="tabIconUrl(tab)"
+                  class="room-tab-icon"
+                  :src="tabIconUrl(tab)"
+                  alt=""
+                  referrerpolicy="no-referrer"
+                  @error="markTabIconFailed(tab)"
+                >
+                <el-icon v-else class="room-tab-icon-fallback" :size="13">
+                  <ChatDotRound />
+                </el-icon>
                 <el-icon v-if="tab.locked" :size="12" class="room-tab-lock">
                   <Lock />
                 </el-icon>
@@ -2556,13 +2596,17 @@ onMounted(() => {
                       <span v-if="compactSet.has(index)" class="msg-avatar-spacer">
                         <span class="msg-compact-time" :title="messageTime(message.msgTime)">{{ compactTime(message.msgTime) }}</span>
                       </span>
-                      <img
+                      <el-image
                         v-else-if="message.avatar"
                         class="msg-avatar"
-                        :src="avatarUrl(message.avatar)"
+                        :src="pocketAvatarUrl(message.avatar)"
                         :alt="message.nick"
+                        :preview-src-list="[pocketAvatarUrl(message.avatar)]"
+                        preview-teleported
+                        hide-on-click-modal
+                        fit="cover"
                         referrerpolicy="no-referrer"
-                      >
+                      />
                       <span v-else class="msg-avatar msg-avatar--fallback">{{ message.nick.slice(0, 1) }}</span>
                       <div class="msg-main">
                         <div v-if="!compactSet.has(index)" class="msg-meta">
@@ -2963,6 +3007,11 @@ onMounted(() => {
             </section>
 
             <aside class="rooms-aside detail-scroll">
+              <RoomChannelCard
+                v-if="selectedServerMeta || channelMetaLoading"
+                :server="selectedServerMeta"
+                :loading="channelMetaLoading && !selectedServerMeta"
+              />
               <RoomProfileCard
                 :user-id="selectedRoom.userId"
                 :nickname="selectedRoom.nickname"
@@ -3880,6 +3929,28 @@ onMounted(() => {
   }
 }
 
+.room-tab-icon,
+.room-tab-icon-fallback {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+}
+
+.room-tab-icon {
+  object-fit: cover;
+}
+
+.room-tab-icon-fallback {
+  color: var(--color-rooms);
+  opacity: 0.8;
+}
+
+.room-tab.is-active .room-tab-icon-fallback {
+  color: inherit;
+  opacity: 0.92;
+}
+
 /* 锁：这是「进去要暗号」的状态信息，非选中态用暖色提示；选中态跟白字站稳对比 */
 .room-tab-lock {
   flex: none;
@@ -4083,6 +4154,10 @@ onMounted(() => {
   border-radius: 50%;
   object-fit: cover;
   background: var(--el-fill-color-light);
+}
+
+.msg-avatar.el-image {
+  cursor: zoom-in;
 }
 
 .msg-avatar--fallback {

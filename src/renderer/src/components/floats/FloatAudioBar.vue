@@ -509,6 +509,8 @@ onUnmounted(() => {
 </template>
 
 <style scoped lang="scss">
+@use '../../assets/css/fluid' as *;
+
 /* 左下角浮动播放条：与底部 Dock 同层的中性卡片表层 */
 .float-audio {
   position: fixed;
@@ -1061,8 +1063,8 @@ onUnmounted(() => {
 }
 
 .bar-volume-slider {
-  --vol-track: 4px;
-  --vol-thumb: 12px;
+  --vol-track: #{fluid(5px, 6px)};
+  --vol-thumb: #{fluid(12px, 14px)};
   width: 100%;
   height: 100%;
   margin: 0;
@@ -1087,19 +1089,21 @@ onUnmounted(() => {
 
   &::-webkit-slider-thumb {
     -webkit-appearance: none;
+    box-sizing: border-box;
     width: var(--vol-thumb);
     height: var(--vol-thumb);
     margin-left: calc((var(--vol-track) - var(--vol-thumb)) / 2);
     border-radius: 50%;
-    border: 2px solid #fff;
-    background: var(--brand-primary);
-    box-shadow: var(--shadow-xs);
-    transition: transform 0.15s var(--ease-out);
+    /* 白心 + 品牌色描边：与 MiniControls 滑块同一套视觉语言 */
+    background: #fff;
+    border: #{fluid(2px, 2.5px)} solid var(--brand-secondary);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--brand-secondary) 45%, transparent);
+    transition: transform 0.14s ease;
   }
 
   &:hover::-webkit-slider-thumb,
   &:active::-webkit-slider-thumb {
-    transform: scale(1.1);
+    transform: scale(1.15);
   }
 }
 

@@ -40,7 +40,7 @@
  * 唯一例外是 token 失效（重新登录才能恢复），直接上抛让整页报错。
  */
 import type { PocketRoomFollowSource } from '@common/pocket-rooms'
-import type { PocketRoomBatch, PocketRoomChannel, PocketRoomGate, PocketRoomLastMessage, PocketRoomPermission, PocketRoomQChatStatus, PocketRoomQuestion, PocketRoomReplyTarget } from '@preload/ipc-contract'
+import type { PocketRoomBatch, PocketRoomChannel, PocketRoomGate, PocketRoomLastMessage, PocketRoomPermission, PocketRoomQChatStatus, PocketRoomQuestion, PocketRoomReplyTarget, PocketServerChannel, PocketServerDetail } from '@preload/ipc-contract'
 import type { LiveListItem } from '@renderer/services/api-types'
 import type { PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
 import type { RoomClosureVerdict } from '@renderer/utils/room-closure'
@@ -55,9 +55,11 @@ import { pocketAccountKey, pocketAuthState, refreshPocketAuthState } from '@rend
 import { latestUnreadTimeOf, unreadCountOf, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { debugLog } from '@renderer/utils/debug'
+import { pocketAvatarUrl } from '@renderer/utils/pocket-avatar'
 import { isPlaceholderText, liveShareTitle, normalizePocketRoomMessage, normalizePocketRoomPreview, normalizePocketRoomQChatMessage } from '@renderer/utils/pocket-room-message'
 import { pickClosureHints, resolveRoomClosure } from '@renderer/utils/room-closure'
 import { MESSAGE_POLL_MS, shouldSkipMessagePoll } from '@renderer/utils/room-message-poll'
+import { isRoomServerIconCacheFresh, parseRoomServerIconCache, ROOM_SERVER_ICON_CACHE_KEY, serializeRoomServerIconCache } from '@renderer/utils/room-server-icon-cache'
 import { isRoomClosed } from '@renderer/utils/room-status'
 import { isSmallRoomUnlocked, markSmallRoomUnlocked } from '@renderer/utils/small-room-unlock'
 import { useIntervalFn } from '@vueuse/core'
@@ -392,12 +394,17 @@ export function usePocketRooms() {
   /** userId → 已发现的小房间频道缓存（只缓存命中；失效时由 dropSmallChannel 删除） */
   const smallChannelCache = new Map<number, { serverId: string, channelId: string }>()
   /**
-   * 频道名表（tab 显示真实频道名）：连同所属 serverId 一起存，
-   * 读取时校验归属——否则切成员后旧 server 的表会顶出新名字。
+   * 频道与 server 元数据（tab 频道名/图标 + 右侧频道资料卡）：连同所属 serverId 一起存，
+   * 读取时校验归属——否则切成员后旧 server 的资料会顶到新房间上。
    */
-  const channelNames = ref<{ serverId: string, map: Map<string, string> }>({ serverId: '', map: new Map() })
-  /** serverId → 频道名表缓存（含空表：接口通了但没给名字，不重复打接口） */
-  const serverChannelNameCache = new Map<string, Map<string, string>>()
+  const channelMeta = ref<{ serverId: string, detail: PocketServerDetail | null, byId: Map<string, PocketServerChannel> }>({
+    serverId: '',
+    detail: null,
+    byId: new Map(),
+  })
+  const channelMetaLoading = ref(false)
+  /** serverId → 频道元数据缓存（含空频道表：接口通了但没给频道，不重复打接口） */
+  const serverChannelMetaCache = new Map<string, { detail: PocketServerDetail, byId: Map<string, PocketServerChannel> }>()
   /** 当前小房间的暗号问题（channelId → 问题缓存，含 null：room/info 未被拦，即无门禁） */
   const smallQuestion = ref<PocketRoomQuestion | null>(null)
   const smallQuestionLoading = ref(false)
@@ -479,17 +486,43 @@ export function usePocketRooms() {
   /** 大房间（选中成员主频道）的真实频道名；空串 = 未取到，由渲染层回退通用名 */
   const roomChannelName = computed(() => {
     const room = selectedRoom.value
-    if (!room || channelNames.value.serverId !== room.serverId)
+    if (!room || channelMeta.value.serverId !== room.serverId)
       return ''
-    return channelNames.value.map.get(room.channelId) ?? ''
+    return channelMeta.value.byId.get(room.channelId)?.channelName ?? ''
   })
 
   /** 小房间（暗号频道）的真实频道名；空串 = 未发现频道或未取到名称 */
   const smallChannelName = computed(() => {
     const small = smallChannel.value
-    if (!small || channelNames.value.serverId !== small.serverId)
+    if (!small || channelMeta.value.serverId !== small.serverId)
       return ''
-    return channelNames.value.map.get(small.channelId) ?? ''
+    return channelMeta.value.byId.get(small.channelId)?.channelName ?? ''
+  })
+
+  /** 大房间频道图标（channelCustom.channelIcon 优先，其次 GroupChannel.icon）；空串 = 用通用图标兜底 */
+  const roomChannelIcon = computed(() => {
+    const room = selectedRoom.value
+    if (!room || channelMeta.value.serverId !== room.serverId)
+      return ''
+    const channel = channelMeta.value.byId.get(room.channelId)
+    return channel?.channelCustom?.channelIcon || channel?.icon || ''
+  })
+
+  /** 小房间频道图标；空串 = 用通用图标 / 首字兜底 */
+  const smallChannelIcon = computed(() => {
+    const small = smallChannel.value
+    if (!small || channelMeta.value.serverId !== small.serverId)
+      return ''
+    const channel = channelMeta.value.byId.get(small.channelId)
+    return channel?.channelCustom?.channelIcon || channel?.icon || ''
+  })
+
+  /** 当前房间所属 server 的详情（频道资料卡用）：仅当缓存归属匹配时返回 */
+  const selectedServerMeta = computed<PocketServerDetail | null>(() => {
+    const room = selectedRoom.value
+    if (!room || channelMeta.value.serverId !== room.serverId)
+      return null
+    return channelMeta.value.detail
   })
 
   /** 口袋关注 ID；失败返回空数组并由调用方降级（不抛错） */
@@ -790,6 +823,105 @@ export function usePocketRooms() {
   /** 上次首灌时的账号指纹（含 accountId），换号 / 换 token 时同步清掉账号相关的门禁与房间缓存 */
   let lastAccountKey = ''
 
+  function applyRoomAvatar(userId: number, avatar: string): boolean {
+    if (!avatar)
+      return false
+    const room = rooms.value.find(item => item.userId === userId)
+    if (!room || room.avatar === avatar)
+      return false
+    room.avatar = avatar
+    return true
+  }
+
+  function readServerIconCache() {
+    try {
+      return parseRoomServerIconCache(globalThis.localStorage?.getItem(ROOM_SERVER_ICON_CACHE_KEY) ?? null)
+    }
+    catch {
+      return {}
+    }
+  }
+
+  function saveServerIconCache(cache: ReturnType<typeof readServerIconCache>): void {
+    try {
+      globalThis.localStorage?.setItem(ROOM_SERVER_ICON_CACHE_KEY, serializeRoomServerIconCache(cache))
+    }
+    catch {
+      // 缓存写不进去只退化为每次回源，不影响列表
+    }
+  }
+
+  /** server/detail 返回的 serverIcon 也记入同一份缓存索引，后续刷新可直接命中 */
+  function rememberServerIcon(serverId: string, detail: PocketServerDetail): void {
+    const avatar = detail.serverIcon || detail.serverDefaultIcon || ''
+    if (!avatar || !serverId)
+      return
+    const cache = readServerIconCache()
+    cache[serverId] = { avatar, at: Date.now() }
+    saveServerIconCache(cache)
+    applyRoomAvatarByServerId(serverId, pocketAvatarUrl(avatar))
+  }
+
+  /** 把按 serverId 取得的图标写进所有同 server 房间（含临时房间） */
+  function applyRoomAvatarByServerId(serverId: string, avatar: string): void {
+    if (!avatar)
+      return
+    for (const room of rooms.value) {
+      if (room.serverId === serverId && room.avatar !== avatar)
+        room.avatar = avatar
+    }
+  }
+
+  /**
+   * 后台补房间服务器图标：Android 左列显示的是 server/list 的 serverIcon（QChat 服务器图标），
+   * 不是成员资料头像。房间列表先渲染不等待；缓存里已有的旧图标立刻上屏，只有缺失 / 过期的
+   * serverId 才回源主进程。拿到新图标后就地改写条目并按需保存缓存。
+   * 失败静默，保留已有 / 成员 / 官方头像兜底。
+   */
+  async function refreshRoomAvatars(targetRooms: readonly PocketRoom[]): Promise<void> {
+    const candidates = targetRooms.filter(room => !!room.serverId)
+    if (!candidates.length)
+      return
+    const cache = readServerIconCache()
+    const now = Date.now()
+    const refreshIds = new Set<string>()
+    for (const room of candidates) {
+      const entry = cache[room.serverId]
+      if (!entry || !isRoomServerIconCacheFresh(entry, now))
+        refreshIds.add(room.serverId)
+      if (entry?.avatar) {
+        const avatar = pocketAvatarUrl(entry.avatar)
+        applyRoomAvatar(room.userId, avatar)
+      }
+    }
+    if (!refreshIds.size)
+      return
+    try {
+      const icons = await window.mainAPI.pocketGetRoomServerIcons([...refreshIds])
+      const rawByServer = new Map(icons.map(item => [item.serverId, item.avatar]))
+      const writeAt = Date.now()
+      const latestCache = readServerIconCache()
+      for (const serverId of refreshIds) {
+        const raw = rawByServer.get(serverId) ?? ''
+        // 请求期间别的入口（server/detail）写入了新鲜图标：不能用空回包覆盖
+        if (!raw && latestCache[serverId]?.avatar && isRoomServerIconCacheFresh(latestCache[serverId], writeAt))
+          continue
+        latestCache[serverId] = { avatar: raw, at: writeAt }
+        if (!raw)
+          continue
+        const avatar = pocketAvatarUrl(raw)
+        for (const room of rooms.value) {
+          if (room.serverId === serverId && room.avatar !== avatar)
+            room.avatar = avatar
+        }
+      }
+      saveServerIconCache(latestCache)
+    }
+    catch {
+      // 图标补全失败不影响列表；保留成员 / 官方头像兜底
+    }
+  }
+
   /** 清理与当前登录账号强绑定的缓存（登出 / 换号共用，避免门禁判定串号） */
   function clearAccountCaches(): void {
     essenceCache.clear()
@@ -801,6 +933,9 @@ export function usePocketRooms() {
     // 复核结论与账号的可见性有关（小房间门禁按账号算），换号一并清掉
     closureVerdicts.value = {}
     closureChecked.clear()
+    serverChannelMetaCache.clear()
+    channelMeta.value = { serverId: '', detail: null, byId: new Map() }
+    channelMetaLoading.value = false
   }
 
   /**
@@ -894,6 +1029,8 @@ export function usePocketRooms() {
       // 临时房间不在关注名单里，重建列表会把它的条目一起冲掉：这里重新并入。
       // 必须早于下面的选中复核 —— 用户正看着的可能就是它
       insertTemporaryRoom()
+      // 房间服务器图标后台补齐：不阻塞列表首帧，失败保留成员 / 官方头像
+      void refreshRoomAvatars(rooms.value)
       // 关闭线索复核：快照按 serverId 归属，可能来自同 server 的旧房间 / 小房间，
       // 要用当前频道的 room/info 确认（不阻塞首屏，回包后自行修正标记与预览）
       void verifyClosureHints()
@@ -918,6 +1055,13 @@ export function usePocketRooms() {
       }
       listSignature = usedSignature
       listLoadedAt = Date.now()
+      // 手动刷新：频道名 / 图标 / server 资料也强制重取一次，避免渲染层长期缓存盖住服务端变化
+      if (forceLive) {
+        serverChannelMetaCache.clear()
+        const serverId = selectedRoom.value?.serverId
+        if (serverId)
+          void ensureChannelMeta(serverId, true)
+      }
     }
     catch (error) {
       if (requestId === loadRequestId) {
@@ -1481,30 +1625,53 @@ export function usePocketRooms() {
   )
 
   /**
-   * 取当前 server 的频道名表（页签显示真实频道名）。
+   * 取当前 server 的频道与资料（页签显示真实频道名/图标，右侧频道资料卡显示 server 资料）。
    * 一次请求覆盖该 server 下全部频道（大房间与小房间同 server）；命中缓存不再打接口；
-   * 失败静默——页签回退通用名，不影响消息链路。
+   * 失败静默——页签回退通用名，频道资料卡不显示。
    */
-  async function ensureChannelNames(serverId: string): Promise<void> {
+  async function ensureChannelMeta(serverId: string, force = false): Promise<void> {
     if (!serverId)
       return
-    const cached = serverChannelNameCache.get(serverId)
+    const apply = (entry: { detail: PocketServerDetail, byId: Map<string, PocketServerChannel> }) => {
+      if (selectedRoom.value?.serverId !== serverId && smallChannel.value?.serverId !== serverId)
+        return
+      channelMeta.value = { serverId, ...entry }
+      channelMetaLoading.value = false
+    }
+    const cached = force ? undefined : serverChannelMetaCache.get(serverId)
     if (cached) {
-      channelNames.value = { serverId, map: cached }
+      if (selectedRoom.value?.serverId === serverId)
+        channelMetaLoading.value = false
+      apply(cached)
       return
     }
+    if (selectedRoom.value?.serverId === serverId)
+      channelMetaLoading.value = true
     try {
-      const list = await window.mainAPI.pocketGetServerChannels(serverId)
-      const map = new Map(
-        list.filter(item => item.channelName).map(item => [item.channelId, item.channelName]),
+      const detail = await window.mainAPI.pocketGetServerDetail(serverId, force)
+      const byId = new Map(
+        detail.channels.filter(item => item.channelId).map(item => [item.channelId, item]),
       )
-      serverChannelNameCache.set(serverId, map)
-      // 回包期间可能已切到别的成员，只认仍是当前房间的那个 server
-      if (selectedRoom.value?.serverId === serverId)
-        channelNames.value = { serverId, map }
+      const entry = { detail, byId }
+      serverChannelMetaCache.set(serverId, entry)
+      apply(entry)
+      rememberServerIcon(serverId, detail)
     }
     catch (error) {
-      debugLog('pocket-rooms', '频道名拉取失败（页签回退通用名）', error)
+      if (selectedRoom.value?.serverId === serverId)
+        channelMetaLoading.value = false
+      debugLog('pocket-rooms', '频道资料拉取失败（页签回退通用名）', error)
+    }
+  }
+
+  /** 删除渲染层 server 详情缓存（当前正在展示同一个 server 时一并清空，等下一次 ensureChannelMeta 补回） */
+  function invalidateChannelMeta(serverId: string): void {
+    if (!serverId)
+      return
+    serverChannelMetaCache.delete(serverId)
+    if (channelMeta.value.serverId === serverId) {
+      channelMeta.value = { serverId: '', detail: null, byId: new Map() }
+      channelMetaLoading.value = false
     }
   }
 
@@ -1527,6 +1694,15 @@ export function usePocketRooms() {
       try {
         // 一次往返：主进程查自己的记录，没有（或要求校正）就枚举该 server 的频道列表
         const channel = await window.mainAPI.pocketRefreshSmallChannel(userId, refresh)
+        // 强制枚举 / 频道变化后主进程的 server 详情可能已变，渲染层缓存必须作废
+        if (refresh || (cached && (channel?.channelId !== cached.channelId || channel?.serverId !== cached.serverId))) {
+          const serverId = channel?.serverId || cached?.serverId || ''
+          if (serverId) {
+            invalidateChannelMeta(serverId)
+            if (selectedRoom.value?.serverId === serverId)
+              void ensureChannelMeta(serverId)
+          }
+        }
         if (channel)
           smallChannelCache.set(userId, channel)
         if (selectedUserId.value === userId)
@@ -1547,10 +1723,11 @@ export function usePocketRooms() {
    * 返回房主换上的新频道（没有则 null）。旧频道被删后新频道通常已经在列表里，
    * 不必让用户等下一轮检测。
    */
-  async function refreshAfterDrop(userId: number, channelId: string): Promise<{ serverId: string, channelId: string } | null> {
+  async function refreshAfterDrop(userId: number, channelId: string, serverId: string): Promise<{ serverId: string, channelId: string } | null> {
     smallChannelCache.delete(userId)
     smallQuestionCache.delete(channelId)
     smallGateCache.delete(channelId)
+    invalidateChannelMeta(serverId)
     if (selectedUserId.value === userId) {
       smallChannel.value = null
       smallQuestion.value = null
@@ -1567,6 +1744,10 @@ export function usePocketRooms() {
     catch (error) {
       debugLog('pocket-rooms', '小房间重新发现失败（入口暂时隐藏）', error)
       return null
+    }
+    finally {
+      if (selectedRoom.value?.serverId === serverId)
+        void ensureChannelMeta(serverId)
     }
   }
 
@@ -1748,7 +1929,7 @@ export function usePocketRooms() {
         // 小房间在打开期间被房主更新：旧频道已删除。作废归属并立刻枚举该 server，
         // 找到新频道就直接切过去；没有小房间了才退回大房间，不把「频道不存在」当错误页留给用户。
         if (viewMode.value === 'small' && smallChannel.value?.channelId === channel.channelId && isChannelMissing(error)) {
-          const next = await refreshAfterDrop(userId, channel.channelId)
+          const next = await refreshAfterDrop(userId, channel.channelId, channel.serverId)
           if (requestId !== selectRequestId)
             return
           // 只在真的换到了新频道时自动切过去：同一频道重试只会再吃一次 404
@@ -1847,7 +2028,7 @@ export function usePocketRooms() {
     }
 
     // 频道名（页签显示真实名称）：与消息首屏并行，失败回退通用名
-    void ensureChannelNames(channel.serverId)
+    void ensureChannelMeta(channel.serverId)
 
     await openChannel(userId, channel)
   }
@@ -1989,6 +2170,9 @@ export function usePocketRooms() {
       temporary: true,
     }
     insertTemporaryRoom()
+    const temp = temporaryRoom.value
+    if (temp)
+      void refreshRoomAvatars([temp])
     await selectRoom(userId)
     return { ok: true }
   }
@@ -2242,6 +2426,10 @@ export function usePocketRooms() {
     smallChannel,
     roomChannelName,
     smallChannelName,
+    roomChannelIcon,
+    smallChannelIcon,
+    selectedServerMeta,
+    channelMetaLoading,
     smallRequiresAnswer,
     smallLocked,
     smallQuestion,

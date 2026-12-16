@@ -110,6 +110,8 @@ pub const CHANNELS: &[&str] = &[
     "pocketGetRoomChannel",
     "pocketGetRoomChannels",
     "pocketGetServerChannels",
+    "pocketGetServerDetail",
+    "pocketGetRoomServerIcons",
     "pocketGetRoomPermissions",
     "pocketGetRoomMessages",
     "pocketGetRoomEssenceMessages",
@@ -413,7 +415,13 @@ impl BridgeContext {
         }
         let changed = self
             .unread
-            .tick(&self.pocket, &followed, followed_loaded, &blocked)
+            .tick(
+                &self.pocket,
+                &self.room_cache,
+                &followed,
+                followed_loaded,
+                &blocked,
+            )
             .await?;
         // 小房间发现排在计数之后：它要读 channels 里已解析的大房间，也要把新频道纳入下一轮计数。
         // 失败只记日志——小房间拿不到不该影响大房间未读。
@@ -686,6 +694,8 @@ impl BridgeContext {
             | "pocketGetRoomChannel"
             | "pocketGetRoomChannels"
             | "pocketGetServerChannels"
+            | "pocketGetServerDetail"
+            | "pocketGetRoomServerIcons"
             | "pocketGetRoomPermissions"
             | "pocketGetRoomMessages"
             | "pocketGetRoomEssenceMessages"
@@ -971,6 +981,22 @@ mod tests {
         assert!(ctx.dispatch("pocketLogout", &[]).await.is_ok());
     }
 
+    #[tokio::test]
+    async fn room_server_detail_and_icons_work_without_login() {
+        let ctx = context();
+        let detail = ctx
+            .dispatch("pocketGetServerDetail", &[json!("s1")])
+            .await
+            .unwrap();
+        assert_eq!(detail["serverId"], json!("s1"));
+        assert_eq!(detail["channels"], json!([]));
+        let icons = ctx
+            .dispatch("pocketGetRoomServerIcons", &[json!(["s1", " "])])
+            .await
+            .unwrap();
+        assert_eq!(icons, json!([]));
+    }
+
     #[test]
     fn channel_list_covers_system_surface() {
         for channel in [
@@ -999,11 +1025,16 @@ mod tests {
             "floatWindowSetTopmost",
             "floatWindowSetTopmostPreference",
             "pocketGetAuthState",
+            "pocketGetServerChannels",
+            "pocketGetServerDetail",
+            "pocketGetRoomServerIcons",
             "pocketListAccounts",
             "pocketSwitchAccount",
             "pocketSwitchToGuest",
             "pocketRemoveAccount",
             "pocketSendSms",
+            "pocketGetServerDetail",
+            "pocketGetRoomServerIcons",
             "pocketLoginByCode",
             "pocketLoginByPassword",
             "pocketLoginByToken",
