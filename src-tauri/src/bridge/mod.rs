@@ -49,6 +49,7 @@ pub const CHANNELS: &[&str] = &[
     // 目录选择与直播本地转流
     "selectDirectory",
     "createLiveStream",
+    "createBilibiliLiveStream",
     "stopLiveStream",
     "preventSleep",
     "allowSleep",
@@ -71,6 +72,13 @@ pub const CHANNELS: &[&str] = &[
     "notifyLiveUnavailable",
     "danmakuStart",
     "danmakuStop",
+    // B 站登录 Cookie / 关注开播列表（主窗口设置与公演页）
+    "getBilibiliCookieStatus",
+    "openBilibiliCookieLogin",
+    "validateBilibiliCookie",
+    "saveBilibiliCookie",
+    "clearBilibiliCookie",
+    "getBilibiliFollowedLiveRooms",
     // 设置页：路径拼接 / 版本号
     // （自动更新已整块移除：设置页只留一个跳 GitHub Releases 的静态入口，不再有检查/下载通道）
     "pathJoin",
@@ -153,6 +161,7 @@ const FLOAT_WINDOW_CHANNELS: &[&str] = &[
     "floatWindowSetTopmost",
     // 播放会话与防休眠
     "createLiveStream",
+    "createBilibiliLiveStream",
     "stopLiveStream",
     "preventSleep",
     "allowSleep",
@@ -221,6 +230,8 @@ pub struct BridgeContext {
     bilibili: bilibili::BilibiliRoomCache,
     /// B 站出口客户端：不走 pocketapi 白名单（对照 Electron 的直连 fetch）。
     bilibili_http: reqwest::Client,
+    /// B 站 Cookie / 关注直播列表 / playurl 解析缓存（Cookie 只留本机）。
+    bilibili_live: crate::bilibili_live::BilibiliLive,
     /// 独立播放窗：载荷表 + 各窗的尺寸 / 置顶状态。
     floats: crate::float_window::FloatWindows,
     /// 聊天室弹幕会话：按 chatroomId 复用连接，窗口只是订阅者。
@@ -259,24 +270,39 @@ impl BridgeContext {
         #[cfg(not(debug_assertions))]
         let plain_vault = false;
 
-        let vault: Box<dyn pocket::TokenVault> = if plain_vault {
-            crate::app_log::log_line(
-                "[pocket] D48_PLAIN_VAULT=1：本次运行使用明文凭证（仅调试用）",
-            );
-            Box::new(pocket::PlainOnlyVault)
-        } else {
-            Box::new(pocket::KeyringVault)
-        };
-        Self::build(data_dir, vault)
+        let (vault, bilibili_vault): (Box<dyn pocket::TokenVault>, Box<dyn pocket::TokenVault>) =
+            if plain_vault {
+                crate::app_log::log_line(
+                    "[pocket] D48_PLAIN_VAULT=1：本次运行使用明文凭证（仅调试用）",
+                );
+                (
+                    Box::new(pocket::PlainOnlyVault),
+                    Box::new(pocket::PlainOnlyVault),
+                )
+            } else {
+                (
+                    Box::new(pocket::KeyringVault),
+                    Box::new(pocket::KeyringVault),
+                )
+            };
+        Self::build(data_dir, vault, bilibili_vault)
     }
 
     /// 不触发旧数据迁移的构造：单测与探针用，避免把本机真实 `database.json` 复制进临时目录。
     pub fn new_isolated(data_dir: &Path) -> Result<Self, String> {
         // 单测 / 探针不触碰真实系统钥匙串，凭证只活在本进程内存。
-        Self::build(data_dir, Box::new(pocket::MemoryVault::default()))
+        Self::build(
+            data_dir,
+            Box::new(pocket::MemoryVault::default()),
+            Box::new(pocket::MemoryVault::default()),
+        )
     }
 
-    fn build(data_dir: &Path, vault: Box<dyn pocket::TokenVault>) -> Result<Self, String> {
+    fn build(
+        data_dir: &Path,
+        vault: Box<dyn pocket::TokenVault>,
+        bilibili_vault: Box<dyn pocket::TokenVault>,
+    ) -> Result<Self, String> {
         let device_id = identity::load_or_create_device_id(data_dir);
         let http = net::new_client()?;
         let pocket = pocket::PocketAccount::load(
@@ -295,6 +321,7 @@ impl BridgeContext {
         );
         // 出口闸门被任务下载器共用，先落地再分发
         let gate = Arc::new(net::NetGate::new());
+        let bilibili_live = crate::bilibili_live::BilibiliLive::new(data_dir, bilibili_vault);
         Ok(Self {
             gate: gate.clone(),
             http,
@@ -308,6 +335,7 @@ impl BridgeContext {
             bilibili: bilibili::BilibiliRoomCache::new(),
             // B 站出口单独一份策略：它的 CDN 跳转不在 48 系白名单里（见 `net::new_bilibili_client`）
             bilibili_http: net::new_bilibili_client()?,
+            bilibili_live,
             floats: crate::float_window::FloatWindows::new(),
             danmaku: crate::danmaku::DanmakuSessions::new(),
             room_cache: crate::room::RoomCache::load(data_dir),
@@ -370,6 +398,11 @@ impl BridgeContext {
     /// B 站弹幕会话表（退出时清理）。
     pub fn bilibili_danmaku(&self) -> &crate::bilibili_danmaku::DanmakuSessions {
         &self.danmaku_sessions
+    }
+
+    /// B 站 Cookie / 关注直播 / playurl 服务。
+    pub fn bilibili_live(&self) -> &crate::bilibili_live::BilibiliLive {
+        &self.bilibili_live
     }
 
     /// 房间未读检测器（App 启动时挂轮询；测试 / 探针可直接读快照）。
@@ -729,8 +762,18 @@ impl BridgeContext {
             "downloadTaskStart" | "downloadTaskStop" | "downloadTaskList"
             | "downloadTaskRemove" | "recordTaskStart" | "recordTaskStop" | "recordTaskList"
             | "recordTaskRemove" => channels::tasks::dispatch(self, channel, args, caller).await,
-            // 播放器侧零散通道：下架中转 / B 站弹幕 / B 站房间信息
-            "notifyLiveUnavailable" | "danmakuStart" | "danmakuStop" | "bilibiliRoomInfos" => {
+            // 播放器侧零散通道：下架中转 / B 站弹幕 / B 站直播与 Cookie
+            "notifyLiveUnavailable"
+            | "danmakuStart"
+            | "danmakuStop"
+            | "bilibiliRoomInfos"
+            | "getBilibiliCookieStatus"
+            | "validateBilibiliCookie"
+            | "saveBilibiliCookie"
+            | "clearBilibiliCookie"
+            | "openBilibiliCookieLogin"
+            | "getBilibiliFollowedLiveRooms"
+            | "createBilibiliLiveStream" => {
                 channels::player::dispatch(self, channel, args, caller).await
             }
             // 设置页 / 账号 / 窗口壳

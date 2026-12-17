@@ -4,6 +4,7 @@
  * 本 store 不持有可变状态；页面 API（openLive / openPlayback）保持不变。
  * 直播播放走主进程内置 RTMP 拉流，无需前置环境校验。
  */
+import type { BilibiliFollowedRoom } from '@common/bilibili-rooms'
 import type { FloatPlayerKind, FloatPlayerPayload } from '@preload/ipc-contract'
 import { ElMessage } from 'element-plus'
 import EventBus from '@renderer/services/event-bus'
@@ -12,6 +13,22 @@ export function useFloatPlayersStore() {
   /** 打开直播播放窗；同一路直播已打开时由主进程聚焦复用 */
   function openLive(payload: FloatPlayerPayload) {
     openPlayer('live', payload)
+  }
+
+  /** 打开 B 站关注直播间播放窗：liveId 加前缀避免与 48 数字 liveId 冲突 */
+  function openBilibiliLive(room: BilibiliFollowedRoom) {
+    openLive({
+      liveId: `bili-${room.roomId}`,
+      nickname: room.uname,
+      title: room.title || room.uname,
+      startTime: Date.now(),
+      source: 'bilibili',
+      avatar: room.face,
+      cover: room.cover || room.face,
+      liveType: 1,
+      liveMode: 0,
+      bilibiliRoomId: room.roomId,
+    })
   }
 
   /** 打开回放播放窗；同一路回放已打开时由主进程聚焦复用 */
@@ -28,7 +45,7 @@ export function useFloatPlayersStore() {
     })
   }
 
-  return { openLive, openPlayback }
+  return { openLive, openPlayback, openBilibiliLive }
 }
 
 /**

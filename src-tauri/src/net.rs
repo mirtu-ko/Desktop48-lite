@@ -103,6 +103,18 @@ pub fn is_allowed_stream_url(url: &str) -> bool {
     })
 }
 
+/// B 站直播媒体 CDN 校验：仅放行 HTTPS 且 host 为 bilivideo.com 或其子域。
+/// CDN 节点由 playurl 接口动态下发，无法枚举；只用于 B 站直播流会话。
+pub fn is_allowed_bilibili_media_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|parsed| {
+        parsed.scheme() == "https"
+            && parsed.host_str().is_some_and(|host| {
+                let host = host.to_ascii_lowercase();
+                host == "bilivideo.com" || host.ends_with(".bilivideo.com")
+            })
+    })
+}
+
 fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
 }
@@ -237,6 +249,23 @@ pub fn new_bilibili_client() -> Result<reqwest::Client, String> {
         },
         "B 站 HTTP 客户端初始化失败",
     )
+}
+
+/// B 站直播 CDN 拉流客户端：不设整请求超时（FLV 是长连接），只在建连与单次读取上设限。
+/// 重定向同样只允许 https 的 bilivideo.com 域。
+pub fn new_bilibili_media_client() -> Result<reqwest::Client, String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if is_allowed_bilibili_media_url(attempt.url().as_str()) {
+                attempt.follow()
+            } else {
+                attempt.error(io::Error::other("B 站直播流重定向不在允许范围内"))
+            }
+        }))
+        .build()
+        .map_err(|err| format!("B 站直播流 HTTP 客户端初始化失败: {err}"))?;
+    Ok(client)
 }
 
 /// 云信 LBS 地址解析专用客户端（12s 超时，重定向仅限云信域名）。
@@ -704,6 +733,24 @@ mod tests {
         }
         // 业务直连只认 https
         assert!(!is_allowed_https_url("http://pocketapi.48.cn/a"));
+    }
+
+    #[test]
+    fn bilibili_media_allowlist_only_accepts_https_bilivideo() {
+        assert!(is_allowed_bilibili_media_url(
+            "https://cn-hbwh-cm-01-01.bilivideo.com/live/1.flv?expires=1"
+        ));
+        assert!(is_allowed_bilibili_media_url("https://bilivideo.com/a.flv"));
+        assert!(!is_allowed_bilibili_media_url(
+            "http://cn-hbwh-cm-01-01.bilivideo.com/a.flv"
+        ));
+        assert!(!is_allowed_bilibili_media_url(
+            "https://bilivideo.com.evil.com/a.flv"
+        ));
+        assert!(!is_allowed_bilibili_media_url(
+            "https://evil.example.com/a.flv"
+        ));
+        assert!(!is_allowed_bilibili_media_url("file:///tmp/a.flv"));
     }
 
     #[test]

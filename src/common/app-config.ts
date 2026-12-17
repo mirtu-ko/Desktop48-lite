@@ -4,7 +4,7 @@
  */
 
 /** 配置的合法键（固定集合，IPC 侧以运行时校验防渲染端乱传） */
-export type ConfigKey = 'downloadDirectory' | 'danmakuPlacement' | 'floatTopmost' | 'messageFontSize'
+export type ConfigKey = 'downloadDirectory' | 'danmakuPlacement' | 'floatTopmost' | 'messageFontSize' | 'showLiveSource'
 
 /** 弹幕摆放：video = 画面内；left = 移到左侧黑边（黑边不够宽会自动回落 video） */
 export type DanmakuPlacement = 'video' | 'left'
@@ -14,6 +14,9 @@ export type FloatTopmost = 'always' | 'playing' | 'never'
 
 /** 房间消息字号档位：compact = 紧凑；normal = 标准；large = 大 */
 export type MessageFontSize = 'compact' | 'normal' | 'large'
+
+/** 公演直播源：pocket = 48 官方流（默认）；bilibili = 优先 B 站官方直播间并回落 48 源 */
+export type ShowLiveSource = 'pocket' | 'bilibili'
 
 /** 三档的像素值与中文名：正文 --msg-font 取 px，其余刻度在 app.scss 里按档位派生 */
 export const MESSAGE_FONT_TIERS: ReadonlyArray<{ value: MessageFontSize, label: string, px: number }> = [
@@ -37,6 +40,7 @@ export const CONFIG_ENUMS: Partial<Record<ConfigKey, readonly string[]>> = {
   danmakuPlacement: ['video', 'left'],
   floatTopmost: ['always', 'playing', 'never'],
   messageFontSize: ['compact', 'normal', 'large'],
+  showLiveSource: ['pocket', 'bilibili'],
 }
 
 /** 配置生效值类型：init() 补齐默认值后读取不会缺键 */
@@ -52,4 +56,6 @@ export const CONFIG_DEFAULTS: AppConfig = {
   floatTopmost: 'playing',
   /** 房间消息字号：默认标准档，保持重构前 13px 观感 */
   messageFontSize: 'normal',
+  /** 公演直播源：默认沿用 48 官方流 */
+  showLiveSource: 'pocket',
 }

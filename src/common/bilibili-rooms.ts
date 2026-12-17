@@ -31,3 +31,58 @@ export interface BilibiliRoomInfo {
   /** 0=未开播 1=开播 2=轮播 */
   liveStatus: number
 }
+
+/** B 站直播画质档位（qn 来自 getRoomPlayInfo 的 current_qn / accept_qn） */
+export interface BilibiliLiveQuality {
+  qn: number
+  label: string
+}
+
+/** 常见 qn 的兜底中文名；接口返回 g_qn_desc 时优先用接口描述 */
+export const BILIBILI_QN_LABELS: Record<number, string> = {
+  30000: '杜比',
+  20000: '4K',
+  10000: '原画',
+  401: '蓝光·杜比',
+  400: '蓝光',
+  250: '超清',
+  150: '高清',
+  80: '流畅',
+}
+
+export function formatBilibiliQnLabel(qn: number): string {
+  return BILIBILI_QN_LABELS[qn] ?? `画质 ${qn}`
+}
+
+/** B 站「关注的直播」列表卡片 DTO（主进程解析后返回，不含 Cookie 等敏感信息） */
+export interface BilibiliFollowedRoom {
+  roomId: number
+  title: string
+  /** 主播昵称 */
+  uname: string
+  /** 主播头像（https） */
+  face: string
+  /** 直播封面（https，缺失时回退头像） */
+  cover: string
+  /** 1=开播（列表只保留开播房间） */
+  liveStatus: number
+  online: number
+  areaName: string
+}
+
+/** B 站直播会话主进程错误码（跨进程返回给渲染层做分类重试/风控倒计时） */
+export type BilibiliLiveErrorCode
+  = | 'invalid_request'
+    | 'not_live'
+    | 'not_found'
+    | 'api_risk'
+    | 'no_stream'
+    | 'network'
+    | 'invalid_media_host'
+
+/** B 站直播会话业务错误；api_risk 时 retryAt 为冷却截止的毫秒时间戳 */
+export interface BilibiliLiveErrorInfo {
+  code: BilibiliLiveErrorCode
+  message: string
+  retryAt?: number
+}

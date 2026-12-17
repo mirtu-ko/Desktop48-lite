@@ -49,6 +49,26 @@ const MAX_STREAMS_PER_SESSION: usize = 3;
 pub struct LiveStreamSession {
     pub url: String,
     pub live_id: String,
+    /// B 站流实际画质（服务端可能降级）；48 源不返回该字段
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qn: Option<u32>,
+    /// B 站当前可选画质档位（按 qn 降序）；48 源不返回该字段
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qualities: Option<Vec<crate::bilibili_live::BilibiliLiveQuality>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    Rtmp,
+    BilibiliFlv,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StreamExtras {
+    qn: Option<u32>,
+    qualities: Option<Vec<crate::bilibili_live::BilibiliLiveQuality>>,
+    candidates: Vec<String>,
+    referer: String,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +76,9 @@ struct Session {
     input_url: String,
     /// 每次 `create_session` 重新生成；旧 token 立即失效（含在途连接的重连）。
     token: String,
+    kind: StreamKind,
+    candidates: Vec<String>,
+    referer: String,
 }
 
 type ActiveEntry = (u64, watch::Sender<bool>);
@@ -222,16 +245,84 @@ impl MediaServer {
         live_id: &str,
         input_url: &str,
     ) -> Result<LiveStreamSession, String> {
-        if !self.is_available() {
-            return Err("本地流媒体服务尚未启动，无法播放直播".to_string());
-        }
         if !net::is_allowed_stream_url(input_url) {
             return Err(format!("直播流地址不在允许范围内: {input_url}"));
         }
         if !crate::rtmp::is_rtmp_url(input_url) {
             return Err(format!("仅支持 RTMP 直播流: {input_url}"));
         }
+        self.register_session(
+            live_id,
+            input_url,
+            StreamKind::Rtmp,
+            StreamExtras::default(),
+        )
+    }
 
+    /// 登记 B 站直播会话：上游是 HTTP-FLV（bilivideo.com CDN），本机服务器原样转发 FLV 字节。
+    /// 所有候选域名都要通过白名单；Cookie 只用于主进程 API 解析，不进 CDN 请求与渲染层。
+    pub fn create_bilibili_session(
+        &self,
+        live_id: &str,
+        stream: &crate::bilibili_live::BilibiliLiveStream,
+    ) -> Result<LiveStreamSession, String> {
+        if live_id.is_empty() {
+            return Err("无效的直播标识".to_string());
+        }
+        let raw_candidates = if stream.candidates.is_empty() {
+            vec![stream.url.clone()]
+        } else {
+            stream.candidates.clone()
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        for candidate in raw_candidates {
+            if candidate.is_empty() || candidates.contains(&candidate) {
+                continue;
+            }
+            if !net::is_allowed_bilibili_media_url(&candidate) {
+                return Err("B 站直播流地址不在允许范围内".to_string());
+            }
+            candidates.push(candidate);
+        }
+        let Some(input_url) = candidates.first().cloned() else {
+            return Err("未获取到 B 站直播流地址（可能尚未开播或需要登录 Cookie）".to_string());
+        };
+        let referer = if stream.referer.is_empty() {
+            "https://live.bilibili.com/".to_string()
+        } else {
+            stream.referer.clone()
+        };
+        let qualities = if stream.qualities.is_empty() {
+            vec![crate::bilibili_live::BilibiliLiveQuality {
+                qn: stream.qn,
+                label: crate::bilibili_live::format_bilibili_qn_label(stream.qn),
+            }]
+        } else {
+            stream.qualities.clone()
+        };
+        self.register_session(
+            live_id,
+            &input_url,
+            StreamKind::BilibiliFlv,
+            StreamExtras {
+                qn: Some(stream.qn),
+                qualities: Some(qualities),
+                candidates,
+                referer,
+            },
+        )
+    }
+
+    fn register_session(
+        &self,
+        live_id: &str,
+        input_url: &str,
+        kind: StreamKind,
+        extras: StreamExtras,
+    ) -> Result<LiveStreamSession, String> {
+        if !self.is_available() {
+            return Err("本地流媒体服务尚未启动，无法播放直播".to_string());
+        }
         let safe_id = safe_live_id(live_id);
         let token = new_session_token();
         let mut sessions = self
@@ -240,7 +331,12 @@ impl MediaServer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let changed = match sessions.get(&safe_id) {
-            Some(session) => session.input_url != input_url,
+            Some(session) => {
+                session.input_url != input_url
+                    || session.kind != kind
+                    || session.candidates != extras.candidates
+                    || session.referer != extras.referer
+            }
             None => true,
         };
         if changed {
@@ -257,6 +353,9 @@ impl MediaServer {
             Session {
                 input_url: input_url.to_string(),
                 token: token.clone(),
+                kind,
+                candidates: extras.candidates,
+                referer: extras.referer,
             },
         );
         drop(sessions);
@@ -267,6 +366,8 @@ impl MediaServer {
                 self.port()
             ),
             live_id: live_id.to_string(),
+            qn: extras.qn,
+            qualities: extras.qualities,
         })
     }
 
@@ -509,14 +610,7 @@ async fn live_flv(
     };
     let (tx, mut rx) = mpsc::channel::<Result<crate::rtmp::client::Chunk, std::io::Error>>(16);
 
-    if let Err(err) = spawn_native(
-        &inner,
-        live_id,
-        &session.input_url,
-        cancel_rx,
-        tx,
-        active_id,
-    ) {
+    if let Err(err) = spawn_native(&inner, live_id, &session, cancel_rx, tx, active_id) {
         inner.unregister_active(live_id, active_id);
         let _ = cancel_tx.send(true);
         eprintln!("[media] 启动拉流失败 ({live_id}): {err}");
@@ -586,26 +680,134 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// 内置 RTMP 拉流：把 audio/video 消息补上 FLV tag 头推进响应通道。
+/// 内置 RTMP 拉流：把 audio/video 消息补上 FLV tag 头推进响应通道；B 站源直接转发 HTTP-FLV 字节。
 fn spawn_native(
     inner: &Arc<Inner>,
     live_id: &str,
-    input_url: &str,
+    session: &Session,
     cancel: watch::Receiver<bool>,
     tx: mpsc::Sender<Result<crate::rtmp::client::Chunk, std::io::Error>>,
     active_id: u64,
 ) -> Result<(), String> {
-    let target = crate::rtmp::parse(input_url)?;
     let inner = inner.clone();
     let live_id = live_id.to_string();
-    tokio::spawn(async move {
-        match crate::rtmp::client::play(&target, STREAM_IDLE_TIMEOUT, cancel, tx).await {
-            Ok(()) => eprintln!("[media] {live_id} 内置 RTMP 拉流结束"),
-            Err(err) => eprintln!("[media] {live_id} 内置 RTMP 拉流失败: {err}"),
+    let input_url = session.input_url.clone();
+    let kind = session.kind;
+    let candidates = session.candidates.clone();
+    let referer = session.referer.clone();
+    match kind {
+        StreamKind::Rtmp => {
+            let target = crate::rtmp::parse(&input_url)?;
+            tokio::spawn(async move {
+                match crate::rtmp::client::play(&target, STREAM_IDLE_TIMEOUT, cancel, tx).await {
+                    Ok(()) => eprintln!("[media] {live_id} 内置 RTMP 拉流结束"),
+                    Err(err) => eprintln!("[media] {live_id} 内置 RTMP 拉流失败: {err}"),
+                }
+                inner.unregister_active(&live_id, active_id);
+            });
         }
-        inner.unregister_active(&live_id, active_id);
-    });
+        StreamKind::BilibiliFlv => {
+            if candidates.is_empty() {
+                return Err("未获取到 B 站直播流地址（可能尚未开播或需要登录 Cookie）".to_string());
+            }
+            let client = net::new_bilibili_media_client()?;
+            tokio::spawn(async move {
+                match play_bilibili_flv(&client, &candidates, &referer, cancel, tx).await {
+                    Ok(()) => eprintln!("[media] {live_id} B 站 HTTP-FLV 拉流结束"),
+                    Err(err) => eprintln!("[media] {live_id} B 站 HTTP-FLV 拉流失败: {err}"),
+                }
+                inner.unregister_active(&live_id, active_id);
+            });
+        }
+    }
     Ok(())
+}
+
+/// 转发 B 站 CDN 的 HTTP-FLV 字节。只带 UA / Referer，不带任何 Cookie；
+/// 尚未输出任何字节就失败的候选会按序切换下一个（与 FFmpeg 候选切换语义一致）。
+async fn play_bilibili_flv(
+    client: &reqwest::Client,
+    candidates: &[String],
+    referer: &str,
+    mut cancel: watch::Receiver<bool>,
+    tx: mpsc::Sender<Result<crate::rtmp::client::Chunk, std::io::Error>>,
+) -> Result<(), String> {
+    const BILIBILI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+        AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    if candidates.is_empty() {
+        return Err("未获取到 B 站直播流地址（可能尚未开播或需要登录 Cookie）".to_string());
+    }
+    let mut last_error = String::from("B 站直播流未产出数据");
+    for url in candidates {
+        if *cancel.borrow() {
+            return Ok(());
+        }
+        let request = client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, BILIBILI_USER_AGENT)
+            .header(reqwest::header::REFERER, referer);
+        let response = tokio::select! {
+            _ = cancel.changed() => return Ok(()),
+            result = tokio::time::timeout(Duration::from_secs(10), request.send()) => {
+                match result {
+                    Err(_) => {
+                        last_error = "请求 B 站直播流超时".to_string();
+                        continue;
+                    }
+                    Ok(Err(err)) => {
+                        last_error = format!("请求 B 站直播流失败: {err}");
+                        continue;
+                    }
+                    Ok(Ok(response)) => response,
+                }
+            }
+        };
+        if !response.status().is_success() {
+            last_error = format!("B 站直播流返回 HTTP {}", response.status().as_u16());
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let mut stream = response.bytes_stream();
+        let mut has_output = false;
+        let attempt_error = loop {
+            let item = tokio::select! {
+                _ = cancel.changed() => return Ok(()),
+                item = tokio::time::timeout(
+                    STREAM_IDLE_TIMEOUT,
+                    futures_util::StreamExt::next(&mut stream),
+                ) => item,
+            };
+            match item {
+                Err(_) => break "读取 B 站直播流超时".to_string(),
+                Ok(None) => {
+                    if has_output {
+                        return Ok(());
+                    }
+                    break "B 站直播流未产出数据即结束".to_string();
+                }
+                Ok(Some(Err(err))) => break format!("读取 B 站直播流失败: {err}"),
+                Ok(Some(Ok(bytes))) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    has_output = true;
+                    let chunk = crate::rtmp::client::Chunk {
+                        bytes,
+                        elapsed_ms: started.elapsed().as_millis() as u32,
+                    };
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        if has_output {
+            return Err(attempt_error);
+        }
+        last_error = attempt_error;
+    }
+    Err(last_error)
 }
 
 #[cfg(test)]
@@ -846,6 +1048,71 @@ mod tests {
         }
         assert!(!inner.has_capacity("x"), "达到上限后应拒绝新拉流");
         assert!(inner.has_capacity("y"), "上限按会话独立计算");
+    }
+
+    #[test]
+    fn bilibili_session_validates_candidates_and_exposes_qualities() {
+        let media = MediaServer::new();
+        media.start().unwrap();
+        let stream = crate::bilibili_live::BilibiliLiveStream {
+            url: "https://fast.bilivideo.com/live/stream.flv?qn=250".to_string(),
+            candidates: vec![
+                "https://fast.bilivideo.com/live/stream.flv?qn=250".to_string(),
+                "https://backup.bilivideo.com/live/stream.flv?qn=250".to_string(),
+            ],
+            room_id: 5050,
+            title: "测试直播".to_string(),
+            qn: 250,
+            qualities: vec![
+                crate::bilibili_live::BilibiliLiveQuality {
+                    qn: 10000,
+                    label: "原画".to_string(),
+                },
+                crate::bilibili_live::BilibiliLiveQuality {
+                    qn: 250,
+                    label: "超清".to_string(),
+                },
+            ],
+            referer: "https://live.bilibili.com/5050".to_string(),
+        };
+        let session = media.create_bilibili_session("bili-1", &stream).unwrap();
+        assert_eq!(session.qn, Some(250));
+        assert_eq!(session.qualities, Some(stream.qualities.clone()));
+        {
+            let sessions = media.inner.sessions.lock().unwrap();
+            let stored = sessions.get("bili-1").unwrap();
+            assert_eq!(stored.candidates, stream.candidates);
+            assert_eq!(stored.referer, "https://live.bilibili.com/5050");
+        }
+
+        let mut bad = stream.clone();
+        bad.candidates
+            .push("https://evil.example.com/live/stream.flv".to_string());
+        assert!(media.create_bilibili_session("bili-2", &bad).is_err());
+
+        let legacy = crate::bilibili_live::BilibiliLiveStream {
+            url: "https://cn-hbwh-cm-01-01.bilivideo.com/live/stream.flv?qn=250".to_string(),
+            candidates: vec![],
+            room_id: 5050,
+            title: "测试直播".to_string(),
+            qn: 250,
+            qualities: vec![],
+            referer: String::new(),
+        };
+        let session = media.create_bilibili_session("bili-3", &legacy).unwrap();
+        assert_eq!(
+            session.qualities,
+            Some(vec![crate::bilibili_live::BilibiliLiveQuality {
+                qn: 250,
+                label: "超清".to_string(),
+            }])
+        );
+        {
+            let sessions = media.inner.sessions.lock().unwrap();
+            let stored = sessions.get("bili-3").unwrap();
+            assert_eq!(stored.referer, "https://live.bilibili.com/");
+        }
+        media.cleanup();
     }
 
     #[test]

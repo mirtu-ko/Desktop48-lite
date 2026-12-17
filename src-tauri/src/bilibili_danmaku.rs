@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -25,6 +26,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::app_log::log_line;
+use crate::bilibili_live::BilibiliLive;
 
 const ROOM_INFO_URL: &str = "https://api.live.bilibili.com/room/v1/Room/get_info";
 const WBI_NAV_URL: &str = "https://api.bilibili.com/x/web-interface/nav";
@@ -56,6 +58,10 @@ const OP_AUTH: u32 = 7;
 const OP_AUTH_REPLY: u32 = 8;
 /// 鉴权被服务端明确拒绝（token 失效）：先换 token 重来，连续失败再放弃。
 const AUTH_FAILED: &str = "弹幕鉴权失败";
+/// 会话内信号：Cookie 变更后旧连接必须立刻退出重握手
+const AUTH_CHANGED: &str = "弹幕认证凭据已变更";
+/// 服务端提示当前连接被当作匿名（登录态被降级）
+const LOGIN_NOTICE: &str = "LOG_IN_NOTICE";
 /// 连续鉴权失败上限：换过 token 仍被拒说明不是 token 的问题，再退避也没用。
 const AUTH_FAIL_LIMIT: u32 = 3;
 const HEARTBEAT_BODY: &str = "[object Object]";
@@ -70,6 +76,9 @@ const BROTLI_PROTOVER: u16 = 3;
 pub struct LiveDanmaku {
     pub text: String,
     pub username: String,
+    /// 发送者 uid；匿名连接或服务端掩码时缺省
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub emots: Option<BTreeMap<String, DanmakuEmote>>,
 }
@@ -105,10 +114,11 @@ pub fn pack_packet(body: &str, op: u32) -> Vec<u8> {
     out
 }
 
-/// 鉴权包正文。`uid` 恒为 0（未登录）；`buvid` 必须非空，留空会被降级到稀疏通道。
-pub fn build_auth_body(room_id: u64, token: &str, buvid: &str) -> String {
+/// 鉴权包正文。匿名连接 `uid=0`；Cookie 认证连接 `uid` 必须是 getDanmuInfo 所用账号的 mid，
+/// 否则会被服务端强制断开。`buvid` 必须非空，留空会被降级到稀疏通道。
+pub fn build_auth_body(room_id: u64, token: &str, buvid: &str, uid: u64) -> String {
     serde_json::json!({
-        "uid": 0,
+        "uid": uid,
         "roomid": room_id,
         "protover": PROTOVER,
         "buvid": buvid,
@@ -228,18 +238,25 @@ fn extract_one(item: &serde_json::Value) -> Option<LiveDanmaku> {
     if text.is_empty() {
         return None;
     }
-    // info[2] = [uid, 用户名, ...]
-    let username = info
-        .get(2)
-        .and_then(|sender| sender.as_array())
+    // info[2] = [uid, 用户名, ...]；匿名连接 uid 常为 0，登录态才有真实用户 id
+    let sender = info.get(2).and_then(|sender| sender.as_array());
+    let username = sender
         .and_then(|sender| sender.get(1))
         .and_then(|name| name.as_str())
         .unwrap_or_default()
         .to_string();
+    let user_id = sender
+        .and_then(|sender| sender.first())
+        .and_then(|uid| {
+            uid.as_u64()
+                .or_else(|| uid.as_f64().filter(|id| *id > 0.0).map(|id| id as u64))
+        })
+        .filter(|uid| *uid > 0);
     let emots = extract_emotes(info.first(), &text);
     Some(LiveDanmaku {
         text,
         username,
+        user_id,
         emots,
     })
 }
@@ -499,6 +516,14 @@ struct SessionState {
     real_room_id: u64,
     token: String,
     hosts: Vec<(String, u16)>,
+    /// WS 认证包里的 uid：0=匿名；登录态为 nav.data.mid
+    uid: u64,
+    /// 当前 token 是否按登录态申请（用于识别 LOG_IN_NOTICE 降级）
+    authenticated: bool,
+    /// 收到 LOG_IN_NOTICE 降级后，本会话不再尝试 Cookie 认证，直到 Cookie 变更
+    auth_disabled: bool,
+    /// 当前握手使用的 buvid，与认证包及 Cookie 中的 buvid3 对齐
+    buvid: String,
 }
 
 /// 单房间弹幕会话：一条 WSS 连接 + 订阅者广播。
@@ -515,7 +540,11 @@ pub struct DanmakuSession {
 
 impl DanmakuSession {
     /// 起会话：握手 + 建连 + 后台读帧。`Err` = 握手失败（房间号 / WBI 被拒）。
-    pub async fn start(room_id: u64, http: reqwest::Client) -> Result<Arc<Self>, String> {
+    pub async fn start(
+        room_id: u64,
+        http: reqwest::Client,
+        live: BilibiliLive,
+    ) -> Result<Arc<Self>, String> {
         let (batches, _) = broadcast::channel(64);
         let (closed, _) = watch::channel(false);
         let session = Arc::new(Self {
@@ -526,17 +555,30 @@ impl DanmakuSession {
             auth_failed: AtomicU32::new(0),
         });
 
-        let state = handshake(&http, room_id).await?;
+        // 首次握手在途时 Cookie 变更：旧身份结果作废，按新凭据重新握手
+        let (state, initial_auth_epoch) = loop {
+            let epoch = live.auth_epoch();
+            let state = handshake(&http, room_id, &live, false).await?;
+            if epoch == live.auth_epoch() {
+                break (state, epoch);
+            }
+        };
         log_line(&format!(
-            "[danmaku] 房间 {room_id} 握手完成：realRoomId={} servers={}",
+            "[danmaku] 房间 {room_id} 握手完成：realRoomId={} servers={} {}",
             state.real_room_id,
-            state.hosts.len()
+            state.hosts.len(),
+            if state.authenticated {
+                "Cookie 认证"
+            } else {
+                "匿名"
+            }
         ));
 
         let session_for_loop = session.clone();
-        let buvid = resolve_buvid(&http).await;
         tokio::spawn(async move {
-            session_for_loop.run_loop(http, state, buvid).await;
+            session_for_loop
+                .run_loop(http, state, live, initial_auth_epoch)
+                .await;
         });
         Ok(session)
     }
@@ -571,12 +613,73 @@ impl DanmakuSession {
         self: Arc<Self>,
         http: reqwest::Client,
         mut state: SessionState,
-        buvid: String,
+        live: BilibiliLive,
+        initial_auth_epoch: u64,
     ) {
+        let mut auth_watch = live.subscribe_auth_epoch();
+        let mut auth_epoch_seen = initial_auth_epoch;
+        let mut needs_reinit = false;
+        let mut first_loop = true;
+
         loop {
             if self.is_closed() {
                 return;
             }
+            let attempt = self.reconnect_attempt.load(Ordering::Relaxed) as u32;
+            if auth_epoch_seen != live.auth_epoch() {
+                // Cookie 变更了：清掉匿名降级标记，允许新 Cookie 重新认证
+                state.auth_disabled = false;
+                state.authenticated = false;
+                state.uid = 0;
+                needs_reinit = true;
+                auth_epoch_seen = live.auth_epoch();
+            }
+            let should_reinit =
+                needs_reinit || (!first_loop && attempt.is_multiple_of(REINIT_AFTER_ATTEMPTS));
+            first_loop = false;
+            if should_reinit {
+                let epoch = live.auth_epoch();
+                match handshake(&http, self.room_id, &live, state.auth_disabled).await {
+                    Ok(next) => {
+                        // 握手期间 Cookie 又变了：旧身份结果作废，立刻重来
+                        if epoch != live.auth_epoch() {
+                            needs_reinit = true;
+                            continue;
+                        }
+                        state = next;
+                        auth_epoch_seen = epoch;
+                        needs_reinit = false;
+                    }
+                    Err(err) => {
+                        log_line(&format!(
+                            "[danmaku] 房间 {} 重新握手失败: {err}",
+                            self.room_id
+                        ));
+                        needs_reinit = true;
+                        self.reconnect_attempt.fetch_add(1, Ordering::Relaxed);
+                        let attempt = self.reconnect_attempt.load(Ordering::Relaxed) as u32;
+                        let delay =
+                            (RECONNECT_BASE_MS * 2u64.pow(attempt.min(5))).min(RECONNECT_MAX_MS);
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                            _ = self.wait_closed() => return,
+                            result = auth_watch.changed() => {
+                                if result.is_err() {
+                                    return;
+                                }
+                                state.auth_disabled = false;
+                                state.authenticated = false;
+                                state.uid = 0;
+                                needs_reinit = true;
+                                auth_epoch_seen = live.auth_epoch();
+                                self.reconnect_attempt.store(0, Ordering::Relaxed);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
             let attempt = self.reconnect_attempt.load(Ordering::Relaxed) as u32;
             // 服务器列表按序轮换，重连一次换一台，避免持续撞同一台故障机
             let host = match state.hosts.get(attempt as usize % state.hosts.len().max(1)) {
@@ -584,7 +687,7 @@ impl DanmakuSession {
                 None => return,
             };
             let url = format!("wss://{}:{}/sub", host.0, host.1);
-            match self.connect_once(&url, &state, &buvid).await {
+            match self.connect_once(&url, &state, &mut auth_watch).await {
                 Ok(()) => {
                     // 正常关闭（本端主动 close）：直接退出
                     if self.is_closed() {
@@ -592,6 +695,31 @@ impl DanmakuSession {
                     }
                     // 连上并跑到了收尾，说明这份 token 是通的
                     self.auth_failed.store(0, Ordering::Relaxed);
+                }
+                Err(err) if err == AUTH_CHANGED => {
+                    // Cookie 变更：保留订阅，按新凭据重新握手
+                    state.auth_disabled = false;
+                    state.authenticated = false;
+                    state.uid = 0;
+                    needs_reinit = true;
+                    auth_epoch_seen = live.auth_epoch();
+                    self.reconnect_attempt.store(0, Ordering::Relaxed);
+                    continue;
+                }
+                Err(err) if err == LOGIN_NOTICE => {
+                    // 登录态被服务端降级：本连接只尝试一次 Cookie 认证，之后回落匿名
+                    self.reconnect_attempt.store(0, Ordering::Relaxed);
+                    if state.authenticated {
+                        log_line(&format!(
+                            "[danmaku] 房间 {} 登录态被降级，回落匿名重连",
+                            self.room_id
+                        ));
+                    }
+                    state.authenticated = false;
+                    state.uid = 0;
+                    state.auth_disabled = true;
+                    needs_reinit = true;
+                    continue;
                 }
                 Err(err) => {
                     log_line(&format!("[danmaku] 房间 {} 连接失败: {err}", self.room_id));
@@ -609,13 +737,9 @@ impl DanmakuSession {
                             return;
                         }
                         // 同一份废 token 重连几次都是同样的结果：先换一份再试
-                        match handshake(&http, self.room_id).await {
-                            Ok(next) => state = next,
-                            Err(err) => log_line(&format!(
-                                "[danmaku] 房间 {} 重新握手失败: {err}",
-                                self.room_id
-                            )),
-                        }
+                        needs_reinit = true;
+                        self.reconnect_attempt.store(0, Ordering::Relaxed);
+                        continue;
                     }
                 }
             }
@@ -624,23 +748,22 @@ impl DanmakuSession {
             }
             self.reconnect_attempt.fetch_add(1, Ordering::Relaxed);
             let attempt = self.reconnect_attempt.load(Ordering::Relaxed) as u32;
-            // 连续失败到阈值就重新握手（token / 服务器列表可能已失效）
-            if attempt.is_multiple_of(REINIT_AFTER_ATTEMPTS) {
-                match handshake(&http, self.room_id).await {
-                    Ok(next) => state = next,
-                    Err(err) => {
-                        log_line(&format!(
-                            "[danmaku] 房间 {} 重新握手失败: {err}",
-                            self.room_id
-                        ));
-                    }
-                }
-            }
             let delay = (RECONNECT_BASE_MS * 2u64.pow(attempt.min(5))).min(RECONNECT_MAX_MS);
-            // 退避期间关会话也要立刻退出：最长 30s 的 sleep 不能拿来拖住会话回收
+            // 退避期间关会话 / Cookie 变更也要立刻唤醒：最长 30s 的 sleep 不能拖住
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
                 _ = self.wait_closed() => return,
+                result = auth_watch.changed() => {
+                    if result.is_err() {
+                        return;
+                    }
+                    state.auth_disabled = false;
+                    state.authenticated = false;
+                    state.uid = 0;
+                    needs_reinit = true;
+                    auth_epoch_seen = live.auth_epoch();
+                    self.reconnect_attempt.store(0, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -649,7 +772,7 @@ impl DanmakuSession {
         &self,
         url: &str,
         state: &SessionState,
-        buvid: &str,
+        auth_watch: &mut watch::Receiver<u64>,
     ) -> Result<(), String> {
         let mut request = url
             .into_client_request()
@@ -674,7 +797,7 @@ impl DanmakuSession {
         writer
             .send(Message::Binary(
                 pack_packet(
-                    &build_auth_body(state.real_room_id, &state.token, buvid),
+                    &build_auth_body(state.real_room_id, &state.token, &state.buvid, state.uid),
                     OP_AUTH,
                 )
                 .into(),
@@ -726,6 +849,14 @@ impl DanmakuSession {
                     heartbeat.abort();
                     return Ok(());
                 }
+                result = auth_watch.changed() => {
+                    if result.is_ok() {
+                        heartbeat.abort();
+                        return Err(AUTH_CHANGED.to_string());
+                    }
+                    heartbeat.abort();
+                    return Ok(());
+                }
                 read = tokio::time::timeout(timeout, reader.next()) => match read {
                     Ok(Some(Ok(Message::Binary(data)))) => {
                         let mut found = 0usize;
@@ -749,14 +880,18 @@ impl DanmakuSession {
                             // 收到业务报文同样说明管道可用：token 过期只影响新连接，不影响在途的
                             self.reconnect_attempt.store(0, Ordering::Relaxed);
                             let Some(body) = body else { continue };
+                            let commands = list_commands(&body);
+                            if state.authenticated && commands.iter().any(|command| command == LOGIN_NOTICE) {
+                                heartbeat.abort();
+                                return Err(LOGIN_NOTICE.to_string());
+                            }
                             let items = extract_danmaku(&body);
                             if items.is_empty() {
-                                let ignored = list_commands(&body);
-                                if !ignored.is_empty() {
+                                if !commands.is_empty() {
                                     log_line(&format!(
                                         "[danmaku] 房间 {} 丢弃非弹幕指令: {}",
                                         self.room_id,
-                                        ignored.join(",")
+                                        commands.join(",")
                                     ));
                                 }
                                 continue;
@@ -811,9 +946,58 @@ fn flush_batch(
     let _ = sender.send(DanmakuBatch { room_id, items });
 }
 
+/// 从归一化 Cookie 中读取某个键值；找不到返回空串。
+fn read_cookie_value(cookie: &str, name: &str) -> String {
+    for part in cookie.split(';') {
+        let piece = part.trim();
+        if let Some(index) = piece.find('=')
+            && index > 0
+            && piece[..index].trim() == name
+        {
+            return piece[index + 1..].trim().to_string();
+        }
+    }
+    String::new()
+}
+
+/// 追加缺失的 Cookie 键（例如登录 Cookie 未带 buvid3 时补齐）。
+fn append_cookie_value(cookie: &str, name: &str, value: &str) -> String {
+    if cookie.is_empty() {
+        format!("{name}={value}")
+    } else {
+        format!("{cookie}; {name}={value}")
+    }
+}
+
+fn parse_nav_mid(value: &Value) -> Option<u64> {
+    if let Some(mid) = value.as_u64() {
+        return (mid > 0).then_some(mid);
+    }
+    if let Some(mid) = value.as_f64() {
+        return (mid.is_finite() && mid > 0.0 && mid.fract() == 0.0).then_some(mid as u64);
+    }
+    value
+        .as_str()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|mid| *mid > 0)
+}
+
 /// 握手：房间号 → 真实房间号 → WBI 口令 → 弹幕服务器与 token。
-async fn handshake(http: &reqwest::Client, room_id: u64) -> Result<SessionState, String> {
-    let room_info = fetch_json(http, &format!("{ROOM_INFO_URL}?room_id={room_id}")).await?;
+///
+/// Cookie 认证只读路径：nav 带 Cookie 同时判断登录态并取 WBI 口令；仅当 nav 确认已登录
+/// （isLogin=true + 有效 mid）时才向 getDanmuInfo 带 Cookie 并以 uid=mid 握手，否则完全
+/// 保持匿名链路（uid=0、请求不带 Cookie）。登录态取密钥失败只回落本次握手匿名。
+async fn handshake(
+    http: &reqwest::Client,
+    room_id: u64,
+    live: &BilibiliLive,
+    auth_disabled: bool,
+) -> Result<SessionState, String> {
+    let cookie = live.get_cookie();
+    let room_info_url = format!("{ROOM_INFO_URL}?room_id={room_id}");
+    let (room_info, fallback_buvid) =
+        tokio::join!(fetch_json(http, &room_info_url), resolve_buvid(http));
+    let room_info = room_info?;
     let real_room_id = room_info
         .get("data")
         .and_then(|data| data.get("room_id"))
@@ -828,7 +1012,8 @@ async fn handshake(http: &reqwest::Client, room_id: u64) -> Result<SessionState,
             )
         })?;
 
-    let nav = fetch_json(http, WBI_NAV_URL).await?;
+    let nav_cookie = (!cookie.is_empty()).then_some(cookie.as_str());
+    let nav = fetch_json_with_cookie(http, WBI_NAV_URL, nav_cookie).await?;
     let wbi = nav.get("data").and_then(|data| data.get("wbi_img"));
     let img_url = wbi
         .and_then(|img| img.get("img_url"))
@@ -839,6 +1024,39 @@ async fn handshake(http: &reqwest::Client, room_id: u64) -> Result<SessionState,
         .and_then(|url| url.as_str())
         .ok_or_else(|| "未取到 WBI 签名口令".to_string())?;
 
+    let nav_mid = nav
+        .get("data")
+        .and_then(|data| data.get("mid"))
+        .and_then(parse_nav_mid);
+    let nav_logged_in = nav.get("code").and_then(Value::as_i64) == Some(0)
+        && nav
+            .get("data")
+            .and_then(|data| data.get("isLogin"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        && nav_mid.is_some();
+    let mut authenticated = !auth_disabled && !cookie.is_empty() && nav_logged_in;
+
+    let cookie_buvid = if cookie.is_empty() {
+        String::new()
+    } else {
+        read_cookie_value(&cookie, "buvid3")
+    };
+    let mut buvid = if authenticated && !cookie_buvid.is_empty() {
+        cookie_buvid.clone()
+    } else {
+        fallback_buvid.clone()
+    };
+    let danmu_cookie = if authenticated {
+        Some(if cookie_buvid.is_empty() {
+            append_cookie_value(&cookie, "buvid3", &buvid)
+        } else {
+            cookie.clone()
+        })
+    } else {
+        None
+    };
+
     let wts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -848,7 +1066,20 @@ async fn handshake(http: &reqwest::Client, room_id: u64) -> Result<SessionState,
         &build_wbi_key(img_url, sub_url),
         wts,
     );
-    let danmu_info = fetch_json(http, &format!("{DANMU_INFO_URL}?{query}")).await?;
+    let danmu_url = format!("{DANMU_INFO_URL}?{query}");
+    let mut danmu_info = fetch_json_with_cookie(http, &danmu_url, danmu_cookie.as_deref()).await?;
+    if authenticated && danmu_info.get("code").and_then(Value::as_i64) != Some(0) {
+        log_line(&format!(
+            "[danmaku] 房间 {room_id} 登录态 getDanmuInfo 失败（code={}），回落匿名",
+            danmu_info
+                .get("code")
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        ));
+        authenticated = false;
+        buvid = fallback_buvid;
+        danmu_info = fetch_json_with_cookie(http, &danmu_url, None).await?;
+    }
     let code = danmu_info.get("code").and_then(|code| code.as_i64());
     if code != Some(0) {
         return Err(format!(
@@ -886,15 +1117,35 @@ async fn handshake(http: &reqwest::Client, room_id: u64) -> Result<SessionState,
         real_room_id,
         token,
         hosts,
+        uid: if authenticated {
+            nav_mid.unwrap_or(0)
+        } else {
+            0
+        },
+        authenticated,
+        auth_disabled,
+        buvid,
     })
 }
 
 async fn fetch_json(http: &reqwest::Client, url: &str) -> Result<serde_json::Value, String> {
-    let response = http
+    fetch_json_with_cookie(http, url, None).await
+}
+
+async fn fetch_json_with_cookie(
+    http: &reqwest::Client,
+    url: &str,
+    cookie: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let mut request = http
         .get(url)
         .timeout(API_TIMEOUT)
         .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .header(reqwest::header::REFERER, REFERER)
+        .header(reqwest::header::REFERER, REFERER);
+    if let Some(cookie) = cookie.filter(|value| !value.is_empty()) {
+        request = request.header(reqwest::header::COOKIE, cookie);
+    }
+    let response = request
         .send()
         .await
         .map_err(|err| format!("B 站接口请求失败: {err}"))?;
@@ -1021,6 +1272,7 @@ impl DanmakuSessions {
         room_id: u64,
         subscriber: &str,
         http: reqwest::Client,
+        live: BilibiliLive,
         deliver: F,
     ) -> Result<(), String>
     where
@@ -1077,7 +1329,7 @@ impl DanmakuSessions {
         entry.waiting.insert(subscriber.to_string(), deliver);
         self.lock_rooms().insert(room_id, entry);
 
-        match DanmakuSession::start(room_id, http).await {
+        match DanmakuSession::start(room_id, http, live).await {
             Ok(session) => {
                 let orphan = {
                     let mut guard = self.lock_rooms();
@@ -1283,7 +1535,24 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].text, "你好");
         assert_eq!(items[0].username, "观众甲");
+        assert_eq!(items[0].user_id, Some(123));
         assert!(items[0].emots.is_none());
+
+        let anonymous = extract_danmaku(&serde_json::json!([
+            { "cmd": "DANMU_MSG", "info": [[], "匿名", [0, "观众乙"]] },
+        ]));
+        assert_eq!(anonymous[0].user_id, None);
+    }
+
+    #[test]
+    fn auth_body_carries_login_uid_and_buvid() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&build_auth_body(63727, "token", "BUVID", 123456)).unwrap();
+        assert_eq!(parsed["uid"], 123456);
+        assert_eq!(parsed["buvid"], "BUVID");
+        let anonymous: serde_json::Value =
+            serde_json::from_str(&build_auth_body(63727, "token", "BUVID", 0)).unwrap();
+        assert_eq!(anonymous["uid"], 0);
     }
 
     #[test]

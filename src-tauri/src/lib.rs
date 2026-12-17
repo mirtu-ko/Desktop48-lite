@@ -8,6 +8,7 @@ pub mod allowed_path;
 pub mod app_log;
 pub mod bilibili;
 pub mod bilibili_danmaku;
+pub mod bilibili_live;
 pub mod bridge;
 pub mod danmaku;
 pub mod database;

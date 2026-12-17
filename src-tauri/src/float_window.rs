@@ -62,10 +62,16 @@ pub struct FloatPlayerPayload {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    /// 首帧加载态封面兜底（相对路径或完整 URL）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
     /// 公演 → B 站直播间的匹配线索（与 `common/bilibili-rooms.ts` 的 `BilibiliRoomHint` 同形）。
     /// 只带线索不带房间号：房间该不该接，得看它此刻的标题与开播态。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bilibili_hint: Option<BilibiliRoomHint>,
+    /// source=bilibili 时对应的 B 站房间号（弹幕与播放共用，跳过标题匹配）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bilibili_room_id: Option<u64>,
 }
 
 /// 公演 → B 站直播间的匹配线索（对照 TypeScript `BilibiliRoomHint`）。
@@ -327,14 +333,15 @@ pub fn resolve_float_window_scale(live_type: Option<i64>) -> f64 {
 /// 窄长窗把弹幕挤在一条里。7:10 让短边够到窗口态的字号上限。
 pub const FLOAT_RADIO_ASPECT: f64 = 7.0 / 10.0;
 
-/// 建窗初始宽高比：电台（`liveType == 2`）取 7:10，公演（`source === "open"`）直接开
-/// 16:9 横屏窗，个人直播 / 回放默认 9:16 兜底。电台优先于 source：电台恒无画面，与来源无关。
+/// 建窗初始宽高比：电台（`liveType == 2`）取 7:10，公演（`source === "open"`）或 B 站关注直播
+/// （`source === "bilibili"`）直接开 16:9 横屏窗，个人直播 / 回放默认 9:16 兜底。
+/// 电台优先于 source：电台恒无画面，与来源无关。
 /// 对照 Electron `resolveInitialFloatAspect`；lite 的工作区几何整体搬到了主进程侧，
 /// 所以判定只在这里做一份，渲染层不参与建窗尺寸。
 pub fn resolve_initial_float_aspect(source: Option<&str>, live_type: Option<i64>) -> f64 {
     if live_type == Some(2) {
         FLOAT_RADIO_ASPECT
-    } else if source == Some("open") {
+    } else if source == Some("open") || source == Some("bilibili") {
         FLOAT_LANDSCAPE_ASPECT
     } else {
         FLOAT_DEFAULT_ASPECT
@@ -704,6 +711,10 @@ mod tests {
     #[test]
     fn initial_aspect_follows_payload_source() {
         assert_eq!(resolve_initial_float_aspect(Some("open"), None), 16.0 / 9.0);
+        assert_eq!(
+            resolve_initial_float_aspect(Some("bilibili"), None),
+            16.0 / 9.0
+        );
         assert_eq!(resolve_initial_float_aspect(Some("user"), None), 9.0 / 16.0);
         assert_eq!(resolve_initial_float_aspect(None, None), 9.0 / 16.0);
         assert_eq!(
@@ -877,7 +888,9 @@ mod tests {
             live_mode: None,
             source: None,
             avatar: None,
+            cover: None,
             bilibili_hint: None,
+            bilibili_room_id: None,
         }
     }
 

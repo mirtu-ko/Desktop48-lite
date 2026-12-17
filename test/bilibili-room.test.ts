@@ -106,6 +106,18 @@ describe('pickBilibiliRoom / 标题归一', () => {
   })
 })
 
+describe('pickBilibiliRoom / 仅直播中', () => {
+  it('liveOnly 排除轮播状态 2；默认仍接受轮播用于弹幕匹配', () => {
+    const infos = only(63727, 'SNH48《域》', 2)
+    expect(pickBilibiliRoom(infos, { texts: ['SNH48《域》'] })).toBe(63727)
+    expect(pickBilibiliRoom(infos, { texts: ['SNH48《域》'] }, { liveOnly: true })).toBeUndefined()
+  })
+
+  it('liveOnly 下状态 1 仍正常匹配', () => {
+    expect(pickBilibiliRoom(only(63727, 'SNH48《域》'), { texts: ['SNH48《域》'] }, { liveOnly: true })).toBe(63727)
+  })
+})
+
 describe('pickBilibiliRoom / 队伍名', () => {
   it('teamName 不含团体名，按队伍名找到团体房间（需在播）', () => {
     expect(pickBilibiliRoom(only(383045, 'BEJ48 TEAM E 剧场公演'), {

@@ -24,6 +24,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "danmakuPlacement",
     "floatTopmost",
     "messageFontSize",
+    "showLiveSource",
 ];
 
 /// 团体别名：19（明星殿堂）归到 SNH48(10)。见 Electron `domain/member-tree.ts`。
@@ -853,6 +854,7 @@ fn config_default(key: &str) -> Option<&'static str> {
         "danmakuPlacement" => Some("video"),
         "floatTopmost" => Some("playing"),
         "messageFontSize" => Some("normal"),
+        "showLiveSource" => Some("pocket"),
         _ => None,
     }
 }
@@ -862,6 +864,7 @@ fn config_enum(key: &str) -> Option<&'static [&'static str]> {
         "danmakuPlacement" => Some(&["video", "left"]),
         "floatTopmost" => Some(&["always", "playing", "never"]),
         "messageFontSize" => Some(&["compact", "normal", "large"]),
+        "showLiveSource" => Some(&["pocket", "bilibili"]),
         _ => None,
     }
 }

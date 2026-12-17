@@ -36,6 +36,7 @@ pub(crate) async fn dispatch(
                     room_id,
                     &subscriber,
                     ctx.bilibili_http.clone(),
+                    ctx.bilibili_live.clone(),
                     move |batch| {
                         if let Some(app) = &app {
                             emit_to_window_label(app, &target, "danmakuBatch", &batch);
@@ -62,6 +63,86 @@ pub(crate) async fn dispatch(
         "bilibiliRoomInfos" => {
             let force = args.first().and_then(Value::as_bool).unwrap_or(false);
             to_value(&ctx.bilibili.room_infos(&ctx.bilibili_http, force).await)
+        }
+
+        // ===== B 站直播：Cookie / 关注开播列表 / playurl =====
+        "getBilibiliCookieStatus" => to_value(&ctx.bilibili_live.cookie_status()),
+        "validateBilibiliCookie" => {
+            to_value(&ctx.bilibili_live.validate_cookie(&ctx.bilibili_http).await)
+        }
+        "saveBilibiliCookie" => {
+            let cookie: String = arg(args, 0)?;
+            let status = ctx.bilibili_live.save_cookie(&cookie)?;
+            ctx.bilibili_live.mark_cookie_changed();
+            to_value(&status)
+        }
+        "clearBilibiliCookie" => {
+            let status = ctx.bilibili_live.clear_cookie()?;
+            ctx.bilibili_live.mark_cookie_changed();
+            to_value(&status)
+        }
+        "openBilibiliCookieLogin" => {
+            let app = ctx.app.get().cloned().ok_or("窗口尚未就绪")?;
+            let status = crate::bilibili_live::open_cookie_login(&app, &ctx.bilibili_live).await?;
+            if status.is_some() {
+                ctx.bilibili_live.mark_cookie_changed();
+            }
+            to_value(&status)
+        }
+        "getBilibiliFollowedLiveRooms" => {
+            let force = args.first().and_then(Value::as_bool).unwrap_or(false);
+            let rooms = ctx
+                .bilibili_live
+                .followed_rooms(&ctx.bilibili_http, force)
+                .await
+                .map_err(|err| err.message)?;
+            to_value(&rooms)
+        }
+        "createBilibiliLiveStream" => {
+            let room_id: u64 = arg(args, 0)?;
+            let live_id: String = arg(args, 1)?;
+            if live_id.is_empty() {
+                return Err("无效的直播标识".to_string());
+            }
+            let force = args.get(2).and_then(Value::as_bool).unwrap_or(false);
+            let qn = match args.get(3) {
+                Some(Value::Number(number)) => {
+                    let number = number.as_f64().unwrap_or(f64::NAN);
+                    if number.is_finite()
+                        && number.fract() == 0.0
+                        && number > 0.0
+                        && number <= u32::MAX as f64
+                    {
+                        Some(number as u32)
+                    } else {
+                        return Err("无效的 B 站直播画质".to_string());
+                    }
+                }
+                _ => None,
+            };
+            let stream = match ctx
+                .bilibili_live
+                .resolve_stream(&ctx.bilibili_http, room_id, qn, force)
+                .await
+            {
+                Ok(stream) => stream,
+                Err(err) => {
+                    let error = match err.retry_at {
+                        Some(retry_at) => json!({
+                            "code": err.code,
+                            "message": err.message,
+                            "retryAt": retry_at,
+                        }),
+                        None => json!({
+                            "code": err.code,
+                            "message": err.message,
+                        }),
+                    };
+                    return Ok(json!({ "ok": false, "error": error }));
+                }
+            };
+            let session = ctx.media.create_bilibili_session(&live_id, &stream)?;
+            to_value(&json!({ "ok": true, "session": session }))
         }
 
         other => Err(format!("未实现的通道: {other}")),
