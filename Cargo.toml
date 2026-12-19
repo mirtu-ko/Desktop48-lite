@@ -1,0 +1,6 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/desktop48-core",
+  "apps/desktop48/ext/desktop48-native",
+]

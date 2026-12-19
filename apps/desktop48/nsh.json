@@ -1,0 +1,37 @@
+{
+  "name": "Desktop48 lite",
+  "id": "com.desktop48.nsh",
+  "version": "0.3.0",
+  "build": 1,
+  "icon": "icon.png",
+  "singleInstance": true,
+  "dependencies": {
+    "desktop48-native": {
+      "path": "ext/desktop48-native"
+    }
+  },
+  "capabilities": {
+    "fs": {
+      "read": [
+        "/"
+      ],
+      "write": [
+        "${dataDir}"
+      ]
+    },
+    "network": {
+      "hosts": [
+        "*"
+      ]
+    },
+    "webview": {
+      "hosts": [
+        "*"
+      ]
+    },
+    "clipboard": true,
+    "openUrl": true,
+    "audio": true,
+    "windows": true
+  }
+}

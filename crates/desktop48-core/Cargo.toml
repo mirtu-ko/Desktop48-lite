@@ -1,0 +1,33 @@
+[package]
+name = "desktop48-core"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Desktop48 lite 与 UI 运行时无关的共享领域核心（数据、网络、房间与媒体协议）"
+license = "MIT"
+publish = false
+
+[features]
+# 仅 Tauri 的集成测试 dev-dependency 开启：允许测试用本机回环 RTMP 服务。
+# 正常构建和 NSH 依赖不开启，生产仍只允许 .48.cn / .snh48.com 流地址。
+test-loopback = []
+
+[dependencies]
+aes = "0.8"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+httpdate = "1"
+flate2 = "1"
+rsa = "0.9"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rml_rtmp = "0.8"
+ruaac = "0.2"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", "io-util", "sync", "net", "fs"] }
+tokio-stream = "0.1"
+
+[dev-dependencies]
+rand = "0.8"

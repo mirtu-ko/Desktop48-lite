@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "desktop48-native",
+      "version": "0.1.0",
+      "path": "ext/desktop48-native",
+      "module": "desktop48-native"
+    }
+  ]
+}

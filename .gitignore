@@ -1,0 +1,32 @@
+# 依赖与构建产物
+node_modules/
+target/
+dist/
+dist-poc/
+dist-preview/
+.nsh/
+.tools/
+__pycache__/
+*.pyc
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+*.log
+
+# 本地打包产物
+/bundle/
+*.dmg
+
+# 本地运行数据与凭证（防止误提交）
+database.json
+database.json.bak
+user-flags.json
+user-flags.json.bak
+pocket48-device.json
+pocket-session.json
+pocket48-accounts.json
+bilibili-cookie.json
+pocket48-unread/
+recordings/
+backups/

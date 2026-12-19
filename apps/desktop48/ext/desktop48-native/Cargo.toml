@@ -1,0 +1,17 @@
+[package]
+name = "desktop48-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nsh-core = "0.10.0"
+nsh-base = { version = "0.10.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+tokio = { version = "1", features = ["sync"] }
+# 系统目录选择框（设置页默认下载目录）；仅原生扩展触碰平台 API。
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+# 共享领域核心（数据/网络/房间/媒体协议），适配层只做类型转换与转发。
+desktop48-core = { path = "../../../../crates/desktop48-core" }

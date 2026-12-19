@@ -1,0 +1,11 @@
+{
+  "name": "desktop48-lite",
+  "private": true,
+  "version": "0.3.0",
+  "type": "module",
+  "description": "Desktop48 lite —— 口袋48 桌面客户端（Native Shell）",
+  "license": "MIT",
+  "scripts": {
+    "check": "node scripts/check.mjs"
+  }
+}

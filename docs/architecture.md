@@ -1,0 +1,181 @@
+# 架构：共享核心与 NSH 客户端
+
+自 0.3.0 起，NSH 客户端（`apps/desktop48/`）与共享核心（`crates/desktop48-core/`）是唯一构建与
+发布的客户端；旧 Tauri 2 + Vue 3 客户端停止构建与发布。共享逻辑只向
+`crates/desktop48-core` 沉淀，TSX 侧不为双轨兼容设计。
+
+## 总览
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ apps/desktop48/（TSX + NSH 运行时）                          │
+│   App.tsx            壳层、导航、浮窗编排                     │
+│   src/features/*     按业务域组织的页面、功能模块与 view-model │
+│   src/shared/*       共享 UI 基元、布局与纯函数               │
+│   src/player/*       播放器孤岛：模板 / 消息协议 / 内联运行时  │
+│   src/app/store.ts   唯一状态层：snapshot/account signal + 命令│
+└───────────────────────────┬──────────────────────────────────┘
+                            │ nshm 绑定（类型化 DTO，凭证不出现）
+┌───────────────────────────▼──────────────────────────────────┐
+│ apps/desktop48/ext/desktop48-native（Rust 适配层）          │
+│   backend.rs  Desktop48Backend：数据目录装配 + 方法转发       │
+│   dto.rs      core 模型 → JsObject 映射                       │
+│   paths.rs    平台路径解析                                     │
+└───────────────────────────┬──────────────────────────────────┘
+                            │ 直接依赖
+┌───────────────────────────▼──────────────────────────────────┐
+│ crates/desktop48-core（共享领域核心，无 UI / 无 Tauri）        │
+│   data/        database / fsutil / legacy / production        │
+│   network/     api / diagnose / identity / net                │
+│   accounts/    account / bilibili / pocket_auth               │
+│   catalog/     albums / live / members / shows                │
+│   rooms/       nim* / room_* / unread / pocket_fanpai         │
+│   streaming/   media / recording* / download_tasks / hls / rtmp│
+│   support/     clock / power / sha256                         │
+└──────────────────────────────────────────────────────────────┘
+```
+
+依赖方向只能向下：TSX → 扩展 → core。core 不依赖 `nsh_core`、Tauri 或任何运行时。
+
+## core 边界
+
+**准入标准**：脱离具体 UI 运行时仍然成立的逻辑。包括数据语义、写盘顺序、网络出口规则、
+协议解析、任务生命周期、会话状态机。
+
+**不该放进 core**：`JsObject` 转换与 `#[class]` 声明（属于 `ext/*/dto.rs` 与 `backend.rs`）、
+平台路径探测（`ext/*/paths.rs`）、页面提示文案与展示格式（属于 TSX / view-model）。
+
+物理实现按领域分目录（`data/`、`network/`、`accounts/`、`catalog/`、`rooms/`、`streaming/`、
+`support/`），`lib.rs` 在根部重新导出既有逻辑模块名，因此对外稳定路径仍是
+`desktop48_core::database`、`desktop48_core::media` 等。
+
+平台差异收在 `support/power.rs`（防休眠租约）与 `data/legacy.rs`（旧版目录定位）这类独立
+模块里，其他模块不写 `cfg(target_os)` 分支。
+
+### 数据与网络底座
+
+| 模块 | 职责 |
+| --- | --- |
+| `database` | `database.json` + `user-flags.json` 冷热双文件、旧库迁移、原子写、成员队伍样式一次扫描；`load_production` 的健康度、损坏另存、只读保护与写前外部修改检测 |
+| `identity` | 口袋48 客户端身份头、设备 ID、请求签名 |
+| `net` | 域名白名单、身份头注入、域名限流、重定向约束 |
+| `api` | `PocketApi`：带出口闸门的 `post_pocket` / `get_public`，JSON 取值工具与 `source_url` |
+
+所有外网请求都经 `PocketApi`，因此必然经过 `net` 的闸门；领域模块不直接创建 HTTP 客户端。
+
+### 领域模块
+
+| 模块 | 关键导出 | 职责 |
+| --- | --- | --- |
+| `live` | `fetch_live_feed` / `fetch_live_detail` / `fetch_live_stream` / `fetch_live_replay` | 直播列表、详情、受保护流地址、回放地址重写；详情里的流地址只折算成布尔 |
+| `shows` | `fetch_open_shows` / `fetch_open_show_page` / `fetch_open_show_live_stream` / `fetch_open_show_detail` | 公开公演排期（按 groupId + 开演时间游标分页）、进行中开放公演直播源（仅内部准备本地转流）与已结束公演 HTTPS 回放流选择 |
+| `albums` | `fetch_music_albums` | 曲库、专辑与曲目映射 |
+| `members` | `build_member_snapshot` / `merge_pocket_followed` | 成员档案快照与官网资料四轮匹配，复用 `Database::member_team_styles`；口袋关注拉取后按「只增不删」合并进本地名单 |
+| `account` | `AccountStore`、`apply_profile`、`sender_profile` | 数据目录内登录会话、刷新合并、发送者资料 |
+| `room_session` | `RoomSession`：`connect_realtime` / `poll_realtime` / `send_message` | QChat 实时接收缓冲与受控发送编排，依赖 `nim_qchat` / `room_read` / `room_send` |
+| `room_read` | `star_server_map` / `room_channel` / `room_overview` / `server_detail` / `room_channel_owner` / `room_permissions` / `room_question` / `room_gate` / `check_room_answer` / `room_last_messages` / `room_messages` / `followed_ids` | 房间只读接口：成员频道解析、频道元数据（服务器资料/封面/人数/访客天数 + 频道名与图标）与小房间门禁定性、发言权限与留言板状态（`room/info`）、暗号问题与校验、批量最新消息、消息分页与完整消息归一化（文字/图片/语音/视频/回复/翻牌/礼物/直播分享/系统通知，含 QChat 媒体类型与秒转毫秒）、关注列表 |
+| `unread` | `UnreadStore`：`tick` / `mark_read` / `snapshot` / `refresh_small_channel`、`ReadMark` | 关注成员房间未读检测（大房间 + 小房间/暗号频道）：60s 轮询、预览触发、按水位计数、小房间枚举与降频探测、已读对齐（`room`/`small` 分开清零）与 `pocket48-unread/<account>.json` 持久化 |
+| `recording_tasks` | `RecordingTasks`：`start` / `stop` / `list` / `delete` / `file_path` | 录制任务线程、任务清单持久化、文件名校验与删除 |
+| `production` | `open` / `open_with_legacy_source`、`restore_backup` / `backups` | 生产目录接管：独占锁、0700/0600 权限、首次备份与 marker、还原点列表与恢复、装配数据库与设备 ID |
+| `fsutil`（内部） | 原子文件工具 | 0700/0600 权限、符号链接拒绝、私有原子写（原 `sandbox` 模块的工具部分） |
+| `legacy` | `migrate_from`、`legacy_data_dir` | 旧 Electron 目录一次性导入（只读源、幂等、不覆盖） |
+| `power` | `set_prevent_sleep(owner, enabled)` | 按 owner 计数的防休眠租约，平台差异唯一出口 |
+| `media` / `recording` / `rtmp` | `MediaServer`、FLV 封装、RTMP 拉流 | 本地 HTTP-FLV 代理与拉流录制，详见 `docs/rtmp-native-live.md` |
+
+凭证规则：token、受保护流地址与上游 secret 只在 Rust 内出现。跨层 DTO 只包含脱敏字段与
+`streamUrlAvailable` 这类事实布尔，`local_url` 是带随机 token 的本机 `127.0.0.1` 会话地址。
+
+## NSH 适配层（`apps/desktop48/ext/`）
+
+- `backend.rs`：`Desktop48Backend` 持有 `BackendState`（`ProductionData`、`PocketApi`、
+  `MediaServer`）、`RecordingTasks`、`AccountStore`、`RoomSession`。每个方法只做参数校验后
+  转发到 core，并把结果交给 `dto.rs`。`open_state` 走 `production::open`，目录锁随状态释放；
+  `reload` 先释放旧锁再重开，`restore_backup` 委托 `ProductionData::restore_backup`。
+- `dto.rs`：只做模型 → `JsObject` 的映射，不含业务判断。房间域新增 `RoomServerDetail`（频道页签名称/图标与频道卡资料）、`RoomPermission`（`sendText` / `cdTime` / `hasMsgBoard` 等）及消息的视频、翻牌、直播元数据字段。快照暴露 `dataDir`、`takeoverState`、
+  `backupDir`、`legacyMigrated`、`health`、`healthMessage` 与 `backups`；未读暴露
+  `unreadSnapshot` / `unreadTick` / `markRoomRead` 与 `UnreadBatch` / `UnreadReadMark`。
+- `paths.rs`：只解析 NSH 数据目录（`DESKTOP48_DATA_DIR` > `nsh_core::data_dir()` > 独立测试
+  临时目录）；只有真实 NSH 数据目录启用旧 Electron 导入。
+- `lib.rs`：注册 `Desktop48Backend`、探测用 `Probe` / `Counter` / `Badge`。
+
+数据目录语义（0.3.0 正式切换后）：`nsh.json` 使用 `com.desktop48.nsh`，使用独立数据目录：
+0700/0600 权限、`.desktop48.lock` 独占锁、首次接管备份与 marker、损坏保护、外部修改检测；
+设置页展示数据目录、健康状态与还原点恢复入口。旧 Tauri 版（`com.desktop48.lite`）的数据
+目录不受影响，也不自动导入；旧 Electron 目录仅在全新数据目录时一次性导入。预览期遗留的
+`sandbox` 模块已删除（共享落盘工具迁到内部 `fsutil`）；扩展 crate 与 DTO 已改名为
+`desktop48-native` / `Desktop48Backend`，DTO 去掉 `Preview` 前缀。
+
+## TSX 状态层
+
+`src/app/store.ts` 是唯一状态层（通过 `features/*` 与 `shared/*` 组织页面和纯函数）：
+
+- 持有 `snapshot` 与 `account` 两个共享 signal，对外只暴露只读 getter；
+- 唯一写入口是 store 命令：`reload`、`setConfig`、`restoreBackup`、`toggleFollow`、`toggleBlock`、`auth.*`；
+  写后统一 `refreshSnapshot`；
+- 关注/屏蔽互斥规则（已屏蔽时点关注先解除屏蔽，原本未关注才继续关注）在这里实现；
+- 跨页存活的非 signal 状态也在 store：`preparedLiveUrls`（按 liveId 复用本机会话地址，
+  避免旧浮窗 token 失效）与 `roomDrafts`（按账号 + 频道保留草稿）；
+- 房间置顶名单（`rooms.pins`）走 NSH `Storage` 持久化（key `desktop48.roomPins`），与原版一样只作为左列展示顺序偏好，不写入 `database.json`；
+- 各领域调用以 `live` / `shows` / `albums` / `rooms` / `recordings` / `unread` 分组暴露；
+  `unread` 持有快照 signal，`tick` 由 `App.tsx` 每 60 秒触发一次（登录后立即补一轮），
+  `markRead` 是唯一清未读入口（返回旧水位供房间页画分割线）。
+
+页面只接收 `store`，不直接接触 `Desktop48Backend`，也不调用 `snapshot.set`。页面内定时器与
+实时连接改为组件局部，并在 `effect` 清理回调中释放（离开房间页时清定时器并断开实时连接）。
+
+前端按业务域组织：
+- `src/features/<domain>/`：页面组件、功能模块与纯 `*-view.ts` view-model；
+- `src/shared/ui/`：按钮、图标、Toast、动效、刷新按钮与主题常量；
+- `src/shared/lib/`：布局计算、拼音排序等跨域纯函数；
+- `src/player/`：播放器孤岛；`src/assets/`：图标与静态资源。
+
+纯展示与规则计算放在各 `features/*/*-view.ts` 与 `shared/lib/` 的纯函数里，便于 `nsh test` 无头覆盖。
+
+## 播放器孤岛
+
+`src/player/` 是唯一一份 WebView 播放器实现：
+
+- `island.ts`：`buildPlayerHtml(options)` 参数化模板，`mode` 为 `live`（本机 HTTP-FLV +
+  mpegts.js）或 `vod`（HLS：hls.js / 原生，或原生 `<video>`）。样式、状态层、控制条、
+  键盘/音量/旋转与重试看门狗共用；`buildLivePlayerHtml` / `buildVodPlayerHtml` 只是薄包装。
+- `protocol.ts`：`parsePlayerMessage(raw)` 校验并归一化页面回传；`applyLiveFloatMessage` /
+  `readLiveFloatAspect` / `LivePage.acceptMessage` 都走这一份解析。
+- `vendor.ts`：内联的 mpegts.js 1.8.2 与 hls.js 1.7.4 运行时，随应用打包，页面不请求 CDN。
+- `PLAYER_BASE_URL`（`https://desktop48.invalid/`）：内联 HTML 的稳定 origin，仅用于
+  localStorage 等按来源隔离的状态，不借用 Tauri 的 `http://tauri.localhost`。
+
+## 验证
+
+| 范围 | 命令 |
+| --- | --- |
+| 一次跑完（本地等价 CI） | `npm run check` |
+| 共享核心 | `cargo test -p desktop48-core` |
+| TSX 与绑定 | `cd apps/desktop48 && nsh check` |
+| 无头 UI 测试 | `cd apps/desktop48 && nsh test` |
+| 格式与 lint | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` |
+
+Cargo workspace 根清单在仓库根 `Cargo.toml`，统一管理 `desktop48-core` 与
+`desktop48-native` 的依赖与 `Cargo.lock`；扩展只负责 nshm 绑定，不复制领域逻辑。
+
+CI 见 `.github/workflows/ci.yml`（macOS / Windows / Linux 矩阵），发布由 `.github/workflows/release.yml`（`v*` 标签）完成。
+
+## 生产接管
+
+数据目录接管方案见 [production-cutover.md](production-cutover.md)：应用身份 `com.desktop48.nsh`、
+独立目录、首次备份与标记、损坏保护、外部修改检测、手动迁移旧数据与分阶段落地。
+
+已确认：应用 id 采用 `com.desktop48.nsh`（独立数据目录，不自动接管旧 Tauri 数据）；Tauri 凭证
+文件原样保留、不迁移；数据目录收紧为 0700、NSH 自有数据文件收紧为 0600。**第 1、2、3 阶段已实施**：core 的 `production` /
+`database` / `legacy` 能力；ext 的 `open_state` / 快照字段、设置页数据目录与还原点恢复入口、
+旧沙盒文案清理；`nsh.json` 切到 `com.desktop48.nsh`（0.3.0 / build 1，`singleInstance`）、
+图标与关于页更新、CI 与发布工作流切换、发行说明编写、ad-hoc 签名打包验证。第 4 阶段（重命名
+crate/DTO、移除预览残留与旧目录、重构仓库/源码目录、收尾文档）已完成：`sandbox.rs` 已删除，扩展 crate、类、DTO 与页面组件已改名，旧迁移记录与截图不再随仓库分发。
+
+## 有意保留与待办
+
+- 总选历史档案（`src/features/elections/election-data.ts`）是随应用打包的静态数据，没有后端依赖；需要热更新时再考虑下沉到 core。
+- 页面组件统一以 `Page` 命名（`LivePage.tsx`、`SettingsPage.tsx` 等），位于对应 `src/features/<domain>/`；旧迁移预览期记录不随 0.3.0 仓库分发。
+- 房间页已按旧版 Rooms.vue 重做布局与交互：左侧关注房间列表（七级排序中的置顶/直播/未读/最新时间/昵称、归一化预览、直播环与未读角标）、右栏头部（头像/队伍/置顶/大房间与小房间页签）、消息工具条（精华条与精华弹层、字号三档、只看房主/全部消息）、完整消息流（时间分隔、未读分割线、引用块按房主/成员/礼物/粉丝取色、翻牌卡、礼物气泡、图片预览相册、语音条、视频、直播分享卡、系统通知、长文折叠）、输入条（点击输入框确认后连接 QChat、发送冷却、断开连接、回复引用）、右侧频道卡/成员资料卡/相册（小图过滤）以及右键菜单；提示音与弹幕仍待后续迁移。
+- 房间页尚未复刻的旧版能力：口袋关注 / 取关双写（资料卡目前只做本机关注）、翻牌提问弹层、按日期查看历史、临时房间深链、删除自己发送的消息、房间/消息两栏切换、相册批量下载与表情占位符转 emoji；已关闭房间只按 `room/info.hasMsgBoard` 标记与隐藏输入条，不回溯存档频道。
+- 旧 Tauri 数据不自动迁移，采用发行说明中的手动复制步骤；应用内「从旧版导入」入口与旧 Electron
+  自动导入是否调整，留到发版前评估（见 `docs/production-cutover.md` 决策记录）。
