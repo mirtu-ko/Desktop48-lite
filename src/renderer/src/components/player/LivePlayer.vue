@@ -250,7 +250,7 @@ const session = useLiveSession({
 // localPlaybackUrl = 本地 HTTP-FLV 地址，下方 watch 盯着它重建播放器
 const { localPlaybackUrl, coverImage, realName, carousels, carouselTime, chatroomId, ownerUserId, activeRtmpUrl } = session
 const { activeStreamSource, activeBilibiliQn } = session
-const { activeBilibiliQualities, preferredBilibiliQn, switchBilibiliQuality } = session
+const { activeBilibiliQualities, activeBilibiliMaxQn, preferredBilibiliQn, switchBilibiliQuality } = session
 /** 源角标：公演显示 48 源 / B 站源；B 站关注直播固定显示 B 站源；个人直播不显示 */
 const streamSourceLabel = computed(() => {
   if (props.source === 'bilibili')
@@ -292,6 +292,10 @@ function scheduleCloseQualityMenu() {
   }, 220)
 }
 
+function isQualityUnavailable(qn: number) {
+  return activeBilibiliMaxQn.value !== null && qn > activeBilibiliMaxQn.value
+}
+
 function toggleQualityMenu() {
   clearQualityMenuTimer()
   qualityMenuOpen.value = !qualityMenuOpen.value && !!showQualityMenu.value && !qualitySwitching.value
@@ -300,8 +304,10 @@ function toggleQualityMenu() {
 async function selectQuality(qn: number | null) {
   if (qualitySwitching.value || !showQualityMenu.value)
     return
+  if (qn !== null && isQualityUnavailable(qn))
+    return
   qualityMenuOpen.value = false
-  if (preferredBilibiliQn.value === qn && activeBilibiliQn.value)
+  if (preferredBilibiliQn.value === qn && activeBilibiliQn.value === qn)
     return
   qualitySwitching.value = true
   mediaLoading.value = true
@@ -1560,9 +1566,11 @@ onUnmounted(() => {
                 :key="item.qn"
                 type="button"
                 class="mini-quality__option"
-                :class="{ 'is-current': preferredBilibiliQn === item.qn }"
+                :class="{ 'is-current': preferredBilibiliQn === item.qn, 'is-disabled': isQualityUnavailable(item.qn) }"
                 role="menuitemradio"
                 :aria-checked="preferredBilibiliQn === item.qn"
+                :disabled="isQualityUnavailable(item.qn)"
+                :title="isQualityUnavailable(item.qn) ? '当前未登录或账号无权限使用该画质' : undefined"
                 @click.stop="selectQuality(item.qn)"
               >
                 {{ item.label }}
@@ -1915,6 +1923,13 @@ onUnmounted(() => {
       font-weight: 600;
       color: var(--brand-secondary);
       background: rgba(255, 255, 255, 0.1);
+    }
+
+    &.is-disabled,
+    &:disabled {
+      color: rgba(255, 255, 255, 0.32);
+      background: transparent;
+      cursor: not-allowed;
     }
   }
 }

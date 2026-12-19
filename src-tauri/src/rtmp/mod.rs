@@ -4,6 +4,7 @@
 //! （消息体就是 FLV tag body）→ 补 tag 头 → 本地 axum 的 chunked 响应 → mpegts.js。
 //! 全程只转发，没有解码/编码，画质与耗时和 `ffmpeg -c copy -f flv` 等价。
 
+pub mod aac;
 pub mod client;
 pub mod flv;
 mod url;
@@ -33,7 +34,8 @@ mod tests {
     const VIDEO_FRAME: &[u8] = &[0x27, 0x01, 0x00, 0x00, 0x00, 0x02, 0x09, 0x10];
     const AUDIO_FRAME: &[u8] = &[0xAF, 0x01, 0x02, 0x10];
 
-    /// 三个 tag：视频 sequence header / 音频 / 视频帧，时间戳从 7000 起
+    /// 三个 tag：视频 sequence header / 音频（缺 AAC sequence header 的裸帧）/ 视频帧，
+    /// 时间戳从 7000 起。48 官方 Zego 推流的 audio 消息就是这样只有 `af 01 …`。
     fn sample_tags() -> Vec<Tag> {
         vec![
             (9, 7000, VIDEO_SEQUENCE_HEADER.to_vec()),
@@ -76,16 +78,27 @@ mod tests {
 
         assert_eq!(&stream[..flv::HEADER_LEN], &flv::header());
         let tags = loopback::parse(&stream);
-        assert_eq!(tags.len(), 3, "应当原样转发三个媒体消息");
+        assert_eq!(
+            tags.len(),
+            4,
+            "缺 AAC 头时会在首个裸帧前补一条 sequence header"
+        );
         assert_eq!(tags[0].0, flv::TAG_TYPE_VIDEO);
         assert_eq!(tags[0].1, 0, "第一个 tag 的时间戳被搬到 0");
         assert_eq!(tags[0].2, VIDEO_SEQUENCE_HEADER);
         assert_eq!(tags[1].0, flv::TAG_TYPE_AUDIO);
         assert_eq!(tags[1].1, 0, "同一起点的音频不倒退也不前移");
-        assert_eq!(tags[1].2, AUDIO_FRAME);
-        assert_eq!(tags[2].0, flv::TAG_TYPE_VIDEO);
-        assert_eq!(tags[2].1, 40, "后续时间戳保持相对间隔");
-        assert_eq!(tags[2].2, VIDEO_FRAME);
+        assert_eq!(
+            tags[1].2,
+            [0xAF, 0x00, 0x12, 0x10],
+            "补出的 AudioSpecificConfig：AAC-LC / 44.1k / stereo"
+        );
+        assert_eq!(tags[2].0, flv::TAG_TYPE_AUDIO);
+        assert_eq!(tags[2].1, 0);
+        assert_eq!(tags[2].2, AUDIO_FRAME, "音频负载原样转发，不做重编码");
+        assert_eq!(tags[3].0, flv::TAG_TYPE_VIDEO);
+        assert_eq!(tags[3].1, 40, "后续时间戳保持相对间隔");
+        assert_eq!(tags[3].2, VIDEO_FRAME);
     }
 
     #[tokio::test]

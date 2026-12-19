@@ -55,6 +55,9 @@ pub struct LiveStreamSession {
     /// B 站当前可选画质档位（按 qn 降序）；48 源不返回该字段
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qualities: Option<Vec<crate::bilibili_live::BilibiliLiveQuality>>,
+    /// 当前身份实际可用的最高 qn（超出档位置灰）；48 源不返回该字段
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_max_qn: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +70,7 @@ enum StreamKind {
 struct StreamExtras {
     qn: Option<u32>,
     qualities: Option<Vec<crate::bilibili_live::BilibiliLiveQuality>>,
+    available_max_qn: Option<u32>,
     candidates: Vec<String>,
     referer: String,
 }
@@ -307,6 +311,7 @@ impl MediaServer {
             StreamExtras {
                 qn: Some(stream.qn),
                 qualities: Some(qualities),
+                available_max_qn: stream.available_max_qn,
                 candidates,
                 referer,
             },
@@ -368,6 +373,7 @@ impl MediaServer {
             live_id: live_id.to_string(),
             qn: extras.qn,
             qualities: extras.qualities,
+            available_max_qn: extras.available_max_qn,
         })
     }
 
@@ -1063,6 +1069,7 @@ mod tests {
             room_id: 5050,
             title: "测试直播".to_string(),
             qn: 250,
+            available_max_qn: Some(250),
             qualities: vec![
                 crate::bilibili_live::BilibiliLiveQuality {
                     qn: 10000,
@@ -1097,6 +1104,7 @@ mod tests {
             title: "测试直播".to_string(),
             qn: 250,
             qualities: vec![],
+            available_max_qn: None,
             referer: String::new(),
         };
         let session = media.create_bilibili_session("bili-3", &legacy).unwrap();

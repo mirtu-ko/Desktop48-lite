@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { BilibiliFollowedRoom } from '@common/bilibili-rooms'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 const props = defineProps<{
   room: BilibiliFollowedRoom
@@ -8,9 +8,82 @@ const props = defineProps<{
 
 const coverFailed = ref(false)
 const avatarFailed = ref(false)
+const coverDataUrl = ref('')
+const avatarDataUrl = ref('')
+let coverSeq = 0
+let avatarSeq = 0
 
-const coverSrc = computed(() => props.room.cover || props.room.face)
-const avatarSrc = computed(() => props.room.face)
+/** 渲染层再兜底一次协议：B 站接口偶尔返回 http / 协议相对地址 */
+function normalizeImageUrl(raw: string): string {
+  const url = raw.trim()
+  if (!url)
+    return ''
+  if (url.startsWith('//'))
+    return `https:${url}`
+  return url.replace(/^http:\/\//i, 'https://')
+}
+
+const coverSrc = computed(() => normalizeImageUrl(props.room.cover || props.room.face))
+const avatarSrc = computed(() => normalizeImageUrl(props.room.face))
+const coverDisplaySrc = computed(() => coverDataUrl.value || coverSrc.value)
+const avatarDisplaySrc = computed(() => avatarDataUrl.value || avatarSrc.value)
+
+// 列表刷新后同一房间可能是新的数据对象或图片换址，之前偶发失败的占位状态需要复位
+watch(() => [props.room, coverSrc.value, avatarSrc.value], () => {
+  coverSeq++
+  avatarSeq++
+  coverDataUrl.value = ''
+  avatarDataUrl.value = ''
+  coverFailed.value = false
+  avatarFailed.value = false
+})
+
+// 直连 B 站图床 403 时走主进程代理（带 B 站站点 Referer）转 data URL，避开 WebView 来源被拒
+async function loadCoverViaProxy() {
+  if (!coverSrc.value)
+    return
+  const seq = ++coverSeq
+  try {
+    const data = await window.mainAPI.bilibiliImageDataUrl(coverSrc.value)
+    if (seq !== coverSeq || !data)
+      return
+    coverDataUrl.value = data
+    coverFailed.value = false
+  }
+  catch {
+    if (seq === coverSeq)
+      coverFailed.value = true
+  }
+}
+
+async function loadAvatarViaProxy() {
+  if (!avatarSrc.value)
+    return
+  const seq = ++avatarSeq
+  try {
+    const data = await window.mainAPI.bilibiliImageDataUrl(avatarSrc.value)
+    if (seq !== avatarSeq || !data)
+      return
+    avatarDataUrl.value = data
+    avatarFailed.value = false
+  }
+  catch {
+    if (seq === avatarSeq)
+      avatarFailed.value = true
+  }
+}
+
+function onCoverError() {
+  coverFailed.value = true
+  if (!coverDataUrl.value)
+    void loadCoverViaProxy()
+}
+
+function onAvatarError() {
+  avatarFailed.value = true
+  if (!avatarDataUrl.value)
+    void loadAvatarViaProxy()
+}
 const fallbackInitial = computed(() => (props.room.uname || props.room.title || 'B').slice(0, 1))
 
 function formatOnline(num: number): string {
@@ -28,12 +101,12 @@ function formatOnline(num: number): string {
   <div class="bili-card">
     <div class="bili-cover">
       <img
-        v-if="coverSrc && !coverFailed"
-        :src="coverSrc"
+        v-if="coverDisplaySrc && !coverFailed"
+        :src="coverDisplaySrc"
         :alt="room.title || room.uname"
         referrerpolicy="no-referrer"
-        loading="lazy"
-        @error="coverFailed = true"
+        decoding="async"
+        @error="onCoverError"
       >
       <div v-else class="bili-cover-fallback">
         {{ room.title || room.uname }}
@@ -46,12 +119,12 @@ function formatOnline(num: number): string {
     <div class="bili-info">
       <div class="bili-avatar">
         <img
-          v-if="avatarSrc && !avatarFailed"
-          :src="avatarSrc"
+          v-if="avatarDisplaySrc && !avatarFailed"
+          :src="avatarDisplaySrc"
           :alt="room.uname"
           referrerpolicy="no-referrer"
-          loading="lazy"
-          @error="avatarFailed = true"
+          decoding="async"
+          @error="onAvatarError"
         >
         <span v-else>{{ fallbackInitial }}</span>
       </div>
@@ -71,6 +144,7 @@ function formatOnline(num: number): string {
 <style scoped>
 .bili-card {
   display: flex;
+  flex: 1;
   flex-direction: column;
   overflow: hidden;
   border-radius: var(--radius-md, 12px);
@@ -88,6 +162,7 @@ function formatOnline(num: number): string {
 .bili-cover img {
   position: absolute;
   inset: 0;
+  display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -136,10 +211,11 @@ function formatOnline(num: number): string {
 
 .bili-info {
   display: flex;
+  flex: 1;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 10px 12px;
+  padding: var(--card-body-pad);
 }
 
 .bili-avatar {
@@ -157,6 +233,7 @@ function formatOnline(num: number): string {
 }
 
 .bili-avatar img {
+  display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;

@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
+use super::aac::AacHeaderRepair;
 use super::flv::{self, Muxer};
 use super::url::Target;
 
@@ -262,6 +263,7 @@ async fn push_chunk(
 struct State {
     session: ClientSession,
     muxer: Muxer,
+    aac: AacHeaderRepair,
     stream_key: String,
     play_requested: bool,
 }
@@ -276,6 +278,7 @@ impl State {
         let mut state = Self {
             session,
             muxer: Muxer::new(),
+            aac: AacHeaderRepair::new(),
             stream_key: target.stream_key.clone(),
             play_requested: false,
         };
@@ -341,8 +344,10 @@ impl State {
                         .push(flv::TAG_TYPE_VIDEO, timestamp.value, &data, flv);
                 }
                 ClientSessionEvent::AudioDataReceived { timestamp, data } => {
-                    self.muxer
-                        .push(flv::TAG_TYPE_AUDIO, timestamp.value, &data, flv);
+                    // Zego 推流没有 AAC sequence header；交给修复器在首个裸帧前
+                    // 补一个 AudioSpecificConfig，否则 mpegts.js 建不出音轨。
+                    // 录制与播放共用这条链路，FLV 文件也会带上补好的头。
+                    self.aac.push(&mut self.muxer, timestamp.value, &data, flv);
                 }
                 // 播放失败时服务端只用 onStatus 报错，没有专门事件
                 ClientSessionEvent::UnhandleableOnStatusCode { code }

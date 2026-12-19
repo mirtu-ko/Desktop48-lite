@@ -18,8 +18,25 @@ TCP 握手 → `connect` / `createStream` / `play` → 把 audio/video 消息**�
 明确不支持：`rtmps://`（需要 TLS，`rtmp::parse` 直接报错并提示「暂不支持 rtmps 加密直播流」）、
 AMF0 `onMetaData`（不解也不转发；mpegts.js 只用时间戳和 tag 类型）。
 
-不做的事：不缓存 AVC/AAC sequence header 做「中途加入重放」。播放器总是在流开始处接入，
-sequence header 必然先到；真要支持中途加入，应在 `media.rs` 侧补，而不是塞进协议层。
+不做的事：不缓存 AVC sequence header 做「中途加入重放」。播放器总是在流开始处接入，
+AVC 的 sequence header 必然先到；AAC 的缺失头由 `aac.rs` 在首个裸帧前补上（见下节）。
+真要支持中途加入，应在 `media.rs` 侧补，而不是塞进协议层。
+
+## 48 / Zego 推流的 AAC 缺 AudioSpecificConfig
+
+48 官方 RTMP（Zego 推流）的 audio 消息有时直接就是 `af 01 …` 的裸 AAC 帧，整条流
+**没有任何 AAC sequence header**；旧 FFmpeg `-c:a copy` 转流时则只会写出空头
+`af 00`。mpegts.js 靠 `af 00 <AudioSpecificConfig>` 建音频轨：收不到合法 ASC 时
+`audioCodec` 是 undefined、永不派发音轨元数据，媒体信息不完整 → 连首段都出不来；
+收到空头还会报 `Flv: Invalid AAC packet, missing AACPacketType or/and Data!`。
+
+这类流是标准的 AAC-LC。FLV audio tag 头的 legacy 位（`af`：44 kHz / stereo）与
+首个裸帧的 CPE 语法元素一致，所以 `rtmp/aac.rs` 在首个裸帧前补一条
+`af 00 12 10`（2 字节 ASC：AAC-LC / 44.1 kHz / stereo）的 sequence header，并丢掉
+空头 / 非法头；**音频负载逐字节不变，不重编码**，不需要 FFmpeg。
+上游若本来就给了合法 ASC 则原样放行；补过头之后再来合法头也照传，mpegts.js 会自行
+比较 config 并忽略或重建初始化分段。播放与录制共用 `client::play` 的这条链路，
+录出来的 FLV 也会带上补好的头。
 
 ## 模块
 
@@ -29,6 +46,7 @@ sequence header 必然先到；真要支持中途加入，应在 `media.rs` 侧�
 | `rtmp/url.rs` | `Target { host, port, app, stream_key, tc_url }` 与 `parse`（拒绝 rtmps、userinfo、缺段） |
 | `rtmp/client.rs` | 握手、会话状态机、`play(target, idle, cancel, tx)`；上游断开/取消都返回 `Ok` |
 | `rtmp/flv.rs` | FLV 流头与 tag 头（11 字节 + PreviousTagSize），时间戳搬到 0 起且不倒退 |
+| `rtmp/aac.rs` | 缺 AudioSpecificConfig 的 AAC 流修复：首个裸帧前补 ASC、丢弃空头 / 坏头 |
 | `rtmp/loopback.rs` | 仅 `cfg(test)`：用 `rml_rtmp::ServerSession` 起迷你 RTMP 服务器供回环测试 |
 
 时间轴规则只有四条：第一个 tag 的时间戳当原点减掉；`wrapping_sub` 算出超过半量程

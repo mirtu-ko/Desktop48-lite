@@ -2295,18 +2295,11 @@ onMounted(() => {
 
                 <span v-if="room.preview" class="room-preview ellipsis">{{ room.preview }}</span>
               </span>
-              <!-- 右缘竖排小标签：星星在上（口袋关注），队伍徽标在下 -->
+              <!-- 右缘：队伍徽标 -->
               <span
-                v-if="room.teamName || isPocketFollowed(room.followSource)"
+                v-if="room.teamName"
                 class="room-side-tags"
               >
-                <el-tooltip
-                  v-if="isPocketFollowed(room.followSource)"
-                  content="口袋账号关注（可在设置页拉取同步）"
-                  placement="top"
-                >
-                  <el-icon class="room-follow-ico"><StarFilled /></el-icon>
-                </el-tooltip>
                 <span
                   v-if="room.teamName"
                   class="room-team"
@@ -3533,14 +3526,13 @@ onMounted(() => {
   --tag-color: var(--el-text-color-secondary);
 }
 
-/* 条目右缘竖排小标签列：口袋关注星标在上、队伍徽标在下。
- * 固定列宽：队伍徽标宽窄不一时，各行星星仍横向对齐（过长的队名截断省略） */
+/* 条目右缘小标签列：队伍徽标。
+ * 固定列宽：队伍徽标宽窄不一时仍对齐成列（过长的队名截断省略） */
 .room-side-tags {
   display: flex;
   flex: none;
   flex-direction: column;
   align-items: center;
-  /* 星标 11 + 队伍徽标 16 + 间隔 = 29，低于头像 42，两条都在也不撑高行 */
   gap: 2px;
   width: 38px;
   margin-left: 6px;
@@ -3551,14 +3543,6 @@ onMounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* 口袋关注星标：11px 品牌色（语义：已关注），详情看 tooltip 与资料卡 */
-.room-follow-ico {
-  flex: none;
-  font-size: 11px;
-  color: var(--brand-primary);
-  opacity: 0.8;
 }
 
 /* 左列预览：频道最新一条消息（批量接口一次拉全，选中房间轮询到时本地即时补） */

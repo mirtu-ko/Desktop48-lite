@@ -98,6 +98,8 @@ export function useLiveSession(options: {
   const activeBilibiliQn = ref<number | null>(null)
   /** 当前 B 站房间可选画质（主进程从 accept_qn/current_qn 解析，降序） */
   const activeBilibiliQualities = ref<BilibiliLiveQuality[]>([])
+  /** 当前身份实际可用的最高 qn（服务端降级时返回，高于它的档位置灰不可选） */
+  const activeBilibiliMaxQn = ref<number | null>(null)
   /** 用户偏好画质：null = 自动（请求默认原画，由服务端决定实际档） */
   const preferredBilibiliQn = ref<number | null>(null)
   /** 当前 B 站房间号（画质切换时复用，避免每次重新匹配房间） */
@@ -122,11 +124,18 @@ export function useLiveSession(options: {
     return list.sort((a, b) => b.qn - a.qn)
   }
 
-  function applyBilibiliSession(result: { liveId: string, url: string, qn?: number, qualities?: BilibiliLiveQuality[] }, roomId: number) {
+  function applyBilibiliSession(result: { liveId: string, url: string, qn?: number, qualities?: BilibiliLiveQuality[], availableMaxQn?: number }, roomId: number) {
     activeSessionLiveId.value = result.liveId
     activeStreamSource.value = 'bilibili'
     activeBilibiliRoomId.value = roomId
-    activeBilibiliQn.value = result.qn ?? null
+    const actualQn = result.qn ?? null
+    activeBilibiliQn.value = actualQn
+    activeBilibiliMaxQn.value = typeof result.availableMaxQn === 'number' && result.availableMaxQn > 0 ? result.availableMaxQn : null
+    // 请求档位被服务端降级（如未登录请求原画只返回超清）：偏好不能停在拿不到的档位，
+    // 否则菜单会把「原画」标成当前选中项，但画面实际仍是降级后的档位。
+    const requestedQn = preferredBilibiliQn.value
+    if (requestedQn !== null && actualQn !== null && actualQn < requestedQn)
+      preferredBilibiliQn.value = null
     activeBilibiliQualities.value = normalizeBilibiliQualities(result)
     localPlaybackUrl.value = buildPlaybackUrl(result.url, streamRestartToken.value)
   }
@@ -135,6 +144,7 @@ export function useLiveSession(options: {
     activeBilibiliRoomId.value = null
     activeBilibiliQn.value = null
     activeBilibiliQualities.value = []
+    activeBilibiliMaxQn.value = null
   }
 
   function applyLiveDetail(view: LiveDetailView) {
@@ -273,6 +283,7 @@ export function useLiveSession(options: {
     activeSessionLiveId.value = result.liveId
     activeBilibiliQn.value = null
     activeBilibiliQualities.value = []
+    activeBilibiliMaxQn.value = null
     activeBilibiliRoomId.value = null
     // 写入即触发 LivePlayer 的 watch 重建播放器
     localPlaybackUrl.value = buildPlaybackUrl(result.url, streamRestartToken.value)
@@ -498,6 +509,7 @@ export function useLiveSession(options: {
     activeStreamSource,
     activeBilibiliQn,
     activeBilibiliQualities,
+    activeBilibiliMaxQn,
     preferredBilibiliQn,
     switchBilibiliQuality,
     fetchLiveDetail,

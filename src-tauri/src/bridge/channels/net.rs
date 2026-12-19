@@ -32,6 +32,15 @@ pub(crate) async fn dispatch(
             ))
         }
 
+        // B 站图床直连会被 CDN 按页面 Referer 返回 403，统一由主进程带站点 Referer 取回。
+        // 域名放宽到 B 站官方/CDN，http/https 与端口不限。
+        "bilibiliImageDataUrl" => {
+            let url: String = arg(args, 0)?;
+            Ok(Value::String(
+                net::fetch_bilibili_image_data_url(&ctx.bilibili_http, &url).await?,
+            ))
+        }
+
         // 网络诊断：并发探测业务端点，结果只含展示字段（身份头不外传）。
         "netDiagnose" => {
             to_value(&diagnose::diagnose_targets(ctx.diagnose_http.clone(), &ctx.device_id).await?)

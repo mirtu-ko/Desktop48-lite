@@ -11,6 +11,7 @@ function readSource(relativePath: string): string {
 }
 
 const BILIBILI_ROOM = readSource('../src/renderer/src/composables/use-bilibili-room.ts')
+const LIVES_BILIBILI = readSource('../src/renderer/src/pages/LivesBilibili.vue')
 const FANPAI_COMPOSER = readSource('../src/renderer/src/components/rooms/FanpaiComposer.vue')
 const ROOMS = readSource('../src/renderer/src/pages/Rooms.vue')
 const UMAMI = readSource('../src/renderer/src/utils/umami.ts')
@@ -92,6 +93,19 @@ describe('发言墙命中走 room:send_blocked', () => {
     const notice = ROOMS.match(/function noticeSpeakBlock\(\)[\s\S]*?\n\}/)?.[0] ?? ''
     expect(notice).toContain('trackEvent(\'room:send_blocked\', { reason: block })')
     expect(blockOf(ROOMS, 'async function onSendClick')).toContain('noticeSpeakBlock()')
+  })
+})
+
+describe('b 站直播新增功能埋点', () => {
+  it('关注直播入口、列表加载与打开卡片都有低基数上报', () => {
+    expect(LIVES_BILIBILI).toContain('trackEvent(\'bilibili:tab_open\')')
+    expect(LIVES_BILIBILI).toContain('trackEvent(\'bilibili:follow_open\')')
+    expect(LIVES_BILIBILI).toContain('trackEvent(\'bilibili:follow_load\', { result: \'ok\', count: countBucket(roomsList.length) })')
+    expect(LIVES_BILIBILI).toContain('trackEvent(\'bilibili:follow_load\', { result: \'fail\', reason: getBilibiliFollowFailReason(message) })')
+    const calls = LIVES_BILIBILI.match(/trackEvent\('bilibili:[^)]*\)/g) ?? []
+    expect(calls).toHaveLength(4)
+    for (const call of calls)
+      expect(call).not.toMatch(/roomId|uname|face|cover|title|Cookie/)
   })
 })
 

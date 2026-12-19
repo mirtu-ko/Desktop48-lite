@@ -144,6 +144,8 @@ export interface LiveStreamSession {
   qn?: number
   /** B 站当前可选画质档位（按 qn 降序；48 源不返回） */
   qualities?: import('../common/bilibili-rooms').BilibiliLiveQuality[]
+  /** 当前身份实际可用的最高 qn（超出档位应置灰；48 源不返回） */
+  availableMaxQn?: number
 }
 
 /** B 站 Cookie 保存状态（只回传脱敏信息，Cookie 内容永不回渲染层） */
@@ -663,6 +665,8 @@ interface StaticIpcInvokeMap {
    * （对端：main/ipc/register-system-ipc.ts）。
    */
   imageDataUrl: InvokeSpec<[url: string], string>
+  /** B 站图片转 data URL：主进程带站点 Referer 请求，避开 CDN 对 localhost/tauri 来源的 403（B 站官方/CDN 域，http/https 不限） */
+  bilibiliImageDataUrl: InvokeSpec<[url: string], string>
   /** 网络诊断：对核心服务域名逐一发轻量 GET，返回状态码/耗时/失败原因（对端：main/net/net-diagnose.ts） */
   netDiagnose: InvokeSpec<[], NetDiagnoseItem[]>
   saveMemberData: InvokeSpec<[content: Partial<MemberDataContent>], { ok: true }>

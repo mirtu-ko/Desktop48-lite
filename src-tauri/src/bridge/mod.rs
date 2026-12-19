@@ -31,6 +31,7 @@ use crate::{
 pub const CHANNELS: &[&str] = &[
     "netRequest",
     "imageDataUrl",
+    "bilibiliImageDataUrl",
     "netDiagnose",
     "getAppInfo",
     // database.json 只读（成员 / 名单 / 配置 / 成员树）
@@ -698,7 +699,7 @@ impl BridgeContext {
 
         match channel {
             // 通用 HTTP 代理：白名单 / 限流 / 身份头都在 net 模块，桥只转发。
-            "netRequest" | "imageDataUrl" | "netDiagnose" => {
+            "netRequest" | "imageDataUrl" | "bilibiliImageDataUrl" | "netDiagnose" => {
                 channels::net::dispatch(self, channel, args, caller).await
             }
             // 成员库 / 配置

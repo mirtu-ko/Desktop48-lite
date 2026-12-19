@@ -151,6 +151,9 @@ pub struct BilibiliLiveStream {
     pub qn: u32,
     /// 当前房间可选画质档位（按 qn 降序）
     pub qualities: Vec<BilibiliLiveQuality>,
+    /// 当前身份实际可用的最高 qn（服务端降级时给出，如匿名最高 250）；
+    /// None 表示未观察到限制，全部档位可用
+    pub available_max_qn: Option<u32>,
     /// 该房间 CDN 所需 Referer
     pub referer: String,
 }
@@ -198,6 +201,9 @@ struct Inner {
     follow_last_forced: Mutex<Option<Instant>>,
     follow_lock: tokio::sync::Mutex<()>,
     stream_cache: Mutex<HashMap<String, CachedStream>>,
+    /// 服务端降级后观察到的房间画质上限（roomId → (记录时间, 最高可用 qn)）：
+    /// 如未登录请求原画只返回 250，后续切到低档再切回时仍知道原画不可用。
+    quality_caps: Mutex<HashMap<u64, (Instant, u32)>>,
     stream_lock: tokio::sync::Mutex<()>,
     wbi_cache: Mutex<Option<(Instant, String)>>,
     risk_cooldown_until: Mutex<Option<Instant>>,
@@ -226,6 +232,7 @@ impl BilibiliLive {
                 follow_last_forced: Mutex::new(None),
                 follow_lock: tokio::sync::Mutex::new(()),
                 stream_cache: Mutex::new(HashMap::new()),
+                quality_caps: Mutex::new(HashMap::new()),
                 stream_lock: tokio::sync::Mutex::new(()),
                 wbi_cache: Mutex::new(None),
                 risk_cooldown_until: Mutex::new(None),
@@ -697,7 +704,7 @@ impl BilibiliLive {
         let until = match self.inner.risk_cooldown_until.lock() {
             Ok(mut guard) => {
                 // 冷却期内再次命中不续期，避免重试把冷却窗口无限推后
-                if guard.map_or(true, |until| now >= until) {
+                if guard.is_none_or(|until| now >= until) {
                     *guard = Some(now + API_RISK_COOLDOWN);
                 }
                 guard.unwrap_or(now + API_RISK_COOLDOWN)
@@ -726,9 +733,15 @@ impl BilibiliLive {
             if let Ok(mut guard) = self.inner.stream_cache.lock() {
                 guard.retain(|key, _| !key.starts_with(&prefix));
             }
+            if let Ok(mut guard) = self.inner.quality_caps.lock() {
+                guard.remove(&room_id);
+            }
             return;
         }
         if let Ok(mut guard) = self.inner.stream_cache.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.inner.quality_caps.lock() {
             guard.clear();
         }
         if let Ok(mut guard) = self.inner.wbi_cache.lock() {
@@ -1003,6 +1016,39 @@ impl BilibiliLive {
         } else {
             Vec::new()
         };
+        // 服务端实际画质低于请求画质（如匿名请求原画只给超清）：记录该房间当前身份的
+        // 可用画质上限，供菜单把拿不到的档位（如原画）置灰。
+        if picked.qn > 0 && qn > picked.qn
+            && let Ok(mut caps) = self.inner.quality_caps.lock()
+        {
+            let now = Instant::now();
+            caps.retain(|_, (at, _)| at.elapsed() < STREAM_CACHE_TTL);
+            let entry = caps.entry(real_room_id).or_insert((now, picked.qn));
+            entry.0 = now;
+            entry.1 = entry.1.min(picked.qn);
+        }
+        let mut available_max_qn = self
+            .inner
+            .quality_caps
+            .lock()
+            .ok()
+            .and_then(|mut caps| {
+                let (at, cap) = *caps.get(&real_room_id)?;
+                if at.elapsed() >= STREAM_CACHE_TTL {
+                    caps.remove(&real_room_id);
+                    return None;
+                }
+                Some(cap)
+            });
+        if let Some(cap) = available_max_qn {
+            if picked.qn > cap {
+                // 本次请求拿到了比旧上限更高的实际画质，说明上限已过时，放开限制
+                if let Ok(mut caps) = self.inner.quality_caps.lock() {
+                    caps.remove(&real_room_id);
+                }
+                available_max_qn = None;
+            }
+        }
         let host = reqwest::Url::parse(&url)
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_string))
@@ -1019,6 +1065,7 @@ impl BilibiliLive {
             title,
             qn: picked.qn,
             qualities,
+            available_max_qn,
             referer,
         })
     }

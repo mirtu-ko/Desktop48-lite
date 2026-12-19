@@ -1,3 +1,4 @@
+import type { BilibiliFollowedRoom } from '@common/bilibili-rooms'
 import type { LiveListItem, LiveListItemView, OpenLive } from '@renderer/services/api-types'
 import Apis from '@renderer/services/apis'
 import { LIVE_STATUS_POLL_MS, useLiveStatusStore } from '@renderer/stores/live-status'
@@ -7,6 +8,7 @@ import Tools from '@renderer/utils/tools'
 import { useIntervalFn } from '@vueuse/core'
 import dayjs from 'dayjs'
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useBilibiliAccess } from './use-bilibili-access'
 import { enrichLiveItem } from './use-paged-live-list'
 import { isTodayShow, pickOngoingShows } from './use-show-actions'
 
@@ -15,6 +17,9 @@ const MAX_PREVIEW_SHOWS = 4
 
 /** 「看看回放」最多展示几条 */
 const MAX_PREVIEW_PLAYBACKS = 5
+
+/** 空态里的 B 站关注直播只作预览：最多露出几条，其余走「查看全部」进 Bilibili 子页 */
+const MAX_PREVIEW_BILIBILI_ROOMS = 5
 
 /** 关注成员回放最多向后扫描的页数。 */
 const MAX_FOLLOWED_PLAYBACK_PAGES = 5
@@ -34,6 +39,7 @@ export function useLiveIdle({ isEmpty, onLiveFound }: UseLiveIdleOptions) {
   const { followedMembers, ensureFollowedLoaded, isFollowed } = useFollowedMembersStore()
   const { ensureBlockedLoaded, isBlocked } = useBlockedMembersStore()
   const { liveItems, lastFetchedAt, refreshLiveStatus, acquireLiveStatusPolling } = useLiveStatusStore()
+  const { bilibiliEnabled, refreshBilibiliAccess } = useBilibiliAccess()
 
   /** 公演排期及首轮加载完成标记（防加载中短暂闪现「暂无公演」提示）。 */
   const shows = ref<OpenLive[]>([])
@@ -41,6 +47,14 @@ export function useLiveIdle({ isEmpty, onLiveFound }: UseLiveIdleOptions) {
 
   /** 回放条目。 */
   const playbacks = ref<LiveListItemView[]>([])
+
+  /**
+   * 空态里顺带展示的 B 站关注直播（只含正在开播的房间）。
+   * 只在「页面可见 + 空态」期间由 startPolling 拉取；Cookie 无效或拉取失败时为空，不展示分区。
+   */
+  const bilibiliRooms = ref<BilibiliFollowedRoom[]>([])
+  let bilibiliRequestSeq = 0
+  let lastBilibiliLoadAt = 0
 
   /** 回放来源。 */
   const playbackSource = ref<'followed' | 'latest'>('latest')
@@ -79,6 +93,11 @@ export function useLiveIdle({ isEmpty, onLiveFound }: UseLiveIdleOptions) {
   const playbacksTitle = computed(() => (playbackSource.value === 'followed' ? '看看回放 · 你关注的成员' : '看看回放'))
 
   const hasPlaybacks = computed(() => playbacks.value.length > 0)
+
+  /** 空态预览条数；标题计数用全量（与公演预告的 previewShows / shows 同口径） */
+  const previewBilibiliRooms = computed(() => bilibiliRooms.value.slice(0, MAX_PREVIEW_BILIBILI_ROOMS))
+
+  const hasBilibiliRooms = computed(() => bilibiliRooms.value.length > 0)
 
   /** 正在进行的公演（供列表态直播较少时伴随展示，与空态共用同一份排期缓存）。 */
   const ongoingShows = computed(() => pickOngoingShows(shows.value))
@@ -215,6 +234,37 @@ export function useLiveIdle({ isEmpty, onLiveFound }: UseLiveIdleOptions) {
     }
   }
 
+  /**
+   * 拉取 B 站关注直播（空态附加内容）：
+   * - 先校验 Cookie，未配置 / 失效时清空房间且不请求关注接口；
+   * - 失败静默：等待位不摆错误态，完整列表 / 错误提示 / 重试都在 Bilibili 子页；
+   * - 请求序号：stopPolling 递增序号，离开空态 / 页面后在途回包直接丢弃，不写回过期房间。
+   */
+  async function loadBilibiliRooms(): Promise<void> {
+    const seq = ++bilibiliRequestSeq
+    lastBilibiliLoadAt = Date.now()
+    try {
+      await refreshBilibiliAccess()
+      if (seq !== bilibiliRequestSeq)
+        return
+      if (!bilibiliEnabled.value) {
+        bilibiliRooms.value = []
+        return
+      }
+      const rooms = await window.mainAPI.getBilibiliFollowedLiveRooms(false)
+      if (seq !== bilibiliRequestSeq)
+        return
+      bilibiliRooms.value = rooms
+      debugLog('list', `空态 B 站关注直播：${rooms.length} 个正在直播`)
+    }
+    catch (e: any) {
+      if (seq !== bilibiliRequestSeq)
+        return
+      bilibiliRooms.value = []
+      debugLog('list', `空态 B 站关注直播拉取失败（静默忽略）: ${e?.message || e}`)
+    }
+  }
+
   /** 有直播时停止空态轮询，并把展示权交回列表。 */
   function handleLiveFound(): void {
     debugLog('list', '空态轮询：检测到新直播 → 交回列表刷新')
@@ -246,6 +296,10 @@ export function useLiveIdle({ isEmpty, onLiveFound }: UseLiveIdleOptions) {
   // 空态灵动岛时钟：每 30 秒推进一次「已等待 N 分钟」，避免无人开播时文案冻结
   const { pause: pauseClock, resume: resumeClock } = useIntervalFn(() => {
     clock.value = Date.now()
+    // 与 48 空态轮询同节拍（120 秒）顺带刷新 B 站关注直播：
+    // 主进程对关注列表有 60 秒缓存与 15 秒强制刷新冷却，未过期 / 冷却中会直接回缓存
+    if (clock.value - lastBilibiliLoadAt >= LIVE_STATUS_POLL_MS)
+      void loadBilibiliRooms()
   }, 30_000, { immediate: false })
 
   function startPolling(): void {
@@ -262,12 +316,16 @@ export function useLiveIdle({ isEmpty, onLiveFound }: UseLiveIdleOptions) {
     void checkLiveOnce()
     void loadShows()
     void loadPlaybacks()
+    void loadBilibiliRooms()
   }
 
   function stopPolling(): void {
     pauseClock()
     releaseLiveStatusPolling?.()
     releaseLiveStatusPolling = null
+    // 离开空态 / 页面：作废在途请求并清掉旧房间，回来时重新校验 Cookie 再拉
+    bilibiliRequestSeq += 1
+    bilibiliRooms.value = []
   }
 
   // 同步共享 store 120s 轮询的最近检查时刻（即便本轮仍无直播，灵动岛的「上次检查」也跟着更新）
@@ -331,6 +389,9 @@ export function useLiveIdle({ isEmpty, onLiveFound }: UseLiveIdleOptions) {
     playbacks,
     playbacksTitle,
     hasPlaybacks,
+    previewBilibiliRooms,
+    bilibiliRoomCount: computed(() => bilibiliRooms.value.length),
+    hasBilibiliRooms,
     lastCheckText,
     waitedText,
   }

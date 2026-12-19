@@ -218,6 +218,7 @@ const BILIBILI_HOSTS: &[&str] = &["bilibili.com", "api.bilibili.com", "live.bili
 const BILIBILI_SUFFIXES: &[&str] = &[
     ".bilibili.com",
     ".hdslb.com",
+    ".biliimg.com",
     ".bilivideo.com",
     ".biliapi.com",
     ".biliapi.net",
@@ -707,6 +708,85 @@ pub async fn fetch_image_data_url(
         .map_err(|_| format!("请求超时（{}ms）: {url}", REQUEST_TIMEOUT.as_millis()))?
 }
 
+/// B 站图片地址：http/https 均可、端口不限，域名限定为 B 站官方与图片/视频 CDN
+/// （hdslb.com、biliimg.com、bilivideo.com、bilibili.com 等），避免变成任意内网探测出口。
+fn is_bilibili_image_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.host_str().is_some_and(|host| {
+                let host = host.to_ascii_lowercase();
+                is_bilibili_host(&host)
+                    || host == "hdslb.com"
+                    || host == "biliimg.com"
+                    || host.ends_with(".biliimg.com")
+            })
+    })
+}
+
+/// `bilibiliImageDataUrl`：WebView 直连 B 站图床时会把页面来源当 Referer，CDN 按 Referer
+/// 返回 403（tauri:// / localhost 均命中）。这里由 Rust 带 B 站站点 Referer 取回并转 data URL。
+pub async fn fetch_bilibili_image_data_url(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<String, String> {
+    use base64::Engine as _;
+
+    if !is_bilibili_image_url(url) {
+        return Err(format!("请求被拒绝：不是 B 站图片地址 ({url})"));
+    }
+    let attempt = async {
+        let response = client
+            .get(url)
+            .header(
+                reqwest::header::USER_AGENT,
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+            )
+            .header(reqwest::header::REFERER, "https://live.bilibili.com/")
+            .header(reqwest::header::ACCEPT, "image/*,*/*;q=0.8")
+            .send()
+            .await
+            .map_err(|err| format!("图片请求失败: {err}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("图片请求失败（{}）: {url}", status.as_u16()));
+        }
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !mime.starts_with("image/") {
+            return Err(format!("响应不是图片: {url}"));
+        }
+
+        let mut data = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| format!("读取图片失败: {err}"))?
+        {
+            data.extend_from_slice(&chunk);
+            if data.len() > MAX_IMAGE_BYTES {
+                return Err(format!("图片超过上限（{MAX_IMAGE_BYTES} 字节）: {url}"));
+            }
+        }
+        Ok::<String, String>(format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(data)
+        ))
+    };
+
+    tokio::time::timeout(Duration::from_secs(15), attempt)
+        .await
+        .map_err(|_| format!("图片请求超时: {url}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,6 +857,28 @@ mod tests {
         assert!(!merged.contains_key("User-Agent"));
         assert!(merged.contains_key("appinfo"));
         assert!(merged.contains_key("pa"));
+    }
+
+    #[test]
+    fn bilibili_image_url_allows_bilibili_domains_only() {
+        for url in [
+            "https://i0.hdslb.com/bfs/live/0987efd4b6a7fd153d7a99a52a1c1f10e9efa5f4.jpg",
+            "http://i0.hdslb.com/bfs/live/a.jpg",
+            "https://i2.hdslb.com/bfs/face/member/noface.jpg",
+            "https://i0.hdslb.com:8443/bfs/live/a.jpg",
+            "https://archive.biliimg.com/bfs/archive/a.jpg",
+            "https://www.bilibili.com/a.jpg",
+        ] {
+            assert!(is_bilibili_image_url(url), "{url} 应放行");
+        }
+        for url in [
+            "https://i0.hdslb.com.evil.com/a.jpg",
+            "https://example.com/a.jpg",
+            "file:///tmp/a.jpg",
+            "https://i0.hdslb.com.evil.com/a.jpg?x=https://i0.hdslb.com/a.jpg",
+        ] {
+            assert!(!is_bilibili_image_url(url), "{url} 不应放行");
+        }
     }
 
     #[test]

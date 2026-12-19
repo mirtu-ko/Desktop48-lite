@@ -10,6 +10,7 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 const Albums = () => import('@renderer/pages/Albums.vue')
 const Elections = () => import('@renderer/pages/Elections.vue')
 const Lives = () => import('@renderer/pages/Lives.vue')
+const LivesBilibili = () => import('@renderer/pages/LivesBilibili.vue')
 const Members = () => import('@renderer/pages/Members.vue')
 const Messages = () => import('@renderer/pages/Messages.vue')
 const Playbacks = () => import('@renderer/pages/Playbacks.vue')
@@ -22,6 +23,11 @@ const routes: RouteRecordRaw[] = [
   { path: '/lives/playbacks', component: Playbacks, props: route => ({
     memberPreset: route.query.member ? { userId: String(route.query.member) } : null,
   }) },
+  {
+    // 直播页第三个子页：B 站关注直播（仅 Cookie 有效时入口可见，见 LiveTabBar）
+    path: '/lives/bilibili',
+    component: LivesBilibili,
+  },
   { path: '/shows', component: Shows },
   { path: '/albums', component: Albums },
   { path: '/members', component: Members },
