@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: package (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-universal
+            os: macos-15
+            target: macos
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            package_args: --arch universal --sign -
+          - name: windows-x64
+            os: windows-latest
+            target: windows
+            rust_targets: ""
+            package_args: ""
+          - name: linux-x64
+            os: ubuntu-24.04
+            target: linux
+            rust_targets: ""
+            package_args: ""
+    defaults:
+      run:
+        working-directory: apps/desktop48
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config clang \
+            libgtk-4-dev libwebkitgtk-6.0-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libasound2-dev libssl-dev
+        working-directory: .
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: 0.10.1
+          cache: true
+
+      - name: Check version matches tag
+        id: version
+        shell: bash
+        run: |
+          version=$(node -p "require('./nsh.json').version")
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME#v}"
+            if [ "$version" != "$tag" ]; then
+              echo "nsh.json version ($version) != tag ($tag)" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Typecheck and test
+        run: |
+          nsh check
+          nsh test
+
+      - name: Package
+        run: nsh package --target ${{ matrix.target }} ${{ matrix.package_args }} -o dist/${{ matrix.name }}
+
+      - name: Collect release archive
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          case "${{ matrix.target }}" in
+            macos)
+              app="dist/${{ matrix.name }}/Desktop48 lite.app"
+              test -d "$app"
+              # 未配置 Apple Developer ID 时为 ad-hoc 签名（--sign -）；正式签名/公证见发行说明。
+              ditto -c -k --keepParent "$app" "release/Desktop48-lite-${VERSION}-macos-universal.zip"
+              ;;
+            windows)
+              archive=$(find "dist/${{ matrix.name }}" -maxdepth 3 -type f -name '*.zip' | head -n 1)
+              test -n "$archive"
+              cp "$archive" "release/Desktop48-lite-${VERSION}-windows-x64.zip"
+              ;;
+            linux)
+              archive=$(find "dist/${{ matrix.name }}" -maxdepth 3 -type f -name '*.tar.gz' | head -n 1)
+              test -n "$archive"
+              cp "$archive" "release/Desktop48-lite-${VERSION}-linux-x64.tar.gz"
+              ;;
+          esac
+          ls -la release
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: apps/desktop48/release/*
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" artifacts/* --clobber
+          else
+            gh release create "$tag" artifacts/* --title "Desktop48 lite $tag" --notes-file docs/release-notes.md
+          fi

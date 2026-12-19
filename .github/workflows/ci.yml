@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop48/**"
+      - "crates/desktop48-core/**"
+      - "scripts/**"
+      - "package.json"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci.yml"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-15
+            target: macos
+            package_args: --arch arm64 --sign -
+          - name: windows
+            os: windows-latest
+            target: windows
+            package_args: ""
+          - name: linux
+            os: ubuntu-24.04
+            target: linux
+            package_args: ""
+    defaults:
+      run:
+        working-directory: apps/desktop48
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config clang \
+            libgtk-4-dev libwebkitgtk-6.0-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libasound2-dev libssl-dev
+        working-directory: .
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: 0.10.1
+          cache: true
+
+      - name: Workspace fmt / clippy / core tests
+        working-directory: .
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test -p desktop48-core
+
+      - name: Typecheck TSX and Rust extension
+        run: nsh check
+
+      - name: Run headless tests
+        run: nsh test
+
+      - name: Package app
+        run: nsh package --target ${{ matrix.target }} ${{ matrix.package_args }} -o dist/${{ matrix.name }}
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop48-lite-${{ matrix.name }}
+          path: apps/desktop48/dist/${{ matrix.name }}
+          if-no-files-found: error

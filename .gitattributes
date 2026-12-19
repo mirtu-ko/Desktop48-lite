@@ -1,0 +1,11 @@
+# 统一使用 LF，避免跨平台检出改写字面量/DTO/快照
+* text=auto eol=lf
+
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.webp binary
+*.ico  binary
+*.icns binary
+*.woff binary
+*.woff2 binary
