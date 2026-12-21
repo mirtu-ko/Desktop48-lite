@@ -20,7 +20,9 @@ const files = {
 };
 
 function read(rel) {
-  return readFileSync(path.join(root, rel), 'utf8');
+  // Windows checkout 默认把文本文件转换成 CRLF；版本正则与 JSON 里的换行按 LF 书写，
+  // 这里统一归一化，避免只有 Windows job 在读取 Cargo.lock / Cargo.toml 时校验失败。
+  return readFileSync(path.join(root, rel), 'utf8').replace(/\r\n/g, '\n');
 }
 
 function writeIfChanged(rel, content) {
