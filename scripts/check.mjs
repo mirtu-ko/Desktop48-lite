@@ -6,6 +6,7 @@ const cwd = fileURLToPath(new URL('..', import.meta.url));
 const useShell = process.platform === 'win32';
 
 const steps = [
+  ['node', ['scripts/version.mjs', 'check']],
   ['npm', ['run', 'test']],
   ['npm', ['run', 'typecheck']],
   ['npm', ['run', 'build:web']],

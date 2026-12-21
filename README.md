@@ -24,7 +24,18 @@ npm run dev        # tauri dev（自动起 Vite 1420）
 npm run build:app  # 日常构建，只出 .app
 npm run build      # 发版构建，额外出 .dmg
 npm run test       # 前端单测（Vitest）
-npm run check      # CI 等价：前端单测 + typecheck + build:web + fmt + clippy + cargo test
+npm run check      # CI 等价：版本一致性 + 前端单测 + typecheck + build:web + fmt + clippy + cargo test
+```
+
+发版前先同步全部版本号并校验，再提交、打 tag：
+
+```bash
+npm run version:set -- 0.2.9   # 同步 package / lock / tauri.conf / Cargo.toml / Cargo.lock
+npm run check
+git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+git commit -m "chore(release): 同步 v0.2.9 源码版本号"
+git tag -a v0.2.9 -m "Desktop48 lite v0.2.9"
+git push origin main v0.2.9
 ```
 
 首次启动会导入旧版 Electron 数据（成员库、关注名单、配置、设备 ID），幂等且只读源目录。

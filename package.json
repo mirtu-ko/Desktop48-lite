@@ -1,7 +1,7 @@
 {
   "name": "desktop48-lite",
   "private": true,
-  "version": "0.2.7",
+  "version": "0.2.8",
   "type": "module",
   "description": "Desktop48 lite —— Desktop48 桌面端的 Tauri 重构版",
   "license": "MIT",
@@ -15,6 +15,8 @@
     "tauri": "tauri",
     "probe": "node scripts/tauri.mjs cargo run --manifest-path src-tauri/Cargo.toml --example probe",
     "check": "node scripts/check.mjs",
+    "version:check": "node scripts/version.mjs check",
+    "version:set": "node scripts/version.mjs set",
     "test": "vitest run",
     "test:watch": "vitest"
   },

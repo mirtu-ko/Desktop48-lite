@@ -11,3 +11,8 @@ src-tauri/gen/
 # 本地构建的安装包副本
 /bundle/
 *.dmg
+
+# NSH
+.tools/nsh/
+apps/desktop48/
+target/
