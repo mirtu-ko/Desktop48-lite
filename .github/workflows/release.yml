@@ -3,7 +3,7 @@ name: Release
 on:
   workflow_dispatch:
   push:
-    tags: ['v*']
+    tags: ['nsh-v*']
 
 permissions:
   contents: write
@@ -62,8 +62,8 @@ jobs:
         shell: bash
         run: |
           version=$(node -p "require('./nsh.json').version")
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            tag="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" == refs/tags/nsh-v* ]]; then
+            tag="${GITHUB_REF_NAME#nsh-v}"
             if [ "$version" != "$tag" ]; then
               echo "nsh.json version ($version) != tag ($tag)" >&2
               exit 1
@@ -91,17 +91,17 @@ jobs:
               app="dist/${{ matrix.name }}/Desktop48 lite.app"
               test -d "$app"
               # 未配置 Apple Developer ID 时为 ad-hoc 签名（--sign -）；正式签名/公证见发行说明。
-              ditto -c -k --keepParent "$app" "release/Desktop48-lite-${VERSION}-macos-universal.zip"
+              ditto -c -k --keepParent "$app" "release/Desktop48-lite-NSH-preview-${VERSION}-macos-universal.zip"
               ;;
             windows)
               archive=$(find "dist/${{ matrix.name }}" -maxdepth 3 -type f -name '*.zip' | head -n 1)
               test -n "$archive"
-              cp "$archive" "release/Desktop48-lite-${VERSION}-windows-x64.zip"
+              cp "$archive" "release/Desktop48-lite-NSH-preview-${VERSION}-windows-x64.zip"
               ;;
             linux)
               archive=$(find "dist/${{ matrix.name }}" -maxdepth 3 -type f -name '*.tar.gz' | head -n 1)
               test -n "$archive"
-              cp "$archive" "release/Desktop48-lite-${VERSION}-linux-x64.tar.gz"
+              cp "$archive" "release/Desktop48-lite-NSH-preview-${VERSION}-linux-x64.tar.gz"
               ;;
           esac
           ls -la release
@@ -115,7 +115,7 @@ jobs:
 
   publish:
     needs: package
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/nsh-v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -133,5 +133,5 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" artifacts/* --clobber
           else
-            gh release create "$tag" artifacts/* --title "Desktop48 lite $tag" --notes-file docs/release-notes.md
+            gh release create "$tag" artifacts/* --prerelease --title "Desktop48 lite NSH 预览版 ${tag#nsh-v}" --notes-file docs/release-notes.md
           fi

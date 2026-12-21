@@ -1,10 +1,10 @@
-# Desktop48 lite 0.3.0 发行说明
+# Desktop48 lite NSH 预览版发行说明
 
 版本：`0.3.0`（build `1`） · 应用身份：`com.desktop48.nsh` · 运行时：Native Shell 0.10.1
 
-从 0.3.0 起，NSH 客户端（应用身份 `com.desktop48.nsh`）成为新的发布客户端，与旧 Tauri 2 +
-Vue 3 客户端（`com.desktop48.lite`）**各自使用独立数据目录**。两者数据格式兼容，可同时安装，
-但**不会自动共享或迁移数据**。
+本说明对应 NSH 预览版（0.3.0，分支 `nsh/main`，应用身份 `com.desktop48.nsh`）。NSH 暂不替代正式版；
+仓库 `main` 上的旧 Tauri 2 + Vue 3 客户端（`com.desktop48.lite`，`v0.2.x`）继续作为正式版发布。
+两者**各自使用独立数据目录**，数据格式兼容、可同时安装，但**不会自动共享或迁移数据**。
 
 ## 功能概览
 
@@ -29,7 +29,7 @@ Vue 3 客户端（`com.desktop48.lite`）**各自使用独立数据目录**。�
 
 ## 安装与数据迁移
 
-1. 安装 0.3.0：macOS 将 `Desktop48 lite.app` 拖入「应用程序」；Windows 运行安装包；
+1. 安装 NSH 预览版 0.3.0：macOS 将 `Desktop48 lite.app` 拖入「应用程序」；Windows 运行安装包；
    Linux 使用对应软件包。新版与旧 Tauri 版是不同 app id，可并存，不会覆盖旧版。
 2. 首次启动使用全新数据目录：
    - macOS `~/Library/Application Support/com.desktop48.nsh`，

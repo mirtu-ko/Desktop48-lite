@@ -1,7 +1,7 @@
 # Desktop48 lite
 
-口袋48 的桌面客户端。自 0.3.0 起使用 Native Shell（NSH 0.10）构建：TSX 界面 + 共享 Rust
-核心 `crates/desktop48-core`；旧 Tauri 2 + Vue 3 客户端停止构建与发布。
+口袋48 的桌面客户端 **NSH 预览版**（TSX 界面 + 共享 Rust 核心 `crates/desktop48-core`）。
+本分支 `nsh/main` 用于持续迭代预览版本，暂不替代正式版；仓库 `main` 上仍是旧 Tauri 2 + Vue 3 正式客户端（`v0.2.x`）。两者应用身份与数据目录独立，可同时安装。
 
 ## 功能
 
@@ -56,9 +56,9 @@ cd apps/desktop48
 npm run check
 ```
 
-CI 见 `.github/workflows/ci.yml`（macOS / Windows / Linux 矩阵），打 `v*` 标签由
-`.github/workflows/release.yml` 打包并发布 GitHub Release。本地检查脚本优先使用
-`.tools/nsh/bin/nsh`，否则回退 PATH 上的 `nsh`。
+CI 见 `.github/workflows/ci.yml`（仅 `nsh/main` 分支与 PR，macOS / Windows / Linux 矩阵）；打
+`nsh-v*` 标签由 `.github/workflows/release.yml` 打包并发布 **NSH 预览版** GitHub pre-release（与正式版 `v*` 标签隔离）。
+本地检查脚本优先使用 `.tools/nsh/bin/nsh`，否则回退 PATH 上的 `nsh`。
 
 ## 结构
 

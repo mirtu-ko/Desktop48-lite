@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [nsh/main]
     paths:
       - "apps/desktop48/**"
       - "crates/desktop48-core/**"

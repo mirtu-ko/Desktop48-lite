@@ -1,7 +1,7 @@
 # 架构：共享核心与 NSH 客户端
 
-自 0.3.0 起，NSH 客户端（`apps/desktop48/`）与共享核心（`crates/desktop48-core/`）是唯一构建与
-发布的客户端；旧 Tauri 2 + Vue 3 客户端停止构建与发布。共享逻辑只向
+NSH 客户端（`apps/desktop48/`）与共享核心（`crates/desktop48-core/`）在预览分支 `nsh/main`
+上持续迭代，暂不替代正式版；仓库 `main` 仍是旧 Tauri 2 + Vue 3 正式客户端（`v0.2.x`）。共享逻辑只向
 `crates/desktop48-core` 沉淀，TSX 侧不为双轨兼容设计。
 
 ## 总览
@@ -100,7 +100,7 @@
   临时目录）；只有真实 NSH 数据目录启用旧 Electron 导入。
 - `lib.rs`：注册 `Desktop48Backend`、探测用 `Probe` / `Counter` / `Badge`。
 
-数据目录语义（0.3.0 正式切换后）：`nsh.json` 使用 `com.desktop48.nsh`，使用独立数据目录：
+数据目录语义（NSH 预览版）：`nsh.json` 使用 `com.desktop48.nsh`，使用独立数据目录：
 0700/0600 权限、`.desktop48.lock` 独占锁、首次接管备份与 marker、损坏保护、外部修改检测；
 设置页展示数据目录、健康状态与还原点恢复入口。旧 Tauri 版（`com.desktop48.lite`）的数据
 目录不受影响，也不自动导入；旧 Electron 目录仅在全新数据目录时一次性导入。预览期遗留的
@@ -171,7 +171,7 @@
 Cargo workspace 根清单在仓库根 `Cargo.toml`，统一管理 `desktop48-core` 与
 `desktop48-native` 的依赖与 `Cargo.lock`；扩展只负责 nshm 绑定，不复制领域逻辑。
 
-CI 见 `.github/workflows/ci.yml`（macOS / Windows / Linux 矩阵），发布由 `.github/workflows/release.yml`（`v*` 标签）完成。
+CI 见 `.github/workflows/ci.yml`（仅 `nsh/main` 分支与 PR，macOS / Windows / Linux 矩阵），预览版发布由 `.github/workflows/release.yml`（`nsh-v*` 标签，pre-release）完成；正式版仍由 `main` 的旧版工作流发布。
 
 ## 生产接管
 

@@ -1,7 +1,7 @@
 # Desktop48 lite · NSH 客户端
 
-Native Shell（NSH）客户端，自 0.3.0 起作为唯一构建与发布客户端。应用名 `Desktop48 lite`，
-应用身份 `com.desktop48.nsh`，运行时 NSH 0.10.1。
+Native Shell（NSH）预览客户端，由 `nsh/main` 分支持续迭代，暂不替代正式版（旧 Tauri 2 + Vue 3
+仍在 `main` 发布 `v0.2.x`）。应用名 `Desktop48 lite`，应用身份 `com.desktop48.nsh`，运行时 NSH 0.10.1。
 
 ## 目录结构
 
