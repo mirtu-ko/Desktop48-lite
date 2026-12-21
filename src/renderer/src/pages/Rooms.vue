@@ -17,6 +17,7 @@ import type { InputInstance } from 'element-plus'
 import type { Component, ComponentPublicInstance, VNode } from 'vue'
 import { MESSAGE_FONT_TIERS } from '@common/app-config'
 import { ArrowRight, Calendar, ChatDotRound, Check, Close, Delete, DocumentCopy, Lock, Microphone, Picture, Refresh, StarFilled, VideoCamera } from '@element-plus/icons-vue'
+import LiveGiftPanel from '@renderer/components/player/LiveGiftPanel.vue'
 import RoomAlbum from '@renderer/components/rooms/RoomAlbum.vue'
 import RoomDateDialog from '@renderer/components/rooms/RoomDateDialog.vue'
 import RoomEssenceDialog from '@renderer/components/rooms/RoomEssenceDialog.vue'
@@ -38,7 +39,7 @@ import { useMemberDetail } from '@renderer/composables/use-member-detail'
 import { useMemberDirectoryStore } from '@renderer/stores/member-directory'
 import { useFollowedMembersStore } from '@renderer/stores/member-flags'
 import { ensureMessageFontSize, messageFontSize, setMessageFontSize } from '@renderer/stores/message-font'
-import { markRoomRead, unreadChannelOf, unreadCountOf } from '@renderer/stores/pocket-unread'
+import { markAllRoomsRead, markRoomRead, unreadChannelOf, unreadCountOf, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
 import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { copyText } from '@renderer/utils/clipboard'
@@ -113,6 +114,8 @@ const {
   qchatHint,
   qchatOptIn,
   canSpeak,
+  canSendGift,
+  currentChannelId,
   connectRoomQChat,
   disconnectRoomQChat,
   sendBusy,
@@ -187,6 +190,35 @@ const displayRooms = computed(() => rooms.value.map(room => ({
 })))
 /** 头部置顶按钮的当前态：入口与左列标记共用同一份名单 */
 const selectedRoomPinned = computed(() => !!selectedRoom.value && isRoomPinned(selectedRoom.value.userId))
+
+/**
+ * 左列头部「全部标为已读」：范围是整个未读镜像（关注成员全集，大 / 小房间一起清）。
+ * 文案报「有未读的房间数」而不是条数——角标单频道一页封顶，报总数会失真。
+ */
+const { unreadRooms } = usePocketUnreadStore()
+const unreadRoomCount = computed(() => Object.values(unreadRooms.value).filter(entry => entry.count > 0).length)
+const markAllReadHint = computed(() => unreadRoomCount.value > 0
+  ? `全部标为已读（${unreadRoomCount.value} 个房间有未读）`
+  : '暂无未读')
+const markAllReadBusy = ref(false)
+
+async function onMarkAllRoomsRead() {
+  if (markAllReadBusy.value || unreadRoomCount.value === 0)
+    return
+  markAllReadBusy.value = true
+  try {
+    const result = await markAllRoomsRead()
+    if (!result) {
+      ElMessage.error('一键已读失败，请稍后重试')
+      return
+    }
+    if (result.rooms > 0)
+      ElMessage.success(`已将 ${result.rooms} 个房间标为已读`)
+  }
+  finally {
+    markAllReadBusy.value = false
+  }
+}
 
 /** 当前房间成员的入团时间；名录未同步或查不到时为空，起点回落到归档日 */
 const roomJoinTime = ref('')
@@ -1790,6 +1822,42 @@ const newMsgFloatStyle = computed(() => ({
   bottom: `${12 + (composerVisible.value ? composerHeight.value : 0)}px`,
 }))
 
+// ===== 房间送礼 =====
+/**
+ * 入口只看 room/info 明确的 sendGift === true（canSendGift）；面板打开期间权限、账号、
+ * 当前频道或房间可用性任一变化都立即关闭，旧房间的礼物选择不能带到新房间。
+ */
+const giftPanel = ref<InstanceType<typeof LiveGiftPanel>>()
+const giftOpen = ref(false)
+const giftAccount = computed(() => pocketAccountKey(pocketAuthState.value))
+/** 面板贴在输入条上方：输入条在文档流里而非浮层，用实测高度换算成底边避让量 */
+const roomGiftLayerStyle = computed(() => ({ '--dm-compose-clearance': `${composerHeight.value}px` }))
+watch([giftAccount, currentChannelId], () => {
+  giftOpen.value = false
+}, { flush: 'sync' })
+// 权限收回或输入条隐藏时，发送中 / 结果页保留面板让用户看到结果；与直播侧 hasOrder 口径一致。
+watch([canSendGift, composerVisible], () => {
+  if ((!canSendGift.value || !composerVisible.value) && !giftPanel.value?.hasOrder)
+    giftOpen.value = false
+}, { flush: 'sync' })
+
+function toggleGiftPanel() {
+  if (giftPanel.value?.sending)
+    return
+  if (!loggedIn.value || !composerVisible.value || !canSendGift.value || !currentChannelId.value)
+    return
+  giftOpen.value = !giftOpen.value
+}
+
+useEventListener(window, 'pointerdown', (event: PointerEvent) => {
+  if (!giftOpen.value || giftPanel.value?.sending || !(event.target instanceof Element))
+    return
+  // 面板与礼物入口自己处理；其余任意位置（含输入框）点击都收起，发送中除外
+  if (event.target.closest('.gift-panel, .room-gift-toggle'))
+    return
+  giftOpen.value = false
+})
+
 // ===== 复制（hover 按钮 + 右键菜单）=====
 /** 右键菜单的目标：消息（回复 / 复制 / 删除）或左列房间条目（置顶 / 标已读） */
 type RoomMenuTarget
@@ -2209,19 +2277,37 @@ onMounted(() => {
               </p>
             </el-tooltip>
           </div>
-          <el-tooltip content="刷新列表与直播状态" placement="top">
-            <el-button
-              class="side-refresh"
-              size="small"
-              circle
-              :loading="loading || liveRefreshing"
-              @click="load()"
-            >
-              <el-icon v-if="!loading && !liveRefreshing">
-                <Refresh />
-              </el-icon>
-            </el-button>
-          </el-tooltip>
+          <div class="side-head-actions">
+            <!-- 一键已读：刷新左侧的紧凑图标钮；置灰态保留占位，不让刷新钮在有无未读间左右跳 -->
+            <el-tooltip :content="markAllReadHint" placement="top">
+              <span class="side-mark-all-wrap">
+                <el-button
+                  class="side-mark-all"
+                  size="small"
+                  circle
+                  :loading="markAllReadBusy"
+                  :disabled="markAllReadBusy || unreadRoomCount === 0"
+                  :aria-label="markAllReadHint"
+                  @click="onMarkAllRoomsRead"
+                >
+                  <MediaIcon v-if="!markAllReadBusy" name="checkDouble" :size="14" />
+                </el-button>
+              </span>
+            </el-tooltip>
+            <el-tooltip content="刷新列表与直播状态" placement="top">
+              <el-button
+                class="side-refresh"
+                size="small"
+                circle
+                :loading="loading || liveRefreshing"
+                @click="load()"
+              >
+                <el-icon v-if="!loading && !liveRefreshing">
+                  <Refresh />
+                </el-icon>
+              </el-button>
+            </el-tooltip>
+          </div>
         </header>
 
         <!-- 房间 / 消息两栏切换：未读点分别在两个入口上（房间数 / 私信有无未读） -->
@@ -2922,6 +3008,18 @@ onMounted(() => {
                   >
                     断开连接
                   </el-button>
+                  <button
+                    v-if="canSendGift"
+                    type="button"
+                    class="composer-gift room-gift-toggle"
+                    :class="{ 'is-on': giftOpen }"
+                    :aria-expanded="giftOpen"
+                    :title="giftOpen ? '收起礼物' : '送礼物'"
+                    :aria-label="giftOpen ? '收起礼物' : '送礼物'"
+                    @click="toggleGiftPanel"
+                  >
+                    <MediaIcon name="gift" />
+                  </button>
                   <el-input
                     ref="draftInput"
                     v-model="draft"
@@ -2956,6 +3054,23 @@ onMounted(() => {
                     {{ sendButtonLabel }}
                   </el-button>
                 </div>
+              </div>
+
+              <!-- 房间送礼面板：复用直播礼物面板的交互，但按 room/info 的房主与 sendGift 权限独立加载 -->
+              <div
+                v-if="giftOpen && currentChannelId && (canSendGift || giftPanel?.hasOrder)"
+                class="room-gift-layer"
+                :style="roomGiftLayerStyle"
+              >
+                <LiveGiftPanel
+                  ref="giftPanel"
+                  kind="room"
+                  :channel-id="currentChannelId"
+                  :account="giftAccount"
+                  :can-send="canSendGift"
+                  :nickname="pocketAuthState.nickname || pocketAuthState.mobileMasked || pocketAuthState.userId"
+                  @close="giftOpen = false"
+                />
               </div>
 
               <!-- 列表里有内容时状态贴底提示；列表为空时中部空态已承担展示，避免同一句出现两次 -->
@@ -3231,6 +3346,19 @@ onMounted(() => {
   font-size: 11px;
   line-height: 1.4;
   color: var(--el-text-color-secondary);
+}
+
+/* 左列头部的操作组（全部已读 + 刷新）：组内 4px，不再吃 header 的 10px gap，
+   240px 最窄宽度下仍给标题 / 副标题留余量 */
+.side-head-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.side-mark-all-wrap {
+  display: inline-flex;
 }
 
 .side-warn {
@@ -3876,6 +4004,20 @@ onMounted(() => {
   /* 工具条按「列宽」而非「窗口宽」降级：右侧信息栏在 960px 出进，两者不是一条线。
    * layout containment 会让这里成为 absolute 的包含块，列内浮层需 Teleport 到 body */
   container-type: inline-size;
+}
+
+/* 房间礼物浮层：铺满聊天列作为面板的定位容器（面板相对它贴左下、在输入条上方展开），不拦截空白处点击。
+ * 面板自身的尺寸与浅色房间主题令牌都在 LiveGiftPanel 的 room 变体内，这里只负责位置；
+ * 底边避让量由输入条实测高度写入 --dm-compose-clearance，面板始终悬在输入条上方。 */
+.room-gift-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 33;
+  pointer-events: none;
+
+  :deep(.gift-panel) {
+    pointer-events: auto;
+  }
 }
 
 /* 频道页签（大房间 / 小房间）：落在头部右侧，显示服务端真实频道名。
@@ -4984,6 +5126,40 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.composer-gift {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 50%;
+  color: var(--el-text-color-regular);
+  background: var(--el-fill-color-blank);
+  font-size: 17px;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    box-shadow 0.15s ease;
+
+  &:hover {
+    color: color-mix(in srgb, var(--color-gifts) 52%, var(--ink-deep));
+    border-color: color-mix(in srgb, var(--color-gifts) 42%, transparent);
+    background: color-mix(in srgb, var(--color-gifts) 10%, transparent);
+  }
+
+  &.is-on {
+    color: #fff;
+    border-color: var(--color-gifts);
+    background: var(--color-gifts);
+    box-shadow: 0 2px 6px -2px color-mix(in srgb, var(--color-gifts) 55%, transparent);
+  }
 }
 
 /* 发送钮定宽：文案在「发送 / 发送中 / 冷却倒数」之间切换，宽度跳变会抖 */

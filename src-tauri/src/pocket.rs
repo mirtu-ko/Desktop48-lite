@@ -1126,10 +1126,25 @@ impl PocketAccount {
         profile: &str,
         extra: &[(&str, &str)],
     ) -> Result<Envelope, String> {
+        self.post_with_client(&self.http, url, body, token, profile, extra)
+            .await
+    }
+
+    /// 与 [`Self::post`] 共用同一套会话防护，但允许调用方指定客户端：送礼必须用一次性连接
+    /// （不跟随重定向、不复用连接），避免 Chromium/连接池在超时后重发 POST 造成重复扣费。
+    async fn post_with_client(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        body: &Value,
+        token: Option<&str>,
+        profile: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<Envelope, String> {
         if !url.starts_with(ORIGIN) {
             return Err("账号接口地址越界".to_string());
         }
-        let request = self.http.post(url);
+        let request = client.post(url);
         let _ = profile; // 身份已收敛为单档，保留形参只为不改调用点
         // 请求发起时的会话快照：回包只能更新「当前激活会话」的签名密钥 / 资料，
         // 账号切换后旧会话的回包必须被丢弃（防止串号）。
@@ -1211,6 +1226,39 @@ impl PocketAccount {
             return Err(format!("接口异常（HTTP {}）", status.as_u16()));
         }
         serde_json::from_str::<Envelope>(&text).map_err(|err| format!("接口返回数据异常: {err}"))
+    }
+
+    /// 礼物域普通请求：带指定 token 调 pocketapi，返回原始信封（失效状态由业务层统一处理）。
+    pub(crate) async fn post_gift(
+        &self,
+        url: &str,
+        body: &Value,
+        token: &str,
+    ) -> Result<Envelope, String> {
+        let profile = self.current_profile();
+        self.post(url, body, Some(token), profile, &[]).await
+    }
+
+    /// 送礼提交：一次性客户端 + 禁用重定向，请求只可能发出一次。
+    pub(crate) async fn post_gift_send(
+        &self,
+        url: &str,
+        body: &Value,
+        token: &str,
+    ) -> Result<Envelope, String> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
+            .build()
+            .map_err(|err| format!("HTTP 客户端初始化失败: {err}"))?;
+        let profile = self.current_profile();
+        self.post_with_client(&client, url, body, Some(token), profile, &[])
+            .await
+    }
+
+    /// 当前账号凭证目录（礼物待核对 / 理性消费免提醒记录按账号分文件存这里）。
+    pub fn data_dir(&self) -> &Path {
+        &self.dir
     }
 
     /// 房间域用的 POST：未登录返回 `Ok(None)`；token 失效走统一 expire。

@@ -27,9 +27,10 @@ import { useVideoRotation } from '@renderer/composables/use-video-rotation'
 import Apis from '@renderer/services/apis'
 import EventBus from '@renderer/services/event-bus'
 import { loadLiveResult } from '@renderer/services/live-result'
+import { resolveMemberRoomChannel } from '@renderer/services/room-channel'
 import { danmakuPlacement, ensureDanmakuPlacement, setDanmakuPlacement } from '@renderer/stores/danmaku-placement'
 import { useLiveStatusStore } from '@renderer/stores/live-status'
-import { pocketAuthState } from '@renderer/stores/pocket-auth'
+import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { debugLog } from '@renderer/utils/debug'
 import { describeLoadFailure, getStreamRetryDelay, isEndedLiveDetail, isLiveEndedMessage, isLiveRemovedMessage, isRetryableStreamError, isRiskCooldownError, resolveRecordSourceUrl } from '@renderer/utils/live-stream'
 import { flushPlayDuration, markPlayDurationStarted } from '@renderer/utils/play-duration'
@@ -44,6 +45,7 @@ import { useDocumentVisibility, useIntervalFn, useOnline } from '@vueuse/core'
 import { ElMessage } from 'element-plus'
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import DanmakuBubbles from './DanmakuBubbles.vue'
+import LiveGiftPanel from './LiveGiftPanel.vue'
 import MiniControls from './MiniControls.vue'
 import PlayerLoading from './PlayerLoading.vue'
 import RadioStage from './RadioStage.vue'
@@ -251,6 +253,59 @@ const session = useLiveSession({
 const { localPlaybackUrl, coverImage, realName, carousels, carouselTime, chatroomId, ownerUserId, activeRtmpUrl } = session
 const { activeStreamSource, activeBilibiliQn } = session
 const { activeBilibiliQualities, activeBilibiliMaxQn, preferredBilibiliQn, switchBilibiliQuality } = session
+
+// ── 成员房间禁言检测（限制直播弹幕发送）──────────────────────────
+// 与房间页（Rooms.vue）同一判据：room/info 的 userFunction.sendText === false 表示当前账号
+// 在该成员房间被禁言（房间级或个人禁言都被服务端合并进这个布尔值）。未知（未取到 / 接口失败 /
+// 没有成员房间）一律按可发言处理，交给服务端兜底——不能把「没查到」当成「被禁言」。
+const roomMuted = ref(false)
+/** 检测序号：换场 / 换号 / 重复检测时旧回包作废，不能覆盖新的禁言态 */
+let roomMuteToken = 0
+
+/**
+ * 检测当前账号是否在（当前直播对应的）成员房间被禁言。
+ * 仅个人直播有口袋弹幕与成员房间：房主 userId 来自直播详情，经 room-channel（与房间页 / 成员详情卡
+ * 共用缓存的频道解析）拿到大房间频道后再拉 room/info 权限。
+ */
+async function detectMemberRoomMute(): Promise<boolean | null> {
+  const token = ++roomMuteToken
+  const ownerId = ownerUserId.value
+  const account = pocketAccountKey(pocketAuthState.value)
+  if (props.source !== 'user' || !pocketAuthState.value.loggedIn || !ownerId) {
+    roomMuted.value = false
+    return false
+  }
+  let muted = false
+  try {
+    const channel = await resolveMemberRoomChannel(ownerId)
+    if (channel) {
+      const permission = await window.mainAPI.pocketGetRoomPermissions(channel.channelId)
+      // 房间关闭后 jump 退到直播频道（hasMsgBoard=false、userFunction 不可作禁言判据），
+      // 那不是成员房间本身，不能据此拦弹幕；正常房间只认 sendText === false
+      muted = permission?.hasMsgBoard !== false && permission?.sendText === false
+    }
+  }
+  catch (error) {
+    debugLog('live', `①直播:成员房间禁言检测失败，按可发言处理 ${error}`)
+  }
+  // 回包期间切场 / 换号 / 又发起了一轮检测：旧结论既不写回状态，也不作为发送拦截依据返回
+  if (token !== roomMuteToken || ownerUserId.value !== ownerId || pocketAccountKey(pocketAuthState.value) !== account)
+    return null
+  roomMuted.value = muted
+  return muted
+}
+
+// 房主 / 登录账号 / 直播来源变化即重检：登录态异步到达时也能从「未知」补成准确结论
+watch(
+  [ownerUserId, () => pocketAccountKey(pocketAuthState.value), () => props.source],
+  () => {
+    // 换身份 / 换场先回到「未知 = 可发言」，等新回包再落结论，避免旧禁言态残留
+    roomMuted.value = false
+    void detectMemberRoomMute()
+  },
+  { immediate: true },
+)
+
 /** 源角标：公演显示 48 源 / B 站源；B 站关注直播固定显示 B 站源；个人直播不显示 */
 const streamSourceLabel = computed(() => {
   if (props.source === 'bilibili')
@@ -485,8 +540,47 @@ const canSendDanmaku = computed(() => props.source === 'user'
   && !!pocketChatroomId.value
   && !liveEnded.value
   && !loadFailed.value)
-/** 输入条展开态：隐藏消息时收起（气泡层已收，输入条没有落点） */
-const danmakuComposeOpen = computed(() => canSendDanmaku.value && danmakuEnabled.value && composing.value)
+/** 输入条展开态：隐藏消息时收起（气泡层已收，输入条没有落点）；禁言态同样不展开 */
+const danmakuComposeOpen = computed(() => canSendDanmaku.value && danmakuEnabled.value && composing.value && !roomMuted.value)
+
+/** 禁言提示节流：连点发送入口时只每 3s 提示一次，不堆一屏 toast */
+let roomMuteToastAt = 0
+function notifyRoomMuted(): void {
+  const now = Date.now()
+  if (now - roomMuteToastAt < 3000)
+    return
+  roomMuteToastAt = now
+  ElMessage.warning('你已被禁言，暂时不能发送弹幕')
+}
+
+// 检测到禁言时收起已展开的输入条并告知原因（例如输入到一半被禁言）
+watch(roomMuted, (muted) => {
+  if (!muted || !composing.value)
+    return
+  composing.value = false
+  notifyRoomMuted()
+})
+
+// 礼物面板仅在登录后的个人直播和电台中提供，账号或场次变化时丢弃旧选择。
+const canGift = computed(() => props.source === 'user' && pocketAuthState.value.loggedIn && !liveEnded.value && !loadFailed.value)
+const giftAccount = computed(() => pocketAccountKey(pocketAuthState.value))
+const giftPanel = ref<InstanceType<typeof LiveGiftPanel>>()
+const giftOpen = ref(false)
+watch([giftAccount, () => props.liveId], () => {
+  giftOpen.value = false
+}, { flush: 'sync' })
+watch(canGift, (allowed) => {
+  if (!allowed && !giftPanel.value?.hasOrder)
+    giftOpen.value = false
+}, { flush: 'sync' })
+
+function toggleGiftPanel() {
+  if (giftPanel.value?.sending)
+    return
+  composing.value = false
+  giftOpen.value = !giftOpen.value
+}
+
 // ── 无操作自动隐藏控件 ──────────────────────────────────────────
 const {
   controlsVisible,
@@ -497,7 +591,7 @@ const {
   onContainerLeave,
 } = usePlayerControlsVisibility({
   isFullscreen,
-  keepVisible: () => !playing.value || danmakuComposeOpen.value || mediaLoading.value || liveEnded.value,
+  keepVisible: () => !playing.value || giftOpen.value || danmakuComposeOpen.value || mediaLoading.value || liveEnded.value,
 })
 
 function onActionsFocusOut(event: FocusEvent) {
@@ -537,9 +631,11 @@ function toggleDanmakuPlacement() {
 /** 弹幕输入条展开时按下画面空白处收起（与录播全部弹幕面板同口径） */
 function onVideoPointerDown(event: PointerEvent) {
   revealControls()
+  const target = event.target as HTMLElement | null
+  if (giftOpen.value && !giftPanel.value?.sending && !target?.closest('.gift-panel, .gift-toggle'))
+    giftOpen.value = false
   if (!danmakuComposeOpen.value)
     return
-  const target = event.target as HTMLElement | null
   if (target?.closest('.danmaku-compose, .mini-controls, .player-actions'))
     return
   composing.value = false
@@ -547,11 +643,24 @@ function onVideoPointerDown(event: PointerEvent) {
 
 /** 展开/收起输入条；若房间消息当前处于隐藏态，点发送时一并开启消息层并聚焦 */
 function toggleDanmakuCompose() {
+  // 成员房间禁言：入口保留（点击给出原因），但不展开输入条；顺带后台复核一次，
+  // 禁言解除后按钮自动恢复可点，不会一直卡在旧的禁言态
+  if (roomMuted.value) {
+    composing.value = false
+    notifyRoomMuted()
+    void detectMemberRoomMute()
+    return
+  }
+  if (giftPanel.value?.sending)
+    return
+  giftOpen.value = false
   const willOpen = !danmakuComposeOpen.value
   composing.value = willOpen
   if (willOpen) {
     if (!danmakuEnabled.value)
       danmakuEnabled.value = true
+    // 展开时后台复核一次：进房时的结论可能已过缓存窗口，期间新加的禁言不应等发送才被拦
+    void detectMemberRoomMute()
     void nextTick(() => inputRef.value?.focus())
   }
 }
@@ -585,8 +694,23 @@ async function submitDanmaku() {
     ElMessage.warning('互动消息尚未连接，请稍后再试')
     return
   }
+  if (roomMuted.value) {
+    composing.value = false
+    notifyRoomMuted()
+    return
+  }
   sending.value = true
   try {
+    // 发言时再检测一次：既拦住「知道禁言后仍点击」，也捕获输入期间刚被禁言的情况；
+    // 返回 null 表示检测在途时已切场 / 换号 / 发起新检测，直接跳过本次发送且不误弹禁言提示
+    const muted = await detectMemberRoomMute()
+    if (muted === null)
+      return
+    if (muted) {
+      composing.value = false
+      notifyRoomMuted()
+      return
+    }
     await sendBarrage(content)
     draft.value = ''
     trackDanmakuSend('ok')
@@ -1444,9 +1568,20 @@ onUnmounted(() => {
         </div>
       </template>
 
+      <LiveGiftPanel
+        v-if="giftOpen && (canGift || giftPanel?.hasOrder)"
+        ref="giftPanel"
+        :can-send="canGift"
+        :live-id="liveId"
+        :account="giftAccount"
+        :nickname="pocketAuthState.nickname || pocketAuthState.mobileMasked || pocketAuthState.userId"
+        @close="giftOpen = false"
+      />
+
       <!-- 控制条：LIVE 状态段走 #leading 插槽；加载 / 失败 / 结束期间整条隐藏 -->
       <MiniControls
         v-if="!mediaLoading && !liveEnded && !loadFailed"
+        :class="{ 'has-gifts': canGift }"
         :playing="playing"
         :muted="muted"
         :volume="volume"
@@ -1465,9 +1600,10 @@ onUnmounted(() => {
           <button
             v-if="canSendDanmaku"
             class="player-capsule__btn danmaku-send-toggle"
-            :class="{ 'is-on': danmakuComposeOpen }"
-            :title="danmakuComposeOpen ? '收起弹幕输入' : '发送弹幕'"
-            :aria-label="danmakuComposeOpen ? '收起弹幕输入' : '发送弹幕'"
+            :class="{ 'is-on': danmakuComposeOpen, 'is-disabled': roomMuted }"
+            :title="roomMuted ? '你已被禁言，暂时不能发送弹幕' : danmakuComposeOpen ? '收起弹幕输入' : '发送弹幕'"
+            :aria-label="roomMuted ? '你已被禁言，暂时不能发送弹幕' : danmakuComposeOpen ? '收起弹幕输入' : '发送弹幕'"
+            :aria-disabled="roomMuted || undefined"
             @click="toggleDanmakuCompose"
           >
             <MediaIcon name="send" />
@@ -1509,6 +1645,19 @@ onUnmounted(() => {
             @click="toggleRankVisible"
           >
             <MediaIcon name="trophy" />
+          </button>
+
+          <!-- 送礼入口：登录后的个人直播可用；面板与前两个面板同一套深色玻璃包装 -->
+          <button
+            v-if="canGift"
+            class="player-capsule__btn gift-toggle"
+            :class="{ 'is-on': giftOpen }"
+            :aria-expanded="giftOpen"
+            :title="giftOpen ? '收起礼物' : '送礼物'"
+            :aria-label="giftOpen ? '收起礼物' : '送礼物'"
+            @click="toggleGiftPanel"
+          >
+            <MediaIcon name="gift" />
           </button>
 
           <span class="live-status">
@@ -1948,6 +2097,17 @@ onUnmounted(() => {
     background: var(--color-lives);
     color: #fff;
   }
+
+  /* 成员房间禁言：视觉置灰但保留点击（点击 toast 说明原因，与未登录弹幕开关同款） */
+  &.is-disabled {
+    opacity: 0.45;
+
+    &:hover,
+    &:active {
+      background: transparent;
+      transform: none;
+    }
+  }
 }
 
 .danmaku-compose {
@@ -2008,6 +2168,46 @@ onUnmounted(() => {
   color: rgba(255, 255, 255, 0.72);
   &.is-on {
     color: var(--brand-secondary);
+  }
+}
+
+/* 送礼默认用互动榜同款金色；弹框展开时与发送弹幕开关同款实色常亮，移入弹框也不回退。 */
+.gift-toggle {
+  color: #f7ba2a;
+
+  &.is-on,
+  &.is-on:hover {
+    background: var(--color-lives);
+    color: #fff;
+  }
+}
+
+/* 送礼可用时，小窗最多 8 个按钮，优先保留时长。 */
+@media (width < 390px) {
+  .has-gifts .live-online {
+    display: none;
+  }
+}
+
+@media (width < 340px) {
+  .has-gifts {
+    --fp-capsule-btn: clamp(20px, calc((100vw - 80px) / 9), 25px);
+
+    .live-label {
+      display: none;
+    }
+
+    .live-status {
+      padding-inline: 4px;
+      gap: 3px;
+      font-size: var(--fp-font-sm);
+    }
+  }
+}
+
+@media (width < 260px) {
+  .has-gifts:has(.danmaku-float-toggle) .live-status {
+    display: none;
   }
 }
 

@@ -10,6 +10,7 @@
 import type { AppConfig, ConfigKey, FloatTopmost } from '@common/app-config'
 import type { BilibiliLiveErrorInfo } from '@common/bilibili-rooms'
 import type { LiveDanmaku } from '@common/live-danmaku'
+import type { GiftPendingReview, LiveGiftCatalog, LiveGiftOrder, LiveGiftQuantities, LiveGiftResult, RoomGiftCatalog, RoomGiftOrder, RoomGiftQuantities, RoomGiftResult } from '@common/live-gift'
 import type { MemberFlag, MemberFlagKind } from '@common/member-flags'
 import type { PocketClientProfileId } from '@common/pocket-client-profile'
 import type {
@@ -381,6 +382,11 @@ export interface PocketRoomChannel {
  */
 export interface PocketRoomPermission {
   sendText: boolean
+  /**
+   * 能否在当前房间送礼（`userFunction.sendGift`）：只认明确的 true；
+   * 字段缺失 / 非布尔 / 请求失败都不能当作可送礼。与能否发言、是否关注、是否实名无关。
+   */
+  sendGift?: boolean
   /** 房间级发言冷却（秒）：禁言房间实测 30，常规房间 10 */
   cdTime: number
   /** 房间身份："0" = 普通成员 */
@@ -626,6 +632,13 @@ export interface PocketRoomReadMark {
   msgTime: number
   msgIdServer: string
 }
+/** 一键已读回执：房间数给提示文案用（角标有封顶，不报条数），频道数供排查 / 测试 */
+export interface PocketMarkAllReadResult {
+  /** 清掉未读的房间数（同一成员的大 / 小房间合并计一次） */
+  rooms: number
+  /** 清掉未读的频道数（大 / 小房间各计一次） */
+  channels: number
+}
 /** 未读全量快照 */
 export interface PocketUnreadBatch {
   rooms: Record<string, PocketUnreadRoomState>
@@ -759,6 +772,30 @@ interface StaticIpcInvokeMap {
    */
   pocketSwitchLinkedAccount: InvokeSpec<[userId: string], PocketAuthState>
 
+  // ===== 直播 / 房间送礼（共用账号级待核对锁与钱包） =====
+  /** 直播礼物目录：只返回展示数据，crm / sendToRoomId 等路由留在 Rust */
+  pocketGetLiveGifts: InvokeSpec<[liveId: string], LiveGiftCatalog>
+  /** 钱包余额（鸡腿）：查询失败返回 undefined（不拖垮目录与背包礼物） */
+  pocketGetLiveGiftBalance: InvokeSpec<[account: string], number | undefined>
+  /** 直播礼物可选数量档位（含自定义开关） */
+  pocketGetLiveGiftQuantities: InvokeSpec<[giftId: string], LiveGiftQuantities>
+  /** 直播送礼：严格校验余额 / 数量 / 实名并核验回执；结果不明时落盘待核对锁 */
+  pocketSendLiveGift: InvokeSpec<[order: LiveGiftOrder], LiveGiftResult>
+  /** 房间礼物目录：收礼人固定为房主，路由不下发渲染层 */
+  pocketGetRoomGifts: InvokeSpec<[channelId: string], RoomGiftCatalog>
+  /** 房间礼物可选数量档位（固定档位 + 自定义，上限 100） */
+  pocketGetRoomGiftQuantities: InvokeSpec<[giftId: string], RoomGiftQuantities>
+  /** 房间送礼：发送前复查 room/info 权限、房主、实名、库存与余额 */
+  pocketSendRoomGift: InvokeSpec<[order: RoomGiftOrder], RoomGiftResult>
+  /** 检查是否需要弹出理性消费提醒；null = 可直接赠送 */
+  pocketCheckGiftConsumeReminder: InvokeSpec<[account: string], string | null>
+  /** 记录「今日不再提醒」（按账号 + 本地自然日） */
+  pocketRememberGiftConsumeReminder: InvokeSpec<[account: string], void>
+  /** 读取当前账号待核对的送礼记录；null = 无 */
+  pocketGetLiveGiftReview: InvokeSpec<[account: string], GiftPendingReview | null>
+  /** 用户核对后显式解除当前账号的待确认锁定 */
+  pocketClearLiveGiftReview: InvokeSpec<[account: string, reviewId: string], void>
+
   // ===== 私信（消息盒） =====
   /** 会话列表首屏 / 下一页；lastTime 省略 = 第一页 */
   pocketGetConversations: InvokeSpec<[lastTime?: number], PocketMessagePage<PocketConversation>>
@@ -841,6 +878,8 @@ interface StaticIpcInvokeMap {
    * 不要在调用方拆成「先取水位、再清零」两次调用
    */
   pocketMarkRead: InvokeSpec<[userId: number, target?: 'room' | 'small'], PocketRoomReadMark | null>
+  /** 一键已读：把所有有未读的频道（含大 / 小房间）一次清零、广播，并把水位推到当下；不返回分割线锚点 */
+  pocketMarkAllRead: InvokeSpec<[], PocketMarkAllReadResult>
   /**
    * 进入房间频道的 QChat 连接（订阅实时消息）。渲染层进房时调用，离房走 Leave；
    * 同一账号多频道复用一条连接，最后一个订阅者离开即断开。

@@ -10,6 +10,7 @@
 pub(super) mod danmaku;
 pub(super) mod data;
 pub(super) mod float;
+pub(super) mod gifts;
 pub(super) mod media;
 pub(super) mod net;
 pub(super) mod player;

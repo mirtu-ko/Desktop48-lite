@@ -1563,6 +1563,8 @@ pub async fn room_permissions(
     let value = json!({
         // 字段缺失（协议变动）时按可发言处理：宁可让服务端拒绝，也不要误判成禁言把用户锁在外面
         "sendText": user_function.get("sendText").and_then(Value::as_bool).unwrap_or(true),
+        // 送礼涉及扣费，口径相反：只有明确的 true 才展示入口，缺失 / 非布尔按不可送处理。
+        "sendGift": user_function.get("sendGift") == Some(&Value::Bool(true)),
         "cdTime": number_of(user_function.get("cdTime")),
         "roomRole": room_role,
         "followFlag": content.get("followFlag").and_then(Value::as_bool).unwrap_or(false),

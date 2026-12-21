@@ -127,6 +127,7 @@ pub const CHANNELS: &[&str] = &[
     "pocketGetRoomLastMessages",
     "pocketUnreadState",
     "pocketMarkRead",
+    "pocketMarkAllRead",
     // 小房间（门禁频道）：发现 / 作废 / 暗号问题 / 门禁定性
     "pocketRefreshSmallChannel",
     "pocketInvalidateSmallChannel",
@@ -145,6 +146,18 @@ pub const CHANNELS: &[&str] = &[
     "pocketGetFanpaiCosts",
     "pocketSubmitFanpaiQuestion",
     "pocketGetSpeakPermission",
+    // 直播 / 房间送礼（共用账号级待核对锁与钱包）
+    "pocketGetLiveGifts",
+    "pocketGetLiveGiftBalance",
+    "pocketGetLiveGiftQuantities",
+    "pocketSendLiveGift",
+    "pocketGetRoomGifts",
+    "pocketGetRoomGiftQuantities",
+    "pocketSendRoomGift",
+    "pocketCheckGiftConsumeReminder",
+    "pocketRememberGiftConsumeReminder",
+    "pocketGetLiveGiftReview",
+    "pocketClearLiveGiftReview",
 ];
 
 /// 独立播放窗（label = `live:<id>` / `playback:<id>`）允许调用的通道。
@@ -189,12 +202,24 @@ const FLOAT_WINDOW_CHANNELS: &[&str] = &[
     "pocketGetAuthState",
     "pocketGetChatroomId",
     "pocketGetLiveResult",
+    // 直播弹幕发送前的成员房间禁言检测（channel 解析 + room/info 权限）
+    "pocketGetRoomChannel",
+    "pocketGetRoomPermissions",
     "pocketDanmakuStart",
     "pocketDanmakuSend",
     "pocketDanmakuStop",
     "danmakuStart",
     "danmakuStop",
     "bilibiliRoomInfos",
+    // 直播送礼（浮窗内的 LivePlayer 同样提供礼物面板）
+    "pocketGetLiveGifts",
+    "pocketGetLiveGiftBalance",
+    "pocketGetLiveGiftQuantities",
+    "pocketSendLiveGift",
+    "pocketCheckGiftConsumeReminder",
+    "pocketRememberGiftConsumeReminder",
+    "pocketGetLiveGiftReview",
+    "pocketClearLiveGiftReview",
 ];
 
 /// 通道是否允许由该窗口发起：`main` 全放行，`live:*` / `playback:*` 只放行
@@ -725,6 +750,7 @@ impl BridgeContext {
             | "pocketCheckRoomAnswer"
             | "pocketUnreadState"
             | "pocketMarkRead"
+            | "pocketMarkAllRead"
             | "pocketGetRoomChannel"
             | "pocketGetRoomChannels"
             | "pocketGetServerChannels"
@@ -744,6 +770,20 @@ impl BridgeContext {
             | "pocketSubmitFanpaiQuestion"
             | "pocketGetSpeakPermission" => {
                 channels::rooms::dispatch(self, channel, args, caller).await
+            }
+            // 礼物域（直播 / 房间送礼与理性消费提醒）
+            "pocketGetLiveGifts"
+            | "pocketGetLiveGiftBalance"
+            | "pocketGetLiveGiftQuantities"
+            | "pocketSendLiveGift"
+            | "pocketGetRoomGifts"
+            | "pocketGetRoomGiftQuantities"
+            | "pocketSendRoomGift"
+            | "pocketCheckGiftConsumeReminder"
+            | "pocketRememberGiftConsumeReminder"
+            | "pocketGetLiveGiftReview"
+            | "pocketClearLiveGiftReview" => {
+                channels::gifts::dispatch(self, channel, args, caller).await
             }
             // 独立播放窗
             "openFloatWindow"

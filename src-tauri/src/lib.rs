@@ -29,6 +29,7 @@ pub mod nim_session;
 pub mod platform;
 pub mod pocket;
 pub mod pocket_fanpai;
+pub mod pocket_gift;
 pub mod pocket_message;
 pub mod power_save;
 pub mod room;

@@ -50,7 +50,7 @@ tauri-plugin-clipboard-manager = "2"
 # 必须第一个注册，第二实例才能在主进程初始化前被拦下并唤回主窗。
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "stream"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "io-util", "sync", "fs"] }
 httpdate = "1"
@@ -59,6 +59,8 @@ base64 = "0.22"
 aes = "0.8"
 flate2 = "1"
 rand = "0.8"
+# 送礼「今日不再提醒」按设备本地自然日失效（yyyy-MM-dd）
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rsa = "0.9"
 axum = "0.8"
 bytes = "1"

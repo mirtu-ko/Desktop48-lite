@@ -193,6 +193,9 @@ const OVERRIDES: Record<string, (...args: any[]) => unknown> = {
   },
   windowIsFullscreen: () => currentWindow().isFullscreen(),
   windowSetTitle: (title: string) => currentWindow().setTitle(String(title)).then(() => null),
+  // Electron 契约里余额查询失败是 undefined；Tauri 的 JSON 通道只能回 null，这里还原口径。
+  pocketGetLiveGiftBalance: async (account: string) =>
+    (await invokeChannel('pocketGetLiveGiftBalance', [account])) ?? undefined,
 }
 
 /** 把 preload 契约装到当前窗口；只应在应用启动时调用一次。 */

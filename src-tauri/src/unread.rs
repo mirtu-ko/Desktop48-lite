@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -87,6 +88,16 @@ pub struct PocketUnreadBatch {
     pub closed_channels: Vec<Value>,
     /// 各频道最新一条消息（房间页左列预览）
     pub previews: Vec<Value>,
+}
+
+/// 一键已读回执：房间数给提示文案用，频道数供排查 / 测试。
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketMarkAllReadResult {
+    /// 清掉未读的房间数（同一成员的大 / 小房间合并计一次）
+    pub rooms: usize,
+    /// 清掉未读的频道数（大 / 小房间各计一次，含无归属频道的孤儿计数）
+    pub channels: usize,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1111,23 +1122,9 @@ impl UnreadTracker {
                     .and_then(Value::as_array)
                     .and_then(|list| list.first())
                     .cloned();
-                let mark = match &newest {
-                    Some(message) => ReadMark {
-                        msg_time: message
-                            .get("msgTime")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0) as i64,
-                        msg_id_server: loose_text(message.get("msgIdServer")),
-                    },
-                    None => ReadMark {
-                        msg_time: now_millis(),
-                        msg_id_server: String::new(),
-                    },
-                };
                 {
                     let mut guard = self.lock();
-                    guard.read_marks.insert(channel.channel_id.clone(), mark);
-                    guard.pending_align.remove(&channel.channel_id);
+                    apply_read_alignment(&mut guard, &channel.channel_id, newest.as_ref());
                 }
                 self.persist();
                 log_line(&format!(
@@ -1149,6 +1146,151 @@ impl UnreadTracker {
             }
         }
         Ok(prev_value)
+    }
+
+    /// 单频道水位对齐：拉一页最新消息，把水位推到当下并失效预览触发锚。
+    async fn align_read_mark(
+        &self,
+        pocket: &PocketAccount,
+        channel: &StoredChannel,
+    ) -> Result<(), String> {
+        let messages = room_messages(
+            pocket,
+            &channel.channel_id,
+            &channel.server_id,
+            0.0,
+            "member",
+        )
+        .await?;
+        let newest = messages
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .cloned();
+        {
+            let mut guard = self.lock();
+            if let Some(newest) = newest.as_ref() {
+                apply_read_alignment(&mut guard, &channel.channel_id, Some(newest));
+            } else {
+                // 请求成功但频道暂无房主发言：不必下一轮强行挂起，只失效触发锚。
+                guard.seen_keys.remove(&channel.channel_id);
+                guard.pending_align.remove(&channel.channel_id);
+            }
+        }
+        if let Ok(mut map) = self.probe_at.lock() {
+            map.insert(channel.channel_id.clone(), Instant::now());
+        }
+        self.persist();
+        log_line(&format!(
+            "[pocket-unread] 一键已读水位对齐完成 channel={} -> {}",
+            channel.channel_id,
+            newest
+                .as_ref()
+                .and_then(|message| message.get("msgTime"))
+                .and_then(Value::as_f64)
+                .map(|time| time.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+        Ok(())
+    }
+
+    /// 频道已删除（小房间被房主更新）：作废对应小房间归属，避免把水位对齐挂在死频道上。
+    fn drop_small_channel_by_channel_id(&self, channel_id: &str) -> bool {
+        let removed = {
+            let mut guard = self.lock();
+            let owner_key = guard
+                .small_channels
+                .iter()
+                .find(|(_, channel)| channel.channel_id == channel_id)
+                .map(|(key, _)| key.clone());
+            match owner_key {
+                Some(key) => {
+                    let channel = guard.small_channels.remove(&key);
+                    if let Some(channel) = &channel {
+                        clear_channel_runtime(&mut guard, &channel.channel_id);
+                    }
+                    channel
+                }
+                None => None,
+            }
+        };
+        match removed {
+            Some(channel) => {
+                if let Ok(mut map) = self.small_discover_at.lock() {
+                    map.remove(&channel.server_id);
+                }
+                self.persist();
+                log_line(&format!(
+                    "[pocket-unread] 一键已读发现小房间已删除，作废归属 channel={}",
+                    channel.channel_id
+                ));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 一键已读：一次清零所有有未读的频道并落盘，再按并发上限逐频道对齐水位。
+    ///
+    /// `on_cleared` 在清零落盘后、对齐开始前调用，让界面与系统角标立即同步消失；
+    /// 对齐失败的频道进入 `pending_align`，下一轮检测先对齐水位再计数，不会「已读复活」。
+    pub async fn mark_all_read<F: FnOnce()>(
+        &self,
+        pocket: &PocketAccount,
+        on_cleared: F,
+    ) -> Result<PocketMarkAllReadResult, String> {
+        let (rooms, targets) = {
+            let mut guard = self.lock();
+            clear_all_unread(&mut guard)
+        };
+        if targets.is_empty() {
+            return Ok(PocketMarkAllReadResult::default());
+        }
+        let channels = targets.len();
+        if let Ok(mut map) = self.mark_epoch.lock() {
+            for (channel_id, _) in &targets {
+                *map.entry(channel_id.clone()).or_insert(0) += 1;
+            }
+        }
+        self.persist();
+        on_cleared();
+        let auth_expired = Arc::new(AtomicBool::new(false));
+        let _ = futures_util::stream::iter(targets.into_iter().map(|(channel_id, channel)| {
+            let auth_expired = Arc::clone(&auth_expired);
+            async move {
+                let Some(channel) = channel else {
+                    return;
+                };
+                if auth_expired.load(Ordering::Relaxed) {
+                    self.lock().pending_align.insert(channel_id);
+                    self.persist();
+                    return;
+                }
+                match self.align_read_mark(pocket, &channel).await {
+                    Ok(()) => {}
+                    Err(err) => {
+                        // 登录过期只影响水位对齐（计数已清零）：不让整批已读报失败，
+                        // 挂起后下一轮先对齐水位；后续频道不再白打接口。
+                        if err.contains("登录已过期") {
+                            auth_expired.store(true, Ordering::Relaxed);
+                        }
+                        if !(err.contains("频道不存在")
+                            && self.drop_small_channel_by_channel_id(&channel_id))
+                        {
+                            self.lock().pending_align.insert(channel_id.clone());
+                            self.persist();
+                            log_line(&format!(
+                                "[pocket-unread] 一键已读后对齐水位失败（下一轮补对齐）{channel_id}: {err}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }))
+        .buffer_unordered(3)
+        .collect::<Vec<_>>()
+        .await;
+        Ok(PocketMarkAllReadResult { rooms, channels })
     }
 
     /// 清空账号相关未读（登出 / token 失效）：清未读计数、水位、触发锚与预览；
@@ -1980,6 +2122,57 @@ fn closed_channel_list(state: &StoredUnread) -> Vec<Value> {
         .collect()
 }
 
+/// 一键已读的同步部分：统计有未读的房间数、取出待对齐频道的归属并一次性清空全部未读计数。
+fn clear_all_unread(guard: &mut StoredUnread) -> (usize, Vec<(String, Option<StoredChannel>)>) {
+    let mut channels_by_id: HashMap<String, StoredChannel> = HashMap::new();
+    for channel in guard
+        .channels
+        .values()
+        .chain(guard.small_channels.values())
+    {
+        if !channel.channel_id.is_empty() {
+            channels_by_id.insert(channel.channel_id.clone(), channel.clone());
+        }
+    }
+    let targets: Vec<(String, Option<StoredChannel>)> = guard
+        .unread_channels
+        .iter()
+        .filter(|(_, entry)| entry.count > 0)
+        .map(|(channel_id, _)| (channel_id.clone(), channels_by_id.get(channel_id).cloned()))
+        .collect();
+    if targets.is_empty() {
+        return (0, targets);
+    }
+    let rooms = aggregate(guard).values().filter(|entry| entry.count > 0).count();
+    for (channel_id, _) in &targets {
+        guard.unread_channels.remove(channel_id);
+    }
+    (rooms, targets)
+}
+
+/// 已读水位对齐成功后的落盘变更：更新水位、解除挂起并失效该频道的预览触发锚。
+///
+/// 预览接口 `msgTime` 恒为 0 时，同文新消息会得到相同的 `msgKey`；不清 `seen_keys`
+/// 下一轮比对会认为预览没变而跳过探测，导致新消息一直不计未读。
+fn apply_read_alignment(state: &mut StoredUnread, channel_id: &str, newest: Option<&Value>) {
+    let mark = match newest {
+        Some(message) => ReadMark {
+            msg_time: message
+                .get("msgTime")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as i64,
+            msg_id_server: loose_text(message.get("msgIdServer")),
+        },
+        None => ReadMark {
+            msg_time: now_millis(),
+            msg_id_server: String::new(),
+        },
+    };
+    state.read_marks.insert(channel_id.to_string(), mark);
+    state.seen_keys.remove(channel_id);
+    state.pending_align.remove(channel_id);
+}
+
 /// 清掉某频道的未读 / 水位 / 触发锚：频道失效或换成新频道时调用，大房间不走这里。
 fn clear_channel_runtime(state: &mut StoredUnread, channel_id: &str) {
     state.unread_channels.remove(channel_id);
@@ -2279,6 +2472,17 @@ impl UnreadStore {
         match self.current_account() {
             Some(account) => account.mark_read(pocket, user_id, target).await,
             None => Ok(None),
+        }
+    }
+
+    pub async fn mark_all_read<F: FnOnce()>(
+        &self,
+        pocket: &PocketAccount,
+        on_cleared: F,
+    ) -> Result<PocketMarkAllReadResult, String> {
+        match self.current_account() {
+            Some(account) => account.mark_all_read(pocket, on_cleared).await,
+            None => Ok(PocketMarkAllReadResult::default()),
         }
     }
 
@@ -2970,4 +3174,83 @@ mod tests {
             Some("UNKNOWN_FUTURE")
         )));
     }
+    #[test]
+    fn clear_all_unread_counts_rooms_and_channels_then_clears() {
+        let mut state = StoredUnread::default();
+        state.channels.insert(
+            "63".to_string(),
+            StoredChannel {
+                server_id: "1".to_string(),
+                channel_id: "ch-big".to_string(),
+                resolved_at: 1,
+                fail_count: None,
+                negative_source: None,
+                gate: None,
+            },
+        );
+        state.small_channels.insert(
+            "63".to_string(),
+            StoredChannel {
+                server_id: "1".to_string(),
+                channel_id: "ch-small".to_string(),
+                resolved_at: 1,
+                fail_count: None,
+                negative_source: None,
+                gate: None,
+            },
+        );
+        state.unread_channels.insert(
+            "ch-big".to_string(),
+            ChannelUnread {
+                count: 2,
+                latest_time: 10,
+            },
+        );
+        state.unread_channels.insert(
+            "ch-small".to_string(),
+            ChannelUnread {
+                count: 1,
+                latest_time: 20,
+            },
+        );
+        // 无归属的孤儿计数仍要清掉并计入频道数，但不产生房间数。
+        state.unread_channels.insert(
+            "ch-orphan".to_string(),
+            ChannelUnread {
+                count: 3,
+                latest_time: 30,
+            },
+        );
+        let (rooms, targets) = clear_all_unread(&mut state);
+        assert_eq!(rooms, 1, "同一成员的大 / 小房间合并为一个房间");
+        assert_eq!(targets.len(), 3);
+        assert!(state.unread_channels.is_empty());
+        assert!(targets.iter().any(|(id, channel)| id == "ch-big" && channel.is_some()));
+        assert!(targets.iter().any(|(id, channel)| id == "ch-small" && channel.is_some()));
+        assert!(targets.iter().any(|(id, channel)| id == "ch-orphan" && channel.is_none()));
+        // 空状态幂等
+        let (rooms, targets) = clear_all_unread(&mut state);
+        assert_eq!(rooms, 0);
+        assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn read_alignment_invalidates_preview_anchor() {
+        let mut state = StoredUnread::default();
+        state.pending_align.insert("ch".to_string());
+        state.seen_keys.insert("ch".to_string(), "same".to_string());
+        let newest = message("m2", 1_000_000, "u1");
+        apply_read_alignment(&mut state, "ch", Some(&newest));
+        assert_eq!(state.read_marks["ch"].msg_time, 1_000_000);
+        assert_eq!(state.read_marks["ch"].msg_id_server, "m2");
+        assert!(!state.seen_keys.contains_key("ch"));
+        assert!(!state.pending_align.contains("ch"));
+
+        // 没有房主发言时只清锚与挂起，水位回落到当前时刻。
+        state.seen_keys.insert("ch".to_string(), "same".to_string());
+        apply_read_alignment(&mut state, "ch", None);
+        assert!(!state.seen_keys.contains_key("ch"));
+        assert!(state.read_marks["ch"].msg_time > 0);
+    }
+
 }

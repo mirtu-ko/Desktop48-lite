@@ -71,6 +71,14 @@ pub(crate) async fn dispatch(
             ctx.publish_unread();
             Ok(mark.unwrap_or(Value::Null))
         }
+        // 一键已读：全部大小房间一次清零并先广播，再逐频道对齐水位（失败的挂起下轮补）
+        "pocketMarkAllRead" => {
+            let result = ctx
+                .unread
+                .mark_all_read(&ctx.pocket, || ctx.publish_unread())
+                .await?;
+            to_value(&result)
+        }
 
         "pocketGetRoomChannel" => {
             let user_id: i64 = arg(args, 0)?;

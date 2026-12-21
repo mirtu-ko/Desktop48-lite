@@ -1040,14 +1040,14 @@ impl BilibiliLive {
                 }
                 Some(cap)
             });
-        if let Some(cap) = available_max_qn {
-            if picked.qn > cap {
-                // 本次请求拿到了比旧上限更高的实际画质，说明上限已过时，放开限制
-                if let Ok(mut caps) = self.inner.quality_caps.lock() {
-                    caps.remove(&real_room_id);
-                }
-                available_max_qn = None;
+        if let Some(cap) = available_max_qn
+            && picked.qn > cap
+        {
+            // 本次请求拿到了比旧上限更高的实际画质，说明上限已过时，放开限制
+            if let Ok(mut caps) = self.inner.quality_caps.lock() {
+                caps.remove(&real_room_id);
             }
+            available_max_qn = None;
         }
         let host = reqwest::Url::parse(&url)
             .ok()
