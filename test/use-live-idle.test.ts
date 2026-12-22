@@ -78,7 +78,7 @@ vi.mock('@renderer/services/apis', () => ({
   },
 }))
 
-vi.mock('@renderer/utils/debug', () => ({ debugLog: vi.fn() }))
+vi.mock('@renderer/utils/debug', () => ({ debugLog: vi.fn(), perfLog: vi.fn() }))
 
 vi.mock('@renderer/composables/use-bilibili-access', () => ({
   useBilibiliAccess: () => ({

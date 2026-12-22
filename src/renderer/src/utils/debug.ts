@@ -31,4 +31,4 @@ import { setVerboseEnabled } from '@common/log'
 
 setVerboseEnabled(import.meta.env.DEV)
 
-export { debugLog } from '@common/log'
+export { debugLog, perfLog } from '@common/log'

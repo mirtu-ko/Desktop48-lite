@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
@@ -26,10 +26,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use serde::Serialize;
+use serde_json::json;
 use tokio::sync::{mpsc, watch};
-use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::app_log::perf_log;
 use crate::net;
 
 pub const SERVER_HOST: &str = "127.0.0.1";
@@ -601,6 +602,7 @@ async fn live_flv(
         );
     }
 
+    let request_started = Instant::now();
     eprintln!(
         "[media] 收到播放请求: /live/{live_id}.flv origin={}",
         origin.unwrap_or("-")
@@ -638,9 +640,42 @@ async fn live_flv(
     match first {
         Ok(Some(Ok(chunk))) => {
             cancel_guard.armed = false;
+            let first_byte_ms = request_started.elapsed().as_millis() as u64;
+            perf_log(
+                "live-stream",
+                json!({
+                    "event": "first-frame",
+                    "liveId": live_id,
+                    "firstByteMs": first_byte_ms,
+                }),
+            );
             // 播放只吃字节：首块里的 elapsed 是录制才要的东西，这里直接丢
-            let stream = tokio_stream::once(Ok::<Bytes, std::io::Error>(chunk.bytes))
-                .chain(ReceiverStream::new(rx).map(|item| item.map(|chunk| chunk.bytes)));
+            let guard = StreamPerfGuard {
+                live_id: live_id.to_string(),
+                started_at: request_started,
+                first_byte_ms,
+                bytes_out: 0,
+            };
+            let stream = futures_util::stream::unfold(
+                (Some(chunk.bytes), ReceiverStream::new(rx), guard),
+                |(first, mut inner, mut guard)| async move {
+                    let next = match first {
+                        Some(bytes) => Some(Ok::<Bytes, std::io::Error>(bytes)),
+                        None => futures_util::StreamExt::next(&mut inner)
+                            .await
+                            .map(|item| item.map(|chunk| chunk.bytes)),
+                    };
+                    match next {
+                        Some(item) => {
+                            if let Ok(bytes) = &item {
+                                guard.bytes_out += bytes.len() as u64;
+                            }
+                            Some((item, (None, inner, guard)))
+                        }
+                        None => None,
+                    }
+                },
+            );
             let mut response = Response::new(Body::from_stream(stream));
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -669,6 +704,32 @@ async fn live_flv(
             let _ = cancel_tx.send(true);
             error_response(StatusCode::GATEWAY_TIMEOUT, "等待直播流超时", origin)
         }
+    }
+}
+
+/// 响应流结束 / 客户端断开时输出一行播放性能汇总。
+struct StreamPerfGuard {
+    live_id: String,
+    started_at: Instant,
+    first_byte_ms: u64,
+    bytes_out: u64,
+}
+
+impl Drop for StreamPerfGuard {
+    fn drop(&mut self) {
+        let duration_ms = self.started_at.elapsed().as_millis() as u64;
+        perf_log(
+            "live-stream",
+            json!({
+                "event": "closed",
+                "liveId": self.live_id,
+                "durationMs": duration_ms,
+                "firstByteMs": self.first_byte_ms,
+                "bytesOut": self.bytes_out,
+                "avgKbps": (self.bytes_out * 8).checked_div(duration_ms).unwrap_or(0),
+                "hasReceivedData": self.bytes_out > 0,
+            }),
+        );
     }
 }
 

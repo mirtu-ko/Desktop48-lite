@@ -4,6 +4,7 @@ import { connectPocketChatroom, disconnectPocketChatroom, sendPocketBarrage } fr
 import type { PocketChatStatus } from '@renderer/services/pocket-chatroom'
 import { ensurePocketAuthState, pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { debugLog } from '@renderer/utils/debug'
+import { startPerfSampler } from '@renderer/utils/perf-sampler'
 import { trackEvent } from '@renderer/utils/umami'
 import { useIntervalFn } from '@vueuse/core'
 import { ElMessage } from 'element-plus'
@@ -86,6 +87,29 @@ export function useLiveDanmaku(options: {
     OVERLAY_TICK_MS,
     { immediate: false },
   )
+
+  // 弹幕吞吐采样（仅开发模式）：每条消息都打日志会淹没终端且自身拖慢渲染，这里每 5s 汇总一行
+  let prevBiliPerf = 0
+  let prevPocketPerf = 0
+  const perfSampler = startPerfSampler('live-danmaku', {
+    enabled: () => activeRoomId !== undefined || activePocketRoomId !== '',
+    extra: (elapsedMs) => {
+      const biliDelta = Math.max(0, receivedCount - prevBiliPerf)
+      const pocketDelta = Math.max(0, pocketReceivedCount - prevPocketPerf)
+      prevBiliPerf = receivedCount
+      prevPocketPerf = pocketReceivedCount
+      const sec = Math.max(elapsedMs, 1) / 1000
+      return {
+        roomId: activeRoomId ?? 0,
+        chatroomId: activePocketRoomId || '',
+        biliTotal: receivedCount,
+        pocketTotal: pocketReceivedCount,
+        biliRate: Number((biliDelta / sec).toFixed(1)),
+        pocketRate: Number((pocketDelta / sec).toFixed(1)),
+        bubbles: danmakuItems.value.length,
+      }
+    },
+  })
 
   /** 口袋弹幕的降级提示只弹一次：重连是常态，反复打扰没有信息量 */
   let pocketWarned = false
@@ -298,7 +322,10 @@ export function useLiveDanmaku(options: {
     },
   )
   // onScopeDispose 而非 onUnmounted：组件作用域与裸 effectScope 都能清理，便于直接单测
-  onScopeDispose(stop)
+  onScopeDispose(() => {
+    perfSampler.stop()
+    stop()
+  })
 
   sync()
 

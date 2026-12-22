@@ -2,7 +2,7 @@
 /**
  * lite 差异（跟版合并时必读）：
  * - 发送：输入条只在「已登录 + 已选房 + 未锁小房间 + 未关房 + chat ready」时挂载；
- *   QChat 仍按需连接（点输入框先确认，会顶掉手机端），不做进房即连。
+ *   QChat 进房即自动订阅（与上游一致），输入条占位文案反映连接状态。
  * - 加载 / 错误文案只渲染一处：列表有内容走底部 .main-foot，列表为空走中部空态。
  * - 关注来源变更统一走 applyRoomFollowSource，不要直接改 room.followSource。
  * - 小房间锁定层两种形态：暗号给输入框，赠送 / 贡献门槛只说明（smallGateNotice，门禁由 Rust 定性）。
@@ -14,7 +14,7 @@ import type { MessageFontSize } from '@common/app-config'
 import type { PocketRoom } from '@renderer/composables/use-pocket-rooms'
 import type { PocketRoomCopyKey, PocketRoomMessageKind, PocketRoomMessageView, PocketRoomQuoteTone } from '@renderer/utils/pocket-room-message'
 import type { InputInstance } from 'element-plus'
-import type { Component, ComponentPublicInstance, VNode } from 'vue'
+import type { Component, ComponentPublicInstance } from 'vue'
 import { MESSAGE_FONT_TIERS } from '@common/app-config'
 import { ArrowRight, Calendar, ChatDotRound, Check, Close, Delete, DocumentCopy, Lock, Microphone, Picture, Refresh, StarFilled, VideoCamera } from '@element-plus/icons-vue'
 import LiveGiftPanel from '@renderer/components/player/LiveGiftPanel.vue'
@@ -44,6 +44,7 @@ import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { copyText } from '@renderer/utils/clipboard'
 import { debugLog } from '@renderer/utils/debug'
+import { startPerfSampler } from '@renderer/utils/perf-sampler'
 import { pocketAvatarUrl } from '@renderer/utils/pocket-avatar'
 import { isPlaceholderText, liveShareTitle, pocketRoomCopyTargets, resolvePocketRoomQuoteTone } from '@renderer/utils/pocket-room-message'
 import { arrivalIdsAfter } from '@renderer/utils/room-arrivals'
@@ -55,7 +56,7 @@ import Tools from '@renderer/utils/tools'
 import { trackEvent } from '@renderer/utils/umami'
 import { useDebounceFn, useDocumentVisibility, useEventListener, useIntersectionObserver, useResizeObserver } from '@vueuse/core'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, h, nextTick, onActivated, onDeactivated, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, h, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 const {
@@ -112,12 +113,9 @@ const {
 
   qchatStatus,
   qchatHint,
-  qchatOptIn,
   canSpeak,
   canSendGift,
   currentChannelId,
-  connectRoomQChat,
-  disconnectRoomQChat,
   sendBusy,
   sendCooldownLeft,
   isOfficialAccount,
@@ -135,8 +133,33 @@ const route = useRoute()
 
 /** 窗口可见性：与 pageActive 合并为 pageVisible */
 const docVisibility = useDocumentVisibility()
-/** 房间页可见性：合并 KeepAlive 激活态与窗口可见性，不可见时暂停左列动效与未读补标 */
+/** 房间页可见性：合并 KeepAlive 激活态与窗口可见性或未读补标 */
 const pageVisible = computed(() => pageActive.value && docVisibility.value === 'visible')
+
+// 房间页性能采样（仅开发模式）：FPS / long task / DOM / heap + 当前消息与房间规模
+let roomPerfSampler: ReturnType<typeof startPerfSampler> | null = null
+watch(pageVisible, (visible) => {
+  if (visible && !roomPerfSampler) {
+    roomPerfSampler = startPerfSampler('room-page', {
+      extra: () => ({
+        rooms: rooms.value.length,
+        messages: messages.value.length,
+        selected: selectedUserId.value ?? 0,
+        status: chatStatus.value,
+        qchat: qchatStatus.value,
+        view: viewMode.value,
+      }),
+    })
+  }
+  else if (!visible && roomPerfSampler) {
+    roomPerfSampler.stop()
+    roomPerfSampler = null
+  }
+}, { immediate: true })
+onUnmounted(() => {
+  roomPerfSampler?.stop()
+  roomPerfSampler = null
+})
 
 /**
  * 「消息」红点：切到房间页 / 登录态变化 / 换号时轻量拉一次消息盒子首页。
@@ -745,12 +768,14 @@ watch([selectedUserId, chatStatus], ([userId, status]) => {
   })
 }, { immediate: true })
 
-/** dev 调试：进入房间后打印归一化消息列表（仅 dev 生效，用来看消息格式与内容） */
+/** dev 调试：进入房间后看消息规模；需要完整消息体时显式开 VITE_ROOM_MESSAGE_DUMP=1 */
 watch(chatStatus, (status) => {
   if (status !== 'ready' || !import.meta.env.DEV)
     return
-  // 深拷贝只该发生在 dev：生产环境 debugLog 是 no-op，JSON 往返纯属浪费
-  debugLog('rooms-page', '进入房间获取的消息列表', JSON.parse(JSON.stringify(messages.value)))
+  if (import.meta.env.VITE_ROOM_MESSAGE_DUMP === '1')
+    debugLog('rooms-page', '进入房间获取的消息列表', JSON.parse(JSON.stringify(messages.value)))
+  else
+    debugLog('rooms-page', `进入房间消息列表就绪：${messages.value.length} 条`)
 })
 // ===== 消息流自动滚底 =====
 // 切房强制回底（新房子的滚动位置没有意义）；同房新消息且本就贴在底部时才拽回，
@@ -1529,7 +1554,7 @@ watch(messages, (list) => {
     flashArrivals(arrivals)
 }, { flush: 'post' })
 
-// ===== 发言输入条（确认连接后在消息区底部常驻）=====
+// ===== 发言输入条（进房自动订阅，消息就绪后在消息区底部常驻）=====
 /** 草稿：按房间（成员 + 大/小房间）分开存，切房回来还在，再切到别处不会串 */
 const drafts = reactive(new Map<string, string>())
 const draftKey = computed(() => `${selectedUserId.value ?? ''}:${viewMode.value}`)
@@ -1551,9 +1576,7 @@ watch(() => pocketAccountKey(pocketAuthState.value), () => {
 
 /**
  * 输入条挂载条件：已登录 + 已选房 + 小房间未锁 + 房间未关。
- *
- * 挂载（composerMounted）与可交互（composerVisible）分开：连接未就绪时输入条仍要在，
- * 用户点它才知道「要先连接」；只有真正能发的时候才可交互（见 composerUsable）。
+ * 连接随进房自动建立；输入条在消息就绪后显示，占位文案反映当前连接状态。
  */
 const composerMounted = computed(() =>
   loggedIn.value
@@ -1584,7 +1607,7 @@ const composerMuted = computed(() => speakBlock.value === 'muted')
 /** 阻断提示节流：反复点输入框时只每 3s 提示一次，不堆一屏 toast */
 let speakBlockToastAt = 0
 
-/** 输入条可交互（不含连接状态）：未连接时点击它用于引导连接；阻断态直接不可交互 */
+/** 输入条可交互（不含连接状态）：阻断态直接不可交互 */
 const composerUsable = computed(() =>
   composerVisible.value
   && !speakBlock.value
@@ -1592,18 +1615,17 @@ const composerUsable = computed(() =>
   && sendCooldownLeft.value === 0,
 )
 
-/** 可发送：已确认连接 + 连接就绪 + 不在发送中 / 冷却中（主进程同口径限流是最终防线） */
+/** 可发送：连接就绪 + 不在发送中 / 冷却中（主进程同口径限流是最终防线） */
 const canSend = computed(() =>
   composerUsable.value
-  && qchatOptIn.value
   && qchatStatus.value === 'connected',
 )
 
-/** 占位文案即状态：未连接时是「点击连接」的引导，连接后是连接状态与冷却倒数 */
+/** 占位文案即状态：未就绪时只提示连接 / 重连，不给点击引导 */
 const composerPlaceholder = computed(() => {
   if (!composerVisible.value)
     return ''
-  // 阻断原因优先于连接状态：连接了也发不出去，别让文案引导用户去建连
+  // 阻断原因优先于连接状态：连接了也发不出去，别让文案引导用户等连接
   if (speakBlock.value === 'unfollowed')
     return '请关注后发言'
   if (speakBlock.value === 'muted')
@@ -1612,8 +1634,6 @@ const composerPlaceholder = computed(() => {
     return '正在发送…'
   if (sendCooldownLeft.value > 0)
     return `发送冷却中（${Math.ceil(sendCooldownLeft.value / 1000)}s）…`
-  if (!qchatOptIn.value)
-    return '点击此处连接房间后发言'
   if (qchatStatus.value === 'connecting')
     return '正在连接房间…'
   if (qchatStatus.value === 'reconnecting')
@@ -1642,61 +1662,12 @@ const sendButtonHint = computed(() => {
     return '正在发送消息'
   if (sendCooldownLeft.value > 0)
     return `发言冷却中，${Math.ceil(sendCooldownLeft.value / 1000)}s 后可继续发送`
-  if (!qchatOptIn.value)
-    return '先点击输入框连接房间，连接后即可发言'
   if (qchatStatus.value !== 'connected')
     return '房间连接未就绪，暂不能发送'
   return '发送消息（也可按 Enter）'
 })
 
-/**
- * 连接确认正文：一句前提 + 两条影响，拆成要点比整段说明更好扫读。
- * 弹窗挂在 body 下，正文样式复用 app.scss 的 .app-confirm-body / .app-confirm-list。
- */
-function connectConfirmBody(): VNode {
-  return h('div', { class: 'app-confirm-body' }, [
-    h('p', { class: 'app-confirm-lead' }, '发言需要以当前账号连接云信 IM。'),
-    h('ul', { class: 'app-confirm-list' }, [
-      h('li', '同一账号只允许一台设备在线, 同时连接会顶掉手机端口袋48'),
-      h('li', '推荐杀掉手机app再连接, 不用时及时断开连接'),
-    ]),
-  ])
-}
-
-/**
- * 连接房间前的确认：发言必须以当前账号登录云信 IM，同账号只允许一台设备在线，
- * 连接后手机（或其他设备）上的口袋48 会被顶下线。确认一次后本窗口内不再打扰。
- */
-async function requestQChatConnection(): Promise<boolean> {
-  if (qchatOptIn.value)
-    return qchatStatus.value !== 'disconnected'
-  try {
-    await ElMessageBox.confirm(
-      connectConfirmBody(),
-      '连接房间',
-      {
-        type: 'warning',
-        customClass: 'app-confirm',
-        modalClass: 'detail-card-overlay',
-        confirmButtonText: '连接并发言',
-        cancelButtonText: '取消',
-      },
-    )
-  }
-  catch {
-    // 用户取消：保持未连接，房间消息仍可正常浏览（HTTP 轮询）
-    return false
-  }
-  const result = await connectRoomQChat()
-  if (!result.ok) {
-    ElMessage.error(result.message || '连接房间失败')
-    return false
-  }
-  draftInput.value?.focus()
-  return true
-}
-
-/** 阻断态点输入框 / 敲 Enter：只解释原因，绝不发起 QChat 建连（建连会顶掉手机端，而这里本就发不出去） */
+/** 阻断态点输入框 / 敲 Enter：只解释原因，不发请求 */
 function noticeSpeakBlock(): void {
   const block = speakBlock.value
   if (!block || Date.now() - speakBlockToastAt < 3000)
@@ -1709,15 +1680,9 @@ function noticeSpeakBlock(): void {
     : '房主已开启全员禁言，暂时不能发言')
 }
 
-/** 未连接时点输入框：先确认再连接，不吞掉用户的输入意图 */
 function onComposerClick(): void {
-  if (speakBlock.value) {
+  if (speakBlock.value)
     noticeSpeakBlock()
-    return
-  }
-  if (!composerUsable.value || qchatOptIn.value)
-    return
-  void requestQChatConnection()
 }
 
 /** Enter 发送；组词中的 Enter 是拼音选字，不是确认 */
@@ -1725,28 +1690,6 @@ function onDraftEnter(event: KeyboardEvent) {
   if (event.isComposing)
     return
   void onSendClick('enter')
-}
-
-/** 输入条上的「断开连接」：回到只看模式（不再顶手机），断开前二次确认 */
-async function onDisconnectClick(): Promise<void> {
-  try {
-    await ElMessageBox.confirm(
-      '断开连接后回到只看模式，手机等其他设备不再被顶下线；房间消息仍通过 HTTP 轮询。',
-      '断开房间连接',
-      {
-        type: 'warning',
-        customClass: 'app-confirm',
-        modalClass: 'detail-card-overlay',
-        confirmButtonText: '断开',
-        cancelButtonText: '取消',
-      },
-    )
-  }
-  catch {
-    return
-  }
-  await disconnectRoomQChat()
-  ElMessage.success('已断开房间连接')
 }
 
 async function onSendClick(via: 'enter' | 'button') {
@@ -1757,11 +1700,13 @@ async function onSendClick(via: 'enter' | 'button') {
     return
   }
   if (!canSend.value) {
-    // 未连接：先引导连接。连接成功后由用户再点一次发送，避免「确认完就误发」
-    if (!qchatOptIn.value)
-      void requestQChatConnection()
-    else if (qchatStatus.value !== 'connected')
-      ElMessage.info(qchatHint.value || '房间正在连接，请稍候')
+    // 连接随进房建立：只在尚未就绪时解释一句
+    if (qchatStatus.value !== 'connected') {
+      const fallback = qchatStatus.value === 'disconnected'
+        ? '房间未连接，暂不能发言'
+        : '房间正在连接，请稍候'
+      ElMessage.info(qchatHint.value || fallback)
+    }
     return
   }
   const text = draft.value.trim()
@@ -2977,8 +2922,7 @@ onMounted(() => {
                 </template>
               </div>
 
-              <!-- 发言输入条：房间就绪后常驻消息区底部。默认不连接云信（只看不挤手机），
-                   点输入框先确认「会挤掉其他登录端」，确认后才建连；回复态在输入行上方显示引用摘要 -->
+              <!-- 发言输入条：房间就绪后常驻消息区底部。进房即订阅，未就绪时占位文案即状态 -->
               <div v-if="composerVisible" ref="composerRef" class="chat-composer">
                 <div v-if="replyTarget" class="composer-reply">
                   <span class="composer-reply-name">回复 {{ replyTarget.senderName }}</span>
@@ -2996,18 +2940,6 @@ onMounted(() => {
                   </button>
                 </div>
                 <div class="composer-row">
-                  <el-button
-                    v-if="qchatOptIn"
-                    class="composer-disconnect"
-                    text
-                    size="small"
-                    type="danger"
-                    title="断开连接（回到只看模式，不再顶手机）"
-                    :disabled="sendBusy"
-                    @click="onDisconnectClick"
-                  >
-                    断开连接
-                  </el-button>
                   <button
                     v-if="canSendGift"
                     type="button"

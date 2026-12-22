@@ -4,7 +4,7 @@ import { effectScope } from 'vue'
 import { BILIBILI_ROOM_RETRY_DELAYS_MS, useBilibiliRoom } from '../src/renderer/src/composables/use-bilibili-room'
 import { trackEvent } from '../src/renderer/src/utils/umami'
 
-vi.mock('@renderer/utils/debug', () => ({ debugLog: vi.fn() }))
+vi.mock('@renderer/utils/debug', () => ({ debugLog: vi.fn(), perfLog: vi.fn() }))
 vi.mock('@renderer/utils/umami', () => ({ trackEvent: vi.fn() }))
 
 const LIVE_SNH: BilibiliRoomInfo[] = [{ roomId: 63727, title: 'SNH48《测试公演》', liveStatus: 1 }]

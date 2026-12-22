@@ -59,6 +59,27 @@ pub fn install(log_dir: &Path) {
         .spawn(move || writer_loop(receiver));
 }
 
+/// 性能采样：单行 JSON + 时间戳；仅 debug 构建输出，release 为 no-op。
+pub fn perf_log(scope: &str, data: serde_json::Value) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let payload = match data {
+        serde_json::Value::Object(mut map) => {
+            map.insert("t".to_string(), serde_json::json!(now));
+            serde_json::Value::Object(map)
+        }
+        other => serde_json::json!({ "t": now, "data": other }),
+    };
+    if let Ok(text) = serde_json::to_string(&payload) {
+        log_line(&format!("[PERF][{scope}] {text}"));
+    }
+}
+
 /// 写一行日志：同时打到 stderr（开发时可见）与日志文件（打包后可见）。
 pub fn log_line(message: &str) {
     eprintln!("{message}");
