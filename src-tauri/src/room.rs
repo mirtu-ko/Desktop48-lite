@@ -1333,6 +1333,75 @@ async fn post_room_info(
     Ok(Some(envelope))
 }
 
+/// 统一解析 `room/info` 的 `channelInfo` + `userChatConfig`：房主反查与发言权限共用，
+/// 大 / 小 / 官方频道一致输出 `channelName` / `ownerName` / `bgImg` / `userChatConfigBgImg` / `bubbleId` 等元数据。
+fn parse_room_info_channel_meta(
+    channel_id: &str,
+    channel_info: &Value,
+    content: &Value,
+) -> serde_json::Map<String, Value> {
+    let info = channel_info.as_object();
+    let get = |key: &str| info.and_then(|object| object.get(key));
+    let resolved_id = match get("channelId") {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Number(number)) if number.as_f64().is_some_and(|value| value.is_finite()) => {
+            number.to_string()
+        }
+        _ => String::new(),
+    };
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "channelId".to_string(),
+        json!(if resolved_id.is_empty() {
+            channel_id.to_string()
+        } else {
+            resolved_id
+        }),
+    );
+    for (key, value) in [
+        ("channelName", read_channel_text(get("channelName"))),
+        ("serverId", read_channel_text(get("serverId"))),
+        ("ownerName", read_channel_text(get("ownerName"))),
+        ("bgImg", read_channel_text(get("bgImg"))),
+        ("functionType", read_channel_text(get("functionType"))),
+    ] {
+        if let Some(value) = value {
+            meta.insert(key.to_string(), json!(value));
+        }
+    }
+    if let Some(owner_id) = parse_positive_integer(get("ownerId")) {
+        meta.insert("ownerId".to_string(), json!(owner_id));
+    }
+    for (key, value) in [
+        (
+            "channelPocketType",
+            read_channel_number(get("channelPocketType")),
+        ),
+        (
+            "pocketAccessMode",
+            read_channel_number(get("pocketAccessMode")),
+        ),
+        ("serverType", read_channel_number(get("serverType"))),
+    ] {
+        if let Some(value) = value {
+            meta.insert(key.to_string(), json!(value));
+        }
+    }
+    let has_msg_board = get("hasMsgBoard")
+        .and_then(Value::as_f64)
+        .map(|value| value > 0.0);
+    meta.insert("hasMsgBoard".to_string(), json!(has_msg_board));
+    let user_chat_config = content.get("userChatConfig").and_then(Value::as_object);
+    let user_chat_get = |key: &str| user_chat_config.and_then(|object| object.get(key));
+    if let Some(bg_img) = read_channel_text(user_chat_get("bgImg")) {
+        meta.insert("userChatConfigBgImg".to_string(), json!(bg_img));
+    }
+    if let Some(bubble_id) = read_channel_text(user_chat_get("bubbleId")) {
+        meta.insert("bubbleId".to_string(), json!(bubble_id));
+    }
+    meta
+}
+
 /// 频道归属反查（`room/info` → `channelInfo.ownerId`）。
 ///
 /// 小房间发现靠它区分「普通频道」与「门禁小房间」：拿到正常回包 = 普通频道；
@@ -1359,26 +1428,12 @@ pub async fn room_channel_owner(
         .get("channelInfo")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let resolved_channel = loose_text(channel_info.get("channelId"));
-    let mut value = json!({
-        "channelId": if resolved_channel.is_empty() { channel_id.to_string() } else { resolved_channel },
-        "serverId": loose_text(channel_info.get("serverId")),
-        "ownerId": number_of(channel_info.get("ownerId")) as i64,
-        "hasMsgBoard": channel_info.get("hasMsgBoard").and_then(Value::as_f64).map(|n| n > 0.0),
-    });
-    if let Some(function_type) = read_channel_text(channel_info.get("functionType")) {
-        value["functionType"] = json!(function_type);
-    }
-    if let Some(channel_pocket_type) = read_channel_number(channel_info.get("channelPocketType")) {
-        value["channelPocketType"] = json!(channel_pocket_type);
-    }
-    if let Some(pocket_access_mode) = read_channel_number(channel_info.get("pocketAccessMode")) {
-        value["pocketAccessMode"] = json!(pocket_access_mode);
-    }
-    if let Some(server_type) = read_channel_number(channel_info.get("serverType")) {
-        value["serverType"] = json!(server_type);
-    }
-    Ok(value)
+    let mut meta = parse_room_info_channel_meta(channel_id, &channel_info, &content);
+    meta.entry("serverId".to_string())
+        .or_insert_with(|| json!(""));
+    meta.entry("ownerId".to_string())
+        .or_insert_with(|| json!(0));
+    Ok(Value::Object(meta))
 }
 
 /// 小房间的暗号问题（`room/info` 被暗号拦下时，回包 message 内嵌 JSON 信封）。
@@ -1655,28 +1710,37 @@ pub async fn room_permissions(
             role
         }
     };
-    let mut value = json!({
+    let mut meta = parse_room_info_channel_meta(channel_id, &channel_info, &content);
+    meta.insert(
+        "sendText".to_string(),
         // 字段缺失（协议变动）时按可发言处理：宁可让服务端拒绝，也不要误判成禁言把用户锁在外面
-        "sendText": user_function.get("sendText").and_then(Value::as_bool).unwrap_or(true),
+        json!(
+            user_function
+                .get("sendText")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        ),
+    );
+    meta.insert(
+        "sendGift".to_string(),
         // 送礼涉及扣费，口径相反：只有明确的 true 才展示入口，缺失 / 非布尔按不可送处理。
-        "sendGift": user_function.get("sendGift") == Some(&Value::Bool(true)),
-        "cdTime": number_of(user_function.get("cdTime")),
-        "roomRole": room_role,
-        "followFlag": content.get("followFlag").and_then(Value::as_bool).unwrap_or(false),
-        "hasMsgBoard": channel_info.get("hasMsgBoard").and_then(Value::as_f64).map(|n| n > 0.0),
-    });
-    if let Some(channel_pocket_type) = read_channel_number(channel_info.get("channelPocketType")) {
-        value["channelPocketType"] = json!(channel_pocket_type);
-    }
-    if let Some(pocket_access_mode) = read_channel_number(channel_info.get("pocketAccessMode")) {
-        value["pocketAccessMode"] = json!(pocket_access_mode);
-    }
-    if let Some(function_type) = read_channel_text(channel_info.get("functionType")) {
-        value["functionType"] = json!(function_type);
-    }
-    if let Some(server_type) = read_channel_number(channel_info.get("serverType")) {
-        value["serverType"] = json!(server_type);
-    }
+        json!(user_function.get("sendGift") == Some(&Value::Bool(true))),
+    );
+    meta.insert(
+        "cdTime".to_string(),
+        json!(number_of(user_function.get("cdTime"))),
+    );
+    meta.insert("roomRole".to_string(), json!(room_role));
+    meta.insert(
+        "followFlag".to_string(),
+        json!(
+            content
+                .get("followFlag")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        ),
+    );
+    let value = Value::Object(meta);
     cache.store_permission(channel_id.to_string(), value.clone());
     Ok(value)
 }
@@ -2203,6 +2267,92 @@ mod tests {
         assert_eq!(cache.cached_star_server_map(), Some(map));
         cache.invalidate_star_server_map();
         assert!(cache.cached_star_server_map().is_none());
+    }
+
+    #[test]
+    fn room_info_channel_meta_is_parsed_uniformly_for_owner_and_permissions() {
+        let content = json!({
+            "channelInfo": {
+                "channelId": 7079270,
+                "channelName": " 汗蒸房🧖 ",
+                "serverId": "s1",
+                "ownerId": "1",
+                "ownerName": " 成员甲 ",
+                "bgImg": "/channel-bg.png",
+                "functionType": "CHAT_CHANNEL",
+                "channelPocketType": 1,
+                "pocketAccessMode": 2,
+                "hasMsgBoard": 1,
+                "serverType": 1,
+            },
+            "userChatConfig": { "bgImg": "/user-bg.png", "bubbleId": 12 },
+            "userFunction": { "sendText": false, "sendGift": true, "cdTime": 30 },
+        });
+        let cache = RoomCache::new();
+        {
+            let mut guard = cache.room_info.lock().unwrap();
+            guard.insert(
+                "7079270".to_string(),
+                (
+                    Instant::now(),
+                    Envelope {
+                        status: Some(200),
+                        success: Some(true),
+                        message: None,
+                        content: Some(content),
+                    },
+                ),
+            );
+        }
+        let dir = tmp_dir("meta");
+        let pocket = PocketAccount::load(
+            dir.clone(),
+            "0123456789abcdef".to_string(),
+            reqwest::Client::new(),
+            Box::new(crate::pocket::MemoryVault::default()),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (permission, owner) = runtime.block_on(async {
+            (
+                room_permissions(&cache, &pocket, "7079270").await.unwrap(),
+                room_channel_owner(&cache, &pocket, "7079270")
+                    .await
+                    .unwrap(),
+            )
+        });
+        for value in [&permission, &owner] {
+            assert_eq!(value["channelId"], "7079270");
+            assert_eq!(value["channelName"], "汗蒸房🧖");
+            assert_eq!(value["serverId"], "s1");
+            assert_eq!(value["ownerId"], 1);
+            assert_eq!(value["ownerName"], "成员甲");
+            assert_eq!(value["bgImg"], "/channel-bg.png");
+            assert_eq!(value["userChatConfigBgImg"], "/user-bg.png");
+            assert_eq!(value["bubbleId"], "12");
+            assert_eq!(value["hasMsgBoard"], true);
+            assert_eq!(value["channelPocketType"], 1);
+            assert_eq!(value["pocketAccessMode"], 2);
+            assert_eq!(value["functionType"], "CHAT_CHANNEL");
+            assert_eq!(value["serverType"], 1);
+        }
+        assert_eq!(permission["sendText"], false);
+        assert_eq!(permission["sendGift"], true);
+        assert_eq!(permission["cdTime"], 30.0);
+
+        // 回包缺字段时保持兼容：channelId 回退入参，owner/server 给默认值，hasMsgBoard=null
+        let fallback = Value::Object(parse_room_info_channel_meta(
+            "fallback",
+            &json!({ "channelId": "  " }),
+            &json!({}),
+        ));
+        assert_eq!(fallback["channelId"], "fallback");
+        assert!(fallback.get("ownerId").is_none());
+        assert!(fallback.get("serverId").is_none());
+        assert!(fallback["hasMsgBoard"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

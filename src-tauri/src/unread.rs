@@ -155,6 +155,16 @@ struct StoredChannel {
     /// room/info serverType：1 成员 server / 2 官方 server
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server_type: Option<i64>,
+    /// room/info 频道名（server/detail 未取到时的兜底）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel_name: Option<String>,
+    /// room/info 频道背景 / 当前用户聊天背景 / 气泡皮肤
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bg_img: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_chat_config_bg_img: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bubble_id: Option<String>,
 }
 
 /// 小房间频道对外形态（对齐渲染层 `PocketRoomChannel`）。
@@ -163,12 +173,22 @@ struct StoredChannel {
 pub struct SmallChannelInfo {
     pub server_id: String,
     pub channel_id: String,
+    /// room/info 的频道名（server/detail 未取到时的兜底）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_pocket_type: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pocket_access_mode: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<bool>,
+    /// room/info 频道背景 / 当前用户聊天背景 / 气泡皮肤
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bg_img: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_chat_config_bg_img: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bubble_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -234,16 +254,25 @@ struct RoomOwnerMeta {
     channel_id: String,
     server_id: String,
     owner_id: i64,
+    channel_name: Option<String>,
+    owner_name: Option<String>,
     function_type: Option<String>,
     channel_pocket_type: Option<i64>,
     pocket_access_mode: Option<i64>,
     has_msg_board: Option<bool>,
     server_type: Option<i64>,
+    bg_img: Option<String>,
+    user_chat_config_bg_img: Option<String>,
+    bubble_id: Option<String>,
 }
 
 impl RoomOwnerMeta {
     fn from_value(channel_id: &str, info: &Value) -> Self {
         let resolved_channel = loose_text(info.get("channelId"));
+        let text = |key: &str| {
+            let value = loose_text(info.get(key));
+            (!value.is_empty()).then_some(value)
+        };
         Self {
             channel_id: if resolved_channel.is_empty() {
                 channel_id.to_string()
@@ -252,16 +281,16 @@ impl RoomOwnerMeta {
             },
             server_id: loose_text(info.get("serverId")),
             owner_id: info.get("ownerId").and_then(Value::as_i64).unwrap_or(0),
-            function_type: info
-                .get("functionType")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(str::to_string),
+            channel_name: text("channelName"),
+            owner_name: text("ownerName"),
+            function_type: text("functionType"),
             channel_pocket_type: info.get("channelPocketType").and_then(Value::as_i64),
             pocket_access_mode: info.get("pocketAccessMode").and_then(Value::as_i64),
             has_msg_board: info.get("hasMsgBoard").and_then(Value::as_bool),
             server_type: info.get("serverType").and_then(Value::as_i64),
+            bg_img: text("bgImg"),
+            user_chat_config_bg_img: text("userChatConfigBgImg"),
+            bubble_id: text("bubbleId"),
         }
     }
 }
@@ -270,12 +299,16 @@ impl RoomOwnerMeta {
 #[derive(Clone, Debug, Default)]
 struct AccessibleSmallRoom {
     channel_id: String,
+    channel_name: Option<String>,
     gate: Option<String>,
     channel_pocket_type: Option<i64>,
     pocket_access_mode: Option<i64>,
     has_msg_board: Option<bool>,
     closed: Option<bool>,
     server_type: Option<i64>,
+    bg_img: Option<String>,
+    user_chat_config_bg_img: Option<String>,
+    bubble_id: Option<String>,
 }
 
 /// 标记可访问（未被门禁拦下）的额外聊天频道：只认房主匹配且唯一的小房间。
@@ -324,14 +357,22 @@ fn mark_accessible_small_room(
     } else {
         info.has_msg_board.map(|has_msg_board| !has_msg_board)
     };
+    let channel_name = info.channel_name.clone().or_else(|| {
+        let name = candidate.channel_name.as_str();
+        (!name.is_empty()).then(|| name.to_string())
+    });
     let entry = AccessibleSmallRoom {
         channel_id: candidate.channel_id.clone(),
+        channel_name,
         gate: None,
         channel_pocket_type,
         pocket_access_mode: info.pocket_access_mode,
         has_msg_board: info.has_msg_board,
         closed,
         server_type: info.server_type,
+        bg_img: info.bg_img.clone(),
+        user_chat_config_bg_img: info.user_chat_config_bg_img.clone(),
+        bubble_id: info.bubble_id.clone(),
     };
     match accessible.get(owner_key) {
         None => {
@@ -356,6 +397,23 @@ fn negative_cache_active(info: &Value, now: i64) -> bool {
                 .saturating_add(EMPTY_CHANNEL_TTL_MS)
         });
     now <= expires_at
+}
+
+/// room/info 元数据是否像「大房间主频道」：小房间（pocketType=1）、明确非聊天频道、
+/// 以及官方 server 的非主频道都不能顶替大房间归属；字段缺失时保持兼容、按可归属处理。
+fn is_likely_big_room_channel(info: &RoomOwnerMeta) -> bool {
+    if let Some(function_type) = info.function_type.as_deref()
+        && function_type != "CHAT_CHANNEL"
+    {
+        return false;
+    }
+    if info.channel_pocket_type == Some(1) {
+        return false;
+    }
+    if info.server_type == Some(2) && info.channel_pocket_type != Some(0) {
+        return false;
+    }
+    true
 }
 
 /// 未读检测状态。
@@ -597,7 +655,8 @@ impl UnreadTracker {
                 .unwrap_or_default();
             match crate::room::room_channel_owner(cache, pocket, &channel_id).await {
                 Ok(info) => {
-                    let owner_id = info.get("ownerId").and_then(Value::as_i64).unwrap_or(0);
+                    let meta = RoomOwnerMeta::from_value(&channel_id, &info);
+                    let owner_id = meta.owner_id;
                     let server_id = loose_text(info.get("serverId"));
                     let mut owner_entry = json!({
                         "ownerId": owner_id,
@@ -605,15 +664,22 @@ impl UnreadTracker {
                     });
                     if let Some(object) = owner_entry.as_object_mut() {
                         for key in [
+                            "channelName",
                             "functionType",
                             "channelPocketType",
                             "pocketAccessMode",
                             "hasMsgBoard",
                             "serverType",
+                            "bgImg",
+                            "userChatConfigBgImg",
+                            "bubbleId",
                         ] {
                             if let Some(value) = info.get(key).filter(|value| !value.is_null()) {
                                 object.insert(key.to_string(), value.clone());
                             }
+                        }
+                        if let Some(owner_name) = &meta.owner_name {
+                            object.insert("ownerName".to_string(), json!(owner_name));
                         }
                     }
                     let mut guard = self.lock();
@@ -631,26 +697,38 @@ impl UnreadTracker {
                             .map(|channel| channel.channel_id.is_empty())
                             .unwrap_or(true);
                         if needs {
-                            guard.channels.insert(
-                                owner_key,
-                                StoredChannel {
-                                    server_id: if server_id.is_empty() {
-                                        from_response.clone()
-                                    } else {
-                                        server_id
+                            // room/info 的频道元数据也要约束大房间归属：小房间 / 非聊天频道 / 官方副频道不能顶替大房间
+                            if !is_likely_big_room_channel(&meta) {
+                                log_line(&format!(
+                                    "[pocket-unread] 频道不是主房间，跳过归属补全 owner={owner_id} channel={channel_id} pocketType={:?} functionType={:?} serverType={:?}",
+                                    meta.channel_pocket_type, meta.function_type, meta.server_type
+                                ));
+                            } else {
+                                guard.channels.insert(
+                                    owner_key,
+                                    StoredChannel {
+                                        server_id: if server_id.is_empty() {
+                                            from_response.clone()
+                                        } else {
+                                            server_id
+                                        },
+                                        channel_id: channel_id.clone(),
+                                        resolved_at: now_millis(),
+                                        fail_count: None,
+                                        negative_source: None,
+                                        gate: None,
+                                        channel_name: meta.channel_name.clone(),
+                                        channel_pocket_type: meta.channel_pocket_type,
+                                        pocket_access_mode: meta.pocket_access_mode,
+                                        has_msg_board: meta.has_msg_board,
+                                        server_type: meta.server_type,
+                                        ..Default::default()
                                     },
-                                    channel_id: channel_id.clone(),
-                                    resolved_at: now_millis(),
-                                    fail_count: None,
-                                    negative_source: None,
-                                    gate: None,
-
-                                    ..Default::default()
-                                },
-                            );
-                            log_line(&format!(
-                                "[pocket-unread] 频道归属补全 owner={owner_id} channel={channel_id}"
-                            ));
+                                );
+                                log_line(&format!(
+                                    "[pocket-unread] 频道归属补全 owner={owner_id} channel={channel_id}"
+                                ));
+                            }
                         }
                     }
                 }
@@ -969,9 +1047,13 @@ impl UnreadTracker {
         Some(SmallChannelInfo {
             server_id: channel.server_id.clone(),
             channel_id: channel.channel_id.clone(),
+            channel_name: channel.channel_name.clone(),
             channel_pocket_type: channel.channel_pocket_type,
             pocket_access_mode: channel.pocket_access_mode,
             closed: channel.closed,
+            bg_img: channel.bg_img.clone(),
+            user_chat_config_bg_img: channel.user_chat_config_bg_img.clone(),
+            bubble_id: channel.bubble_id.clone(),
         })
     }
 
@@ -1390,6 +1472,8 @@ impl UnreadTracker {
                                 owner_key.clone(),
                                 AccessibleSmallRoom {
                                     channel_id: candidate.channel_id.clone(),
+                                    channel_name: (!candidate.channel_name.is_empty())
+                                        .then(|| candidate.channel_name.clone()),
                                     gate: Some(gate.kind.as_str().to_string()),
                                     ..Default::default()
                                 },
@@ -1485,20 +1569,52 @@ impl UnreadTracker {
                             ));
                         }
                         if let Some(entry) = guard.small_channels.get_mut(owner_key) {
-                            if entry.channel_pocket_type != item.channel_pocket_type {
-                                entry.channel_pocket_type = item.channel_pocket_type;
+                            if let Some(channel_name) = &item.channel_name
+                                && entry.channel_name.as_ref() != Some(channel_name)
+                            {
+                                entry.channel_name = Some(channel_name.clone());
                                 changed = true;
                             }
-                            if entry.pocket_access_mode != item.pocket_access_mode {
-                                entry.pocket_access_mode = item.pocket_access_mode;
+                            if let Some(channel_pocket_type) = item.channel_pocket_type
+                                && entry.channel_pocket_type != Some(channel_pocket_type)
+                            {
+                                entry.channel_pocket_type = Some(channel_pocket_type);
                                 changed = true;
                             }
-                            if entry.has_msg_board != item.has_msg_board {
-                                entry.has_msg_board = item.has_msg_board;
+                            if let Some(pocket_access_mode) = item.pocket_access_mode
+                                && entry.pocket_access_mode != Some(pocket_access_mode)
+                            {
+                                entry.pocket_access_mode = Some(pocket_access_mode);
                                 changed = true;
                             }
-                            if entry.server_type != item.server_type {
-                                entry.server_type = item.server_type;
+                            if let Some(has_msg_board) = item.has_msg_board
+                                && entry.has_msg_board != Some(has_msg_board)
+                            {
+                                entry.has_msg_board = Some(has_msg_board);
+                                changed = true;
+                            }
+                            if let Some(server_type) = item.server_type
+                                && entry.server_type != Some(server_type)
+                            {
+                                entry.server_type = Some(server_type);
+                                changed = true;
+                            }
+                            if let Some(bg_img) = &item.bg_img
+                                && entry.bg_img.as_ref() != Some(bg_img)
+                            {
+                                entry.bg_img = Some(bg_img.clone());
+                                changed = true;
+                            }
+                            if let Some(bg_img) = &item.user_chat_config_bg_img
+                                && entry.user_chat_config_bg_img.as_ref() != Some(bg_img)
+                            {
+                                entry.user_chat_config_bg_img = Some(bg_img.clone());
+                                changed = true;
+                            }
+                            if let Some(bubble_id) = &item.bubble_id
+                                && entry.bubble_id.as_ref() != Some(bubble_id)
+                            {
+                                entry.bubble_id = Some(bubble_id.clone());
                                 changed = true;
                             }
                         }
@@ -1527,6 +1643,10 @@ impl UnreadTracker {
                             has_msg_board: item.has_msg_board,
                             closed: item.closed,
                             server_type: item.server_type,
+                            channel_name: item.channel_name.clone(),
+                            bg_img: item.bg_img.clone(),
+                            user_chat_config_bg_img: item.user_chat_config_bg_img.clone(),
+                            bubble_id: item.bubble_id.clone(),
                         },
                     );
                     dirty = true;
@@ -3823,11 +3943,16 @@ mod tests {
             channel_id: "c2".to_string(),
             server_id: "s1".to_string(),
             owner_id: 1,
+            channel_name: Some("meta 名称".to_string()),
             function_type: Some("CHAT_CHANNEL".to_string()),
             channel_pocket_type: Some(1),
             pocket_access_mode: Some(0),
             has_msg_board: Some(true),
             server_type: Some(1),
+            bg_img: Some("/bg.png".to_string()),
+            user_chat_config_bg_img: Some("/user-bg.png".to_string()),
+            bubble_id: Some("12".to_string()),
+            ..Default::default()
         };
         let mut candidates = HashSet::new();
         let mut accessible = HashMap::new();
@@ -3844,6 +3969,13 @@ mod tests {
         let entry = accessible["1"].as_ref().unwrap();
         assert_eq!(entry.channel_pocket_type, Some(1));
         assert_eq!(entry.closed, Some(false));
+        assert_eq!(entry.channel_name.as_deref(), Some("meta 名称"));
+        assert_eq!(entry.bg_img.as_deref(), Some("/bg.png"));
+        assert_eq!(
+            entry.user_chat_config_bg_img.as_deref(),
+            Some("/user-bg.png")
+        );
+        assert_eq!(entry.bubble_id.as_deref(), Some("12"));
 
         // hasMsgBoard=false -> 已关闭
         let mut closed = base.clone();
@@ -3981,19 +4113,93 @@ mod tests {
                 "channelId": "c2",
                 "serverId": "s1",
                 "ownerId": 1,
+                "channelName": "频道名",
+                "ownerName": "成员甲",
                 "functionType": "CHAT_CHANNEL",
                 "channelPocketType": 1,
                 "pocketAccessMode": 2,
                 "hasMsgBoard": false,
                 "serverType": 1,
+                "bgImg": "/bg.png",
+                "userChatConfigBgImg": "/user-bg.png",
+                "bubbleId": "12",
             }),
         );
         assert_eq!(meta.owner_id, 1);
+        assert_eq!(meta.channel_name.as_deref(), Some("频道名"));
+        assert_eq!(meta.owner_name.as_deref(), Some("成员甲"));
         assert_eq!(meta.function_type.as_deref(), Some("CHAT_CHANNEL"));
         assert_eq!(meta.channel_pocket_type, Some(1));
         assert_eq!(meta.pocket_access_mode, Some(2));
         assert_eq!(meta.has_msg_board, Some(false));
         assert_eq!(meta.server_type, Some(1));
+        assert_eq!(meta.bg_img.as_deref(), Some("/bg.png"));
+        assert_eq!(
+            meta.user_chat_config_bg_img.as_deref(),
+            Some("/user-bg.png")
+        );
+        assert_eq!(meta.bubble_id.as_deref(), Some("12"));
+    }
+
+    #[test]
+    fn likely_big_room_channel_rejects_small_non_chat_and_official_extra() {
+        let base = RoomOwnerMeta {
+            function_type: Some("CHAT_CHANNEL".to_string()),
+            channel_pocket_type: Some(0),
+            server_type: Some(1),
+            ..Default::default()
+        };
+        assert!(is_likely_big_room_channel(&base));
+        assert!(is_likely_big_room_channel(&RoomOwnerMeta::default()));
+        assert!(!is_likely_big_room_channel(&RoomOwnerMeta {
+            channel_pocket_type: Some(1),
+            ..base.clone()
+        }));
+        assert!(!is_likely_big_room_channel(&RoomOwnerMeta {
+            function_type: Some("USER_LIVE".to_string()),
+            ..base.clone()
+        }));
+        assert!(!is_likely_big_room_channel(&RoomOwnerMeta {
+            server_type: Some(2),
+            channel_pocket_type: None,
+            ..base.clone()
+        }));
+        assert!(is_likely_big_room_channel(&RoomOwnerMeta {
+            server_type: Some(2),
+            channel_pocket_type: Some(0),
+            ..base
+        }));
+    }
+
+    #[test]
+    fn small_channel_info_exposes_metadata_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "d48-unread-meta-{}-{}",
+            std::process::id(),
+            rand::random::<u16>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracker = UnreadTracker::load(&dir);
+        tracker.lock().small_channels.insert(
+            "1".to_string(),
+            StoredChannel {
+                server_id: "s1".to_string(),
+                channel_id: "c2".to_string(),
+                resolved_at: 1,
+                channel_name: Some("小房间".to_string()),
+                bg_img: Some("/bg.png".to_string()),
+                user_chat_config_bg_img: Some("/user-bg.png".to_string()),
+                bubble_id: Some("12".to_string()),
+                ..Default::default()
+            },
+        );
+        let info = tracker.small_channel(1).unwrap();
+        let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(value["channelName"], "小房间");
+        assert_eq!(value["bgImg"], "/bg.png");
+        assert_eq!(value["userChatConfigBgImg"], "/user-bg.png");
+        assert_eq!(value["bubbleId"], "12");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

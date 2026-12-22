@@ -8,7 +8,8 @@
 //! 建连会顶掉同账号的其他在线设备（手机端），由房间页确认后才 `enter`。
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -36,6 +37,8 @@ pub struct PocketRoomBatch {
 struct ChannelState {
     server_id: String,
     channel_id: String,
+    /// 频道条目的世代号：退订后重新登记同 key 会得到新世代，旧在途 enter 据此识别幽灵订阅
+    generation: u64,
     /// 订阅该频道的窗口 label
     subscribers: Vec<String>,
     /// 上次发送成功的时刻（毫秒），0 = 尚未发送
@@ -44,11 +47,14 @@ struct ChannelState {
     cooldown_ms: u64,
 }
 
+type Deliver = Arc<dyn Fn(PocketRoomBatch) + Send + Sync>;
+
 struct RoomSession {
-    client: std::sync::Arc<NimQChatClient>,
+    client: Arc<NimQChatClient>,
+    generation: u64,
     channels: HashMap<String, ChannelState>,
     batches: tokio::sync::broadcast::Sender<PocketRoomBatch>,
-    pumps: HashMap<String, tokio::task::JoinHandle<()>>,
+    pumps: HashMap<String, (tokio::task::JoinHandle<()>, Deliver)>,
     relay: tokio::task::JoinHandle<()>,
 }
 
@@ -61,16 +67,44 @@ impl RoomSession {
             return;
         }
         let mut rx = self.batches.subscribe();
+        let deliver: Deliver = Arc::new(deliver);
+        let pump_deliver = deliver.clone();
         let pump = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
-                    Ok(batch) => deliver(batch),
+                    Ok(batch) => pump_deliver(batch),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
         });
-        self.pumps.insert(subscriber.to_string(), pump);
+        self.pumps.insert(subscriber.to_string(), (pump, deliver));
+    }
+
+    /// 丢弃会话前通知除 `except` 外的订阅窗口（直接调用各自的投递闭包，避免 abort 泵前丢消息）。
+    fn notify_except(&self, except: Option<&str>, status: &'static str, message: &str) {
+        let mut targets: Vec<&str> = Vec::new();
+        for channel in self.channels.values() {
+            for label in &channel.subscribers {
+                if except == Some(label.as_str()) {
+                    continue;
+                }
+                if !targets.contains(&label.as_str()) {
+                    targets.push(label.as_str());
+                }
+            }
+        }
+        let batch = PocketRoomBatch {
+            kind: "status",
+            status: Some(status),
+            message: Some(message.to_string()),
+            items: None,
+        };
+        for label in targets {
+            if let Some((_, deliver)) = self.pumps.get(label) {
+                deliver(batch.clone());
+            }
+        }
     }
 
     fn detach_if_unused(&mut self, subscriber: &str) {
@@ -78,7 +112,7 @@ impl RoomSession {
             .channels
             .values()
             .any(|channel| channel.subscribers.iter().any(|label| label == subscriber));
-        if !still_used && let Some(pump) = self.pumps.remove(subscriber) {
+        if !still_used && let Some((pump, _)) = self.pumps.remove(subscriber) {
             pump.abort();
         }
     }
@@ -86,7 +120,7 @@ impl RoomSession {
     fn shutdown(self) {
         self.client.destroy();
         self.relay.abort();
-        for (_, pump) in self.pumps {
+        for (_, (pump, _)) in self.pumps {
             pump.abort();
         }
     }
@@ -95,6 +129,7 @@ impl RoomSession {
 #[derive(Default)]
 pub struct RoomQChatSessions {
     sessions: Mutex<HashMap<String, RoomSession>>,
+    next_generation: AtomicU64,
 }
 
 /// 进房结果（与 `PocketRoomQChatEnterResult` 同形）。
@@ -121,7 +156,24 @@ impl RoomQChatSessions {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn next_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// 丢弃一个账号会话：通知其他窗口并销毁连接、移出会话表。
+    fn discard(&self, accid: &str, except: Option<&str>, message: &str) {
+        let removed = self.lock().remove(accid);
+        if let Some(session) = removed {
+            if !message.is_empty() {
+                session.notify_except(except, "disconnected", message);
+            }
+            session.shutdown();
+        }
+    }
+
     /// 进入房间频道：确保会话存在、连接就绪、频道已订阅。
+    /// force_reconnect=true：先丢弃该账号旧会话（含半开连接与旧频道订阅）再重建。
+    /// prefer_visitor=true：本地关注 / 临时房间按官方客户端口径优先访客订阅（25/9）。
     #[allow(clippy::too_many_arguments)]
     pub async fn enter<F>(
         &self,
@@ -131,6 +183,8 @@ impl RoomQChatSessions {
         credentials: Option<(String, String)>,
         profile: &str,
         device_id: &str,
+        force_reconnect: bool,
+        prefer_visitor: bool,
         http: reqwest::Client,
         deliver: F,
     ) -> Result<EnterResult, String>
@@ -150,10 +204,16 @@ impl RoomQChatSessions {
             });
         };
 
+        if force_reconnect {
+            self.discard(&accid, Some(subscriber), "房间连接已重置，请重试");
+        }
+
         let key = key_of(server_id, channel_id);
+        let fresh_session_generation = self.next_generation();
+        let fresh_channel_generation = self.next_generation();
 
         // 单把锁内完成查重、建会话与登记订阅者，避免并发 enter 产生重复连接（TOCTOU）
-        let client = {
+        let (client, session_generation, channel_generation) = {
             let mut guard = self.lock();
             if let Some(session) = guard.get_mut(&accid) {
                 let channel = session
@@ -162,19 +222,25 @@ impl RoomQChatSessions {
                     .or_insert_with(|| ChannelState {
                         server_id: server_id.to_string(),
                         channel_id: channel_id.to_string(),
+                        generation: fresh_channel_generation,
                         subscribers: Vec::new(),
                         last_sent_at: 0,
                         cooldown_ms: 0,
                     });
+                let channel_generation = channel.generation;
                 if !channel.subscribers.iter().any(|label| label == subscriber) {
                     channel.subscribers.push(subscriber.to_string());
                 }
                 session.attach(subscriber, deliver);
-                session.client.clone()
+                (
+                    session.client.clone(),
+                    session.generation,
+                    channel_generation,
+                )
             } else {
                 let (sdk_version, package_name) = nim_identity(profile);
                 let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-                let client = std::sync::Arc::new(NimQChatClient::new(
+                let client = Arc::new(NimQChatClient::new(
                     QChatOptions {
                         app_key: IM_APP_KEY.to_string(),
                         account: accid.clone(),
@@ -242,6 +308,7 @@ impl RoomQChatSessions {
                     ChannelState {
                         server_id: server_id.to_string(),
                         channel_id: channel_id.to_string(),
+                        generation: fresh_channel_generation,
                         subscribers: vec![subscriber.to_string()],
                         last_sent_at: 0,
                         cooldown_ms: 0,
@@ -249,6 +316,7 @@ impl RoomQChatSessions {
                 );
                 let mut session = RoomSession {
                     client: client.clone(),
+                    generation: fresh_session_generation,
                     channels,
                     batches,
                     pumps: HashMap::new(),
@@ -256,24 +324,72 @@ impl RoomQChatSessions {
                 };
                 session.attach(subscriber, deliver);
                 guard.insert(accid.clone(), session);
-                client
+                (client, fresh_session_generation, fresh_channel_generation)
             }
         };
 
         if !client.is_connected() {
             let result = client.connect().await;
             if let Err(err) = result {
-                self.rollback(&accid, &key, subscriber);
+                self.rollback(
+                    &accid,
+                    &key,
+                    subscriber,
+                    session_generation,
+                    channel_generation,
+                );
                 return Ok(EnterResult {
                     ok: false,
                     message: Some(err),
                 });
             }
         }
-        if let Err(err) = client.subscribe_channel(server_id, channel_id).await {
+        if let Err(err) = client
+            .subscribe_channel(server_id, channel_id, prefer_visitor)
+            .await
+        {
             log_line(&format!("[pocket-room-qchat] 订阅失败：{key} {err}"));
-            self.rollback(&accid, &key, subscriber);
-            return Err(err);
+            self.rollback(
+                &accid,
+                &key,
+                subscriber,
+                session_generation,
+                channel_generation,
+            );
+            return Ok(EnterResult {
+                ok: false,
+                message: Some(err),
+            });
+        }
+        // 订阅在途期间被 leave（退订 / 手动重连）摘除：本次订阅已作废，避免留下幽灵订阅；
+        // 若同频道已被新的 enter 重新登记（会话/频道世代不同），不重复退订
+        let still_registered = {
+            let guard = self.lock();
+            guard.get(&accid).is_some_and(|session| {
+                session.generation == session_generation
+                    && session.channels.get(&key).is_some_and(|channel| {
+                        channel.generation == channel_generation
+                            && channel.subscribers.iter().any(|label| label == subscriber)
+                    })
+            })
+        };
+        if !still_registered {
+            let channel_exists = self
+                .lock()
+                .get(&accid)
+                .is_some_and(|session| session.channels.contains_key(&key));
+            if !channel_exists {
+                let client = client.clone();
+                let server_id = server_id.to_string();
+                let channel_id = channel_id.to_string();
+                tokio::spawn(async move {
+                    client.unsubscribe_channel(&server_id, &channel_id).await;
+                });
+            }
+            return Ok(EnterResult {
+                ok: false,
+                message: Some("房间连接已变更，请重试".to_string()),
+            });
         }
         Ok(EnterResult {
             ok: true,
@@ -283,13 +399,28 @@ impl RoomQChatSessions {
 
     /// 失败回滚：摘掉本次登记；空频道会话连同连接一并销毁
     /// （连接成功但订阅失败时登录态已建立，留着就是一条顶着手机端下线的空转连接）。
-    fn rollback(&self, accid: &str, key: &str, subscriber: &str) {
+    fn rollback(
+        &self,
+        accid: &str,
+        key: &str,
+        subscriber: &str,
+        session_generation: u64,
+        channel_generation: u64,
+    ) {
         let removed = {
             let mut guard = self.lock();
+            if !guard
+                .get(accid)
+                .is_some_and(|session| session.generation == session_generation)
+            {
+                return;
+            }
             let Some(session) = guard.get_mut(accid) else {
                 return;
             };
-            if let Some(channel) = session.channels.get_mut(key) {
+            if let Some(channel) = session.channels.get_mut(key)
+                && channel.generation == channel_generation
+            {
                 channel.subscribers.retain(|label| label != subscriber);
                 if channel.subscribers.is_empty() {
                     session.channels.remove(key);
@@ -347,7 +478,13 @@ impl RoomQChatSessions {
         if let Some(session) = shutdown_session {
             session.shutdown();
         } else if let Some(client) = client_to_unsub {
-            client.unsubscribe_channel(server_id, channel_id).await;
+            // 退订请求不阻塞 leave：服务端偶发不回退订响应，等待会卡住后续切房的 enter；
+            // 请求本身吞掉失败，连接销毁时未完成请求也会随之作废
+            let server_id = server_id.to_string();
+            let channel_id = channel_id.to_string();
+            tokio::spawn(async move {
+                client.unsubscribe_channel(&server_id, &channel_id).await;
+            });
         }
     }
 
@@ -461,13 +598,14 @@ impl RoomQChatSessions {
             }
         }
     }
-    /// 登录态变更：断掉全部会话（旧连接用的是已作废 token）。
+    /// 登录态变更：断掉全部会话（旧连接用的是已作废 token）并告知订阅窗口。
     pub fn reset(&self) {
         let drained: Vec<RoomSession> = {
             let mut guard = self.lock();
             guard.drain().map(|(_, session)| session).collect()
         };
         for session in drained {
+            session.notify_except(None, "disconnected", "登录状态已变更，请重新进入房间");
             session.shutdown();
         }
     }
@@ -511,6 +649,8 @@ mod tests {
                 None,
                 "pocket48",
                 "dev",
+                false,
+                false,
                 reqwest::Client::new(),
                 |_| {},
             )
@@ -532,6 +672,8 @@ mod tests {
                 Some(("a".to_string(), "t".to_string())),
                 "pocket48",
                 "dev",
+                false,
+                false,
                 reqwest::Client::new(),
                 |_| {},
             )

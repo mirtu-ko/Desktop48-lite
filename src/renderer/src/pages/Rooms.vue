@@ -115,6 +115,7 @@ const {
 
   qchatStatus,
   qchatHint,
+  retryQChatConnection,
   canSpeak,
   canSendGift,
   currentChannelId,
@@ -1638,6 +1639,58 @@ const canSend = computed(() =>
   && qchatStatus.value === 'connected',
 )
 
+/** 连接耗时提示：连接超过 8 秒仍未就绪时换文案，提示可以重试，避免用户以为卡死 */
+const qchatConnectingSlow = ref(false)
+let qchatSlowTimer: ReturnType<typeof setTimeout> | undefined
+function resetQChatSlowTimer() {
+  if (qchatSlowTimer) {
+    clearTimeout(qchatSlowTimer)
+    qchatSlowTimer = undefined
+  }
+  qchatConnectingSlow.value = false
+  if (qchatStatus.value === 'connecting') {
+    qchatSlowTimer = setTimeout(() => {
+      qchatConnectingSlow.value = true
+      qchatSlowTimer = undefined
+    }, 8_000)
+  }
+}
+watch(qchatStatus, resetQChatSlowTimer, { immediate: true })
+onUnmounted(() => {
+  if (qchatSlowTimer)
+    clearTimeout(qchatSlowTimer)
+})
+
+/** 实时连接未就绪且可发言时：输入条右侧展示独立的重试图标按钮（不占新行，避免切房布局跳动）。
+ * 正常建连（connecting）不显示，只有失败 / 重连中 / 建连超过 8 秒仍未就绪才显示，避免误以为失败。 */
+const showQChatRetry = computed(() =>
+  composerVisible.value
+  && !speakBlock.value
+  && (qchatStatus.value === 'disconnected'
+    || qchatStatus.value === 'reconnecting'
+    || (qchatStatus.value === 'connecting' && qchatConnectingSlow.value)),
+)
+
+const qchatRetryChannelKey = ref('')
+const qchatRetryBusy = computed(() =>
+  qchatRetryChannelKey.value !== '' && qchatRetryChannelKey.value === currentChannelId.value,
+)
+async function onRetryQChat() {
+  const key = currentChannelId.value
+  if (!key || qchatRetryBusy.value)
+    return
+  qchatRetryChannelKey.value = key
+  // 重试时连接态可能仍停在 connecting，watcher 不会触发，这里手动复位慢连接提示与计时
+  resetQChatSlowTimer()
+  try {
+    await retryQChatConnection()
+  }
+  finally {
+    if (qchatRetryChannelKey.value === key)
+      qchatRetryChannelKey.value = ''
+  }
+}
+
 /** 占位文案即状态：未就绪时只提示连接 / 重连，不给点击引导 */
 const composerPlaceholder = computed(() => {
   if (!composerVisible.value)
@@ -1652,7 +1705,7 @@ const composerPlaceholder = computed(() => {
   if (sendCooldownLeft.value > 0)
     return `发送冷却中（${Math.ceil(sendCooldownLeft.value / 1000)}s）…`
   if (qchatStatus.value === 'connecting')
-    return '正在连接房间…'
+    return qchatConnectingSlow.value ? '连接较慢，可点击重试' : '正在连接房间…'
   if (qchatStatus.value === 'reconnecting')
     return qchatHint.value || '连接断开，正在重连…'
   if (qchatStatus.value !== 'connected')
@@ -2992,6 +3045,19 @@ onMounted(() => {
                       </span>
                     </template>
                   </el-input>
+                  <button
+                    v-if="showQChatRetry"
+                    type="button"
+                    class="composer-retry"
+                    :disabled="qchatRetryBusy"
+                    :title="qchatRetryBusy ? '正在重新连接房间' : '连接未就绪，点击重试连接'"
+                    :aria-label="qchatRetryBusy ? '正在重新连接房间' : '重试连接'"
+                    @click="onRetryQChat"
+                  >
+                    <el-icon :size="15" :class="{ 'is-loading': qchatRetryBusy }">
+                      <Refresh />
+                    </el-icon>
+                  </button>
                   <el-button
                     class="composer-send"
                     type="primary"
@@ -5196,6 +5262,36 @@ onMounted(() => {
     border-color: var(--color-gifts);
     background: var(--color-gifts);
     box-shadow: 0 2px 6px -2px color-mix(in srgb, var(--color-gifts) 55%, transparent);
+  }
+}
+
+/* 重试连接：独立于发送钮的圆形图标按钮，高度与礼物钮一致，不改变输入条高度 */
+.composer-retry {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 50%;
+  color: var(--color-rooms);
+  background: var(--el-fill-color-blank);
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    border-color 0.15s ease,
+    background-color 0.15s ease;
+
+  &:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--color-rooms) 45%, transparent);
+    background: color-mix(in srgb, var(--color-rooms) 10%, transparent);
+  }
+
+  &:disabled {
+    color: var(--el-text-color-placeholder);
+    cursor: default;
   }
 }
 

@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::Rng;
 use serde::Serialize;
@@ -108,7 +108,6 @@ struct Pending {
 }
 
 struct Inner {
-    stream: TcpStream,
     encryptor: Rc4,
     serial: i16,
     pending: std::collections::HashMap<i16, Pending>,
@@ -194,21 +193,22 @@ impl CommonlinkSession {
         let (packets, _) = broadcast::channel(256);
         let alive = Arc::new(AtomicBool::new(true));
         let inner = Arc::new(Mutex::new(Inner {
-            stream,
             encryptor,
             serial: 2,
             pending: std::collections::HashMap::new(),
         }));
-
+        // 读写拆成两条独立任务：写任务被 outbox 唤醒立即发送，不再等读任务从阻塞 read 中返回
+        let (reader, writer) = stream.into_split();
+        spawn_writer(writer, outbox_rx, alive.clone());
         spawn_reader(
-            inner.clone(),
+            reader,
             decryptor,
             buffer,
-            outbox_rx,
+            inner.clone(),
             packets.clone(),
             alive.clone(),
         );
-        spawn_heartbeat(outbox.clone(), alive.clone());
+        spawn_heartbeat(inner.clone(), outbox.clone(), alive.clone());
 
         Ok(Self {
             inner,
@@ -235,6 +235,25 @@ impl CommonlinkSession {
         body: Vec<u8>,
         failure_message: &str,
     ) -> Result<Frame, SessionError> {
+        self.request_with_timeout(
+            service_id,
+            command_id,
+            body,
+            failure_message,
+            REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    /// 同 [`request`]，但使用调用方指定的超时（订阅等对延迟敏感的请求用更短窗口）。
+    pub async fn request_with_timeout(
+        &self,
+        service_id: u8,
+        command_id: u8,
+        body: Vec<u8>,
+        failure_message: &str,
+        timeout_duration: Duration,
+    ) -> Result<Frame, SessionError> {
         if !self.is_alive() {
             return Err(SessionError::transport("云信会话未连接"));
         }
@@ -256,7 +275,7 @@ impl CommonlinkSession {
             let _ = self.outbox.send(encrypted);
             serial
         };
-        match timeout(REQUEST_TIMEOUT, receiver).await {
+        match timeout(timeout_duration, receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(SessionError::transport(format!(
                 "{failure_message}：连接已关闭"
@@ -278,19 +297,25 @@ impl CommonlinkSession {
             return;
         }
         // fire-and-forget 也用真实 serial：服务端按 serial 关联，固定 0 可能被去重
-        let Ok(mut inner) = self.inner.try_lock() else {
-            let outbox = self.outbox.clone();
-            let frame = encode_frame(service_id, command_id, 0, &body);
-            tokio::spawn(async move {
-                let _ = outbox.send(frame);
-            });
+        if let Ok(mut inner) = self.inner.try_lock() {
+            let serial = inner.next_serial();
+            let encrypted = inner
+                .encryptor
+                .apply(&encode_frame(service_id, command_id, serial, &body));
+            let _ = self.outbox.send(encrypted);
             return;
-        };
-        let serial = inner.next_serial();
-        let encrypted = inner
-            .encryptor
-            .apply(&encode_frame(service_id, command_id, serial, &body));
-        let _ = self.outbox.send(encrypted);
+        }
+        // 锁被占用时也必须走加密器，不能把明文帧直接塞进 outbox
+        let inner = self.inner.clone();
+        let outbox = self.outbox.clone();
+        tokio::spawn(async move {
+            let mut guard = inner.lock().await;
+            let serial = guard.next_serial();
+            let encrypted = guard
+                .encryptor
+                .apply(&encode_frame(service_id, command_id, serial, &body));
+            let _ = outbox.send(encrypted);
+        });
     }
 
     pub fn login_label(&self) -> &str {
@@ -314,13 +339,10 @@ impl Inner {
     }
 }
 
-/// 读任务：持续解帧，命中在途请求就交给请求方，否则广播。
-fn spawn_reader(
-    inner: Arc<Mutex<Inner>>,
-    mut decryptor: Rc4,
-    mut buffer: Vec<u8>,
+/// 写任务：独立消费 outbox，唤醒即写入 TCP；不再依赖读任务从阻塞 read 中返回。
+fn spawn_writer(
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
     mut outbox: mpsc::UnboundedReceiver<Vec<u8>>,
-    packets: broadcast::Sender<Frame>,
     alive: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
@@ -328,36 +350,64 @@ fn spawn_reader(
             if !alive.load(Ordering::Relaxed) {
                 break;
             }
-            let mut chunk = [0u8; 4096];
-            let read = {
-                let mut guard = inner.lock().await;
-                // 先把待发字节刷出去（心跳 / 回执 / 请求）
-                while let Ok(bytes) = outbox.try_recv() {
-                    if guard.stream.write_all(&bytes).await.is_err() {
+            tokio::select! {
+                message = outbox.recv() => {
+                    let Some(bytes) = message else {
+                        break;
+                    };
+                    if writer.write_all(&bytes).await.is_err() {
+                        alive.store(false, Ordering::Relaxed);
                         break;
                     }
                 }
-                match timeout(IDLE_TIMEOUT, guard.stream.read(&mut chunk)).await {
-                    Ok(Ok(count)) => count,
-                    Ok(Err(_)) | Err(_) => 0,
+                // alive 置位不经过本通道：短轮询兜底，让 destroy 后写半端尽快关闭
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    });
+}
+
+/// 读任务：持续解帧，命中在途请求就交给请求方，否则广播。
+/// 只在处理单帧时短暂持有 inner 锁，不再跨 `read().await` 持锁，避免阻塞请求入队与超时计时。
+fn spawn_reader(
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut decryptor: Rc4,
+    mut buffer: Vec<u8>,
+    inner: Arc<Mutex<Inner>>,
+    packets: broadcast::Sender<Frame>,
+    alive: Arc<AtomicBool>,
+) {
+    tokio::spawn(async move {
+        let mut idle_since = Instant::now();
+        'reader: loop {
+            if !alive.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut chunk = [0u8; 4096];
+            let read = tokio::select! {
+                result = reader.read(&mut chunk) => match result {
+                    Ok(count) => count,
+                    Err(_) => 0,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                    if !alive.load(Ordering::Relaxed) || idle_since.elapsed() >= IDLE_TIMEOUT {
+                        0
+                    } else {
+                        continue 'reader;
+                    }
                 }
             };
             if read == 0 {
                 alive.store(false, Ordering::Relaxed);
-                let mut guard = inner.lock().await;
-                for (_, pending) in guard.pending.drain() {
-                    let _ = pending
-                        .sender
-                        .send(Err(SessionError::transport("云信连接已关闭")));
-                }
                 break;
             }
+            idle_since = Instant::now();
             let plain = decryptor.apply(&chunk[..read]);
             buffer.extend_from_slice(&plain);
             while let Some(frame) = take_frame(&mut buffer) {
                 let Ok(frame) = frame else {
                     alive.store(false, Ordering::Relaxed);
-                    return;
+                    break 'reader;
                 };
                 let mut guard = inner.lock().await;
                 if let Some(pending) = guard.pending.remove(&frame.serial) {
@@ -379,18 +429,35 @@ fn spawn_reader(
                 let _ = packets.send(frame);
             }
         }
+        let mut guard = inner.lock().await;
+        for (_, pending) in guard.pending.drain() {
+            let _ = pending
+                .sender
+                .send(Err(SessionError::transport("云信连接已关闭")));
+        }
     });
 }
 
-fn spawn_heartbeat(outbox: mpsc::UnboundedSender<Vec<u8>>, alive: Arc<AtomicBool>) {
+fn spawn_heartbeat(
+    inner: Arc<Mutex<Inner>>,
+    outbox: mpsc::UnboundedSender<Vec<u8>>,
+    alive: Arc<AtomicBool>,
+) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(HEARTBEAT_INTERVAL).await;
             if !alive.load(Ordering::Relaxed) {
                 break;
             }
-            // serial 固定 0：心跳应答无人等待，只需让服务端看到流量
-            let _ = outbox.send(encode_frame(SERVICE_HANDSHAKE, CMD_HEARTBEAT, 0, &[]));
+            // 与 Electron 一致：心跳同样要 RC4 加密并分配真实 serial，应答无人等待
+            let mut guard = inner.lock().await;
+            let serial = guard.next_serial();
+            let encrypted =
+                guard
+                    .encryptor
+                    .apply(&encode_frame(SERVICE_HANDSHAKE, CMD_HEARTBEAT, serial, &[]));
+            let _ = outbox.send(encrypted);
+            drop(guard);
         }
     });
 }
@@ -472,6 +539,7 @@ pub const LBS_REQUEST_TIMEOUT: Duration = LBS_TIMEOUT;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nim::encode_varint;
 
     #[test]
     fn frame_round_trip_through_take_frame() {
@@ -501,5 +569,73 @@ mod tests {
             "登录失败（417）"
         );
         assert_eq!(SessionError::transport("超时").to_string(), "超时");
+    }
+
+    #[tokio::test]
+    async fn request_is_flushed_while_reader_is_idle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let key = b"0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut decryptor = Rc4::new(key).unwrap();
+            let mut chunk = [0u8; 1024];
+            let count = timeout(Duration::from_secs(1), stream.read(&mut chunk))
+                .await
+                .expect("请求应被立即写出")
+                .unwrap();
+            let plain = decryptor.apply(&chunk[..count]);
+            let frame = decode_frame(&plain, false).unwrap();
+            assert_eq!((frame.service_id, frame.command_id), (24, 15));
+            let mut body = 200i16.to_le_bytes().to_vec();
+            body.extend_from_slice(b"ok");
+            let mut response = encode_varint((5 + body.len()) as u32);
+            response.push(frame.service_id);
+            response.push(frame.command_id);
+            response.extend_from_slice(&frame.serial.to_le_bytes());
+            response.push(2);
+            response.extend_from_slice(&body);
+            let mut encryptor = Rc4::new(key).unwrap();
+            stream.write_all(&encryptor.apply(&response)).await.unwrap();
+        });
+
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (reader, writer) = stream.into_split();
+        let (outbox, outbox_rx) = mpsc::unbounded_channel();
+        let (packets, _) = broadcast::channel(64);
+        let alive = Arc::new(AtomicBool::new(true));
+        let inner = Arc::new(Mutex::new(Inner {
+            encryptor: Rc4::new(key).unwrap(),
+            serial: 2,
+            pending: std::collections::HashMap::new(),
+        }));
+        spawn_writer(writer, outbox_rx, alive.clone());
+        spawn_reader(
+            reader,
+            Rc4::new(key).unwrap(),
+            Vec::new(),
+            inner.clone(),
+            packets.clone(),
+            alive.clone(),
+        );
+        let session = CommonlinkSession {
+            inner,
+            outbox,
+            packets,
+            alive,
+            login_label: "测试".to_string(),
+        };
+        let response = timeout(
+            Duration::from_secs(1),
+            session.request(24, 15, vec![1, 2, 3], "订阅房间频道失败"),
+        )
+        .await
+        .expect("请求不应等待读任务超时")
+        .unwrap();
+        assert_eq!(response.body, b"ok");
+        server.await.unwrap();
     }
 }

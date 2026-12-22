@@ -143,6 +143,8 @@ pub(crate) async fn dispatch(
         "pocketRoomQChatEnter" => {
             let server_id: String = arg(args, 0)?;
             let channel_id: String = arg(args, 1)?;
+            let force_reconnect: bool = arg(args, 2).unwrap_or(false);
+            let prefer_visitor: bool = arg(args, 3).unwrap_or(false);
             let subscriber = caller
                 .map(|window| window.label().to_string())
                 .unwrap_or_else(|| "main".to_string());
@@ -172,6 +174,8 @@ pub(crate) async fn dispatch(
                     credentials,
                     &profile,
                     &device_id,
+                    force_reconnect,
+                    prefer_visitor,
                     http,
                     move |batch| {
                         if let Some(app) = &app {

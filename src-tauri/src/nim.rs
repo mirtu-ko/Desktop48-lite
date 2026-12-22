@@ -133,6 +133,27 @@ pub fn decode_properties(body: &[u8]) -> Result<BTreeMap<u32, Vec<u8>>, String> 
     Ok(properties)
 }
 
+/// 从指定偏移解一张属性表，返回 `(属性表, 下一个字节位置)`；顺序解析多张属性表用。
+/// 数据不完整返回 `None`；编码与 [`decode_properties`] 相同。
+pub fn decode_properties_at(body: &[u8], offset: usize) -> Option<(BTreeMap<u32, Vec<u8>>, usize)> {
+    let (count, size) = read_varint(body, offset)?;
+    let mut cursor = offset.checked_add(size)?;
+    let mut properties = BTreeMap::new();
+    for _ in 0..count {
+        let (key, key_size) = read_varint(body, cursor)?;
+        cursor = cursor.checked_add(key_size)?;
+        let (length, length_size) = read_varint(body, cursor)?;
+        cursor = cursor.checked_add(length_size)?;
+        let end = cursor.checked_add(length as usize)?;
+        if end > body.len() {
+            return None;
+        }
+        properties.insert(key, body[cursor..end].to_vec());
+        cursor = end;
+    }
+    Some((properties, cursor))
+}
+
 pub(crate) fn text(bytes: Option<&Vec<u8>>) -> String {
     bytes
         .map(|value| String::from_utf8_lossy(value).trim().to_string())
