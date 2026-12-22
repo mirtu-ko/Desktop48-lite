@@ -436,6 +436,11 @@ impl BridgeContext {
         &self.unread
     }
 
+    /// 成员库里的官方账号 userId 列表（小房间发现区分官方 server 副频道用）。
+    pub fn official_ids(&self) -> Vec<i64> {
+        self.db.with(|db| db.official_ids())
+    }
+
     /// 账号凭证失效（可能发生在任意请求里）：当前未读挂载卸下、长连接重置并广播账号列表。
     pub fn handle_auth_expired(&self) {
         self.room_cache.clear_account_cache();
@@ -484,9 +489,17 @@ impl BridgeContext {
             .await?;
         // 小房间发现排在计数之后：它要读 channels 里已解析的大房间，也要把新频道纳入下一轮计数。
         // 失败只记日志——小房间拿不到不该影响大房间未读。
+        let official_ids = self.official_ids();
         let discovered = match self
             .unread
-            .discover_small_channels(&self.pocket, &self.room_cache, None, false)
+            .discover_small_channels(
+                &self.pocket,
+                &self.room_cache,
+                None,
+                false,
+                &official_ids,
+                None,
+            )
             .await
         {
             Ok(dirty) => dirty,

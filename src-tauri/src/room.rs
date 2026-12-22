@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::identity;
-use crate::pocket::PocketAccount;
+use crate::pocket::{Envelope, PocketAccount};
 
 const ORIGIN: &str = "https://pocketapi.48.cn";
 const SERVER_JUMP_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/server/jump";
@@ -40,6 +40,8 @@ const ROOM_LAST_MESSAGE_URL: &str =
 pub const ROOM_MESSAGE_LIMIT: i64 = 50;
 /// 发言权限缓存
 const ROOM_PERMISSION_TTL: Duration = Duration::from_secs(30);
+/// `room/info` 原始回包短缓存：权限 / 门禁 / 题面 / 房主反查共用 5 秒，避免进房链路重复探测同一频道
+const ROOM_INFO_TTL: Duration = Duration::from_secs(5);
 /// 频道与 server 详情缓存（server/detail，渲染层与未读枚举共用）
 const SERVER_CHANNEL_TTL: Duration = Duration::from_secs(5 * 60);
 /// 关注成员 → serverId 映射缓存：空映射不缓存（接口异常 / 无映射时回退逐个 jump）
@@ -186,6 +188,10 @@ type RoomChannelInflightMap = HashMap<RoomChannelKey, Arc<RoomChannelInflight>>;
 
 pub struct RoomCache {
     permissions: Mutex<HashMap<String, (Instant, Value)>>,
+    /// `room/info` 原始回包短缓存（channelId 为键）与同频道在途请求串行合并
+    room_info: Mutex<HashMap<String, (Instant, Envelope)>>,
+    room_info_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    room_info_generation: AtomicU64,
     /// `userId → 房间频道` 缓存（批量解析用）；空频道按 TTL 重试
     channels: Mutex<HashMap<i64, ChannelEntry>>,
     /// 落盘路径；`None` = 不持久化（单测 / 探针隔离目录）
@@ -219,6 +225,9 @@ impl RoomCache {
     pub fn new() -> Self {
         Self {
             permissions: Mutex::new(HashMap::new()),
+            room_info: Mutex::new(HashMap::new()),
+            room_info_locks: Mutex::new(HashMap::new()),
+            room_info_generation: AtomicU64::new(0),
             channels: Mutex::new(HashMap::new()),
             path: None,
             server_details: Mutex::new(HashMap::new()),
@@ -535,11 +544,43 @@ impl RoomCache {
         }
     }
 
+    fn room_info_lock(&self, channel_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .room_info_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(channel_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn cached_room_info(&self, channel_id: &str) -> Option<Envelope> {
+        let guard = self.room_info.lock().ok()?;
+        let (at, envelope) = guard.get(channel_id)?;
+        (at.elapsed() < ROOM_INFO_TTL).then(|| envelope.clone())
+    }
+
+    /// 失效 `room/info` 短缓存：传 channelId 只清该频道，不传清全部。
+    /// 同时推进世代号，使失效前发起、尚未返回的在途请求不得写回缓存。
+    pub fn invalidate_room_info(&self, channel_id: Option<&str>) {
+        self.room_info_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.room_info.lock() {
+            match channel_id {
+                Some(id) => {
+                    guard.remove(id);
+                }
+                None => guard.clear(),
+            }
+        }
+    }
+
     /// 登出 / 切号时清空账号维度的房间权限、服务器详情与图标缓存。
     pub fn clear_account_cache(&self) {
         if let Ok(mut guard) = self.permissions.lock() {
             guard.clear();
         }
+        self.invalidate_room_info(None);
         if let Ok(mut guard) = self.server_details.lock() {
             guard.clear();
         }
@@ -598,6 +639,11 @@ fn parse_integer_value(value: Option<&Value>) -> Option<i64> {
 
 fn parse_positive_integer(value: Option<&Value>) -> Option<i64> {
     parse_integer_value(value).filter(|number| *number > 0)
+}
+
+/// 频道数字字段只认明确的数字 / 整数字符串；null、空串不能变成 0。
+pub fn read_channel_number(value: Option<&Value>) -> Option<i64> {
+    parse_integer_value(value)
 }
 
 fn parse_channel_custom(raw: Option<&Value>) -> Option<PocketServerChannelCustom> {
@@ -1256,17 +1302,49 @@ pub async fn room_channels_batch(
     Ok(Value::Array(items))
 }
 
+/// `room/info` 统一出口：5 秒短缓存 + 同频道在途请求合并。
+/// 失败业务回包也缓存（门禁 / 频道不存在等），避免权限、门禁、题面、房主反查重复探测；
+/// 登录失效 / 网络异常不缓存。换号或提交暗号成功会失效缓存。
+async fn post_room_info(
+    cache: &RoomCache,
+    pocket: &PocketAccount,
+    channel_id: &str,
+) -> Result<Option<Envelope>, String> {
+    if let Some(cached) = cache.cached_room_info(channel_id) {
+        return Ok(Some(cached));
+    }
+    let lock = cache.room_info_lock(channel_id);
+    let _guard = lock.lock().await;
+    if let Some(cached) = cache.cached_room_info(channel_id) {
+        return Ok(Some(cached));
+    }
+    let generation = cache.room_info_generation.load(Ordering::SeqCst);
+    let Some(envelope) = pocket
+        .post_room(ROOM_INFO_URL, &json!({ "channelId": channel_id }))
+        .await?
+    else {
+        return Ok(None);
+    };
+    if cache.room_info_generation.load(Ordering::SeqCst) == generation
+        && let Ok(mut guard) = cache.room_info.lock()
+    {
+        guard.insert(channel_id.to_string(), (Instant::now(), envelope.clone()));
+    }
+    Ok(Some(envelope))
+}
+
 /// 频道归属反查（`room/info` → `channelInfo.ownerId`）。
 ///
 /// 小房间发现靠它区分「普通频道」与「门禁小房间」：拿到正常回包 = 普通频道；
 /// 回包被门禁拦下 = 可能是成员的小房间（见 [`RoomGate`]）。
 pub async fn room_channel_owner(
+    cache: &RoomCache,
     pocket: &PocketAccount,
     channel_id: &str,
 ) -> Result<Value, RoomInfoError> {
-    let Some(envelope) = pocket
-        .post_room(ROOM_INFO_URL, &json!({ "channelId": channel_id }))
-        .await?
+    let Some(envelope) = post_room_info(cache, pocket, channel_id)
+        .await
+        .map_err(RoomInfoError::from)?
     else {
         return Ok(json!({ "channelId": channel_id, "serverId": "", "ownerId": 0 }));
     };
@@ -1282,24 +1360,39 @@ pub async fn room_channel_owner(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let resolved_channel = loose_text(channel_info.get("channelId"));
-    Ok(json!({
+    let mut value = json!({
         "channelId": if resolved_channel.is_empty() { channel_id.to_string() } else { resolved_channel },
         "serverId": loose_text(channel_info.get("serverId")),
         "ownerId": number_of(channel_info.get("ownerId")) as i64,
-    }))
+        "hasMsgBoard": channel_info.get("hasMsgBoard").and_then(Value::as_f64).map(|n| n > 0.0),
+    });
+    if let Some(function_type) = read_channel_text(channel_info.get("functionType")) {
+        value["functionType"] = json!(function_type);
+    }
+    if let Some(channel_pocket_type) = read_channel_number(channel_info.get("channelPocketType")) {
+        value["channelPocketType"] = json!(channel_pocket_type);
+    }
+    if let Some(pocket_access_mode) = read_channel_number(channel_info.get("pocketAccessMode")) {
+        value["pocketAccessMode"] = json!(pocket_access_mode);
+    }
+    if let Some(server_type) = read_channel_number(channel_info.get("serverType")) {
+        value["serverType"] = json!(server_type);
+    }
+    Ok(value)
 }
 
 /// 小房间的暗号问题（`room/info` 被暗号拦下时，回包 message 内嵌 JSON 信封）。
 ///
 /// 正常回包 = 无门禁（或已通过），返回 `null`；被拦下返回问题；其余业务错误照常上抛。
-pub async fn room_question(pocket: &PocketAccount, channel_id: &str) -> Result<Value, String> {
+pub async fn room_question(
+    cache: &RoomCache,
+    pocket: &PocketAccount,
+    channel_id: &str,
+) -> Result<Value, String> {
     if channel_id.is_empty() {
         return Ok(Value::Null);
     }
-    let Some(envelope) = pocket
-        .post_room(ROOM_INFO_URL, &json!({ "channelId": channel_id }))
-        .await?
-    else {
+    let Some(envelope) = post_room_info(cache, pocket, channel_id).await? else {
         return Ok(Value::Null);
     };
     if envelope.success != Some(false) {
@@ -1448,14 +1541,15 @@ pub fn classify_room_gate(status: Option<i64>, message: &str) -> RoomGate {
 }
 
 /// 拉取小房间门禁（渲染层的锁态与提示文案都靠它）；正常回包 = `null`。
-pub async fn room_gate(pocket: &PocketAccount, channel_id: &str) -> Result<Value, String> {
+pub async fn room_gate(
+    cache: &RoomCache,
+    pocket: &PocketAccount,
+    channel_id: &str,
+) -> Result<Value, String> {
     if channel_id.is_empty() {
         return Ok(Value::Null);
     }
-    let Some(envelope) = pocket
-        .post_room(ROOM_INFO_URL, &json!({ "channelId": channel_id }))
-        .await?
-    else {
+    let Some(envelope) = post_room_info(cache, pocket, channel_id).await? else {
         return Ok(Value::Null);
     };
     if envelope.success != Some(false) {
@@ -1480,7 +1574,9 @@ pub fn answer_result_fail(reason: &str, message: &str) -> Value {
 /// `questionId` 服务端声明为 long，纯数字串转数字。接口不可达时返回 `unverified`，
 /// 不冒充「回答错误」。
 pub async fn check_room_answer(
+    cache: &RoomCache,
     pocket: &PocketAccount,
+    channel_id: &str,
     question_id: &str,
     answer: &str,
 ) -> Result<Value, String> {
@@ -1504,6 +1600,8 @@ pub async fn check_room_answer(
         return Ok(answer_result_fail("wrong", "未登录口袋48账号"));
     };
     if envelope.success == Some(true) {
+        // 暗号刚通过：作废 room/info 短缓存，下一次权限 / 门禁查询拿到解锁后的回包
+        cache.invalidate_room_info(Some(channel_id));
         return Ok(answer_result_ok("server"));
     }
     if envelope.success == Some(false) {
@@ -1534,10 +1632,7 @@ pub async fn room_permissions(
     if let Some(cached) = RoomCache::cached(&cache.permissions, channel_id, ROOM_PERMISSION_TTL) {
         return Ok(cached);
     }
-    let Some(envelope) = pocket
-        .post_room(ROOM_INFO_URL, &json!({ "channelId": channel_id }))
-        .await?
-    else {
+    let Some(envelope) = post_room_info(cache, pocket, channel_id).await? else {
         return Ok(Value::Null);
     };
     if envelope.success == Some(false) {
@@ -1560,7 +1655,7 @@ pub async fn room_permissions(
             role
         }
     };
-    let value = json!({
+    let mut value = json!({
         // 字段缺失（协议变动）时按可发言处理：宁可让服务端拒绝，也不要误判成禁言把用户锁在外面
         "sendText": user_function.get("sendText").and_then(Value::as_bool).unwrap_or(true),
         // 送礼涉及扣费，口径相反：只有明确的 true 才展示入口，缺失 / 非布尔按不可送处理。
@@ -1570,6 +1665,18 @@ pub async fn room_permissions(
         "followFlag": content.get("followFlag").and_then(Value::as_bool).unwrap_or(false),
         "hasMsgBoard": channel_info.get("hasMsgBoard").and_then(Value::as_f64).map(|n| n > 0.0),
     });
+    if let Some(channel_pocket_type) = read_channel_number(channel_info.get("channelPocketType")) {
+        value["channelPocketType"] = json!(channel_pocket_type);
+    }
+    if let Some(pocket_access_mode) = read_channel_number(channel_info.get("pocketAccessMode")) {
+        value["pocketAccessMode"] = json!(pocket_access_mode);
+    }
+    if let Some(function_type) = read_channel_text(channel_info.get("functionType")) {
+        value["functionType"] = json!(function_type);
+    }
+    if let Some(server_type) = read_channel_number(channel_info.get("serverType")) {
+        value["serverType"] = json!(server_type);
+    }
     cache.store_permission(channel_id.to_string(), value.clone());
     Ok(value)
 }
@@ -2096,6 +2203,28 @@ mod tests {
         assert_eq!(cache.cached_star_server_map(), Some(map));
         cache.invalidate_star_server_map();
         assert!(cache.cached_star_server_map().is_none());
+    }
+
+    #[test]
+    fn room_info_short_cache_invalidates_by_channel_or_account() {
+        let cache = RoomCache::new();
+        let envelope = Envelope {
+            status: Some(200),
+            success: Some(true),
+            message: None,
+            content: Some(json!({ "channelInfo": { "channelId": "c1" } })),
+        };
+        {
+            let mut guard = cache.room_info.lock().unwrap();
+            guard.insert("c1".to_string(), (Instant::now(), envelope.clone()));
+            guard.insert("c2".to_string(), (Instant::now(), envelope));
+        }
+        assert!(cache.cached_room_info("c1").is_some());
+        cache.invalidate_room_info(Some("c1"));
+        assert!(cache.cached_room_info("c1").is_none());
+        assert!(cache.cached_room_info("c2").is_some());
+        cache.clear_account_cache();
+        assert!(cache.cached_room_info("c2").is_none());
     }
 
     #[test]

@@ -104,9 +104,9 @@ function usableChannel(channel: PocketRoomChannel | null): PocketRoomChannel | n
 
 /**
  * 按日期查看读取的频道。
- * - 关闭态只认关闭前的留言频道（大房间留言板）：大房间关闭时小房间必然也已关闭，
- *   视图停在 small 也不能盖过存档频道；没解析到就返回 null，不回落 jump 的直播频道
- *   （它对 message/list 恒空，回落等于必然空页）。
+ * - 关闭态只认关闭前的留言频道（大房间留言板）：小房间关闭后没有单独的存档频道，
+ *   调用方在大房间 / 小房间视图下各自传入对应存档；没解析到就返回 null，不回落 jump 的
+ *   直播频道（它对 message/list 恒空，回落等于必然空页）。
  * - 未关闭时按视图取：小房间视图只认小房间频道，大房间视图只认当前频道。
  */
 export function resolveDateChannel(input: {

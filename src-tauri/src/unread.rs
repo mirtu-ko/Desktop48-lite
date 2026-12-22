@@ -46,6 +46,10 @@ const ACCESS_DENIED_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 /// 小房间探测的轮次间隔：每 N 轮（≈5 分钟）才探一次，大房间每轮照常；跳过的不推进触发锚，下轮补上。
 /// 小房间（暗号 / 赠送门槛）大多是死频道，每轮参与名额竞争会白花一半接口预算。
 const SMALL_PROBE_EVERY_ROUNDS: usize = 5;
+/// 无房间占位 / 归属反查失败的默认重试间隔
+const EMPTY_CHANNEL_TTL_MS: i64 = 30 * 60 * 1000;
+/// 明确的负缓存 TTL（频道不存在 / 元数据已判定非聊天频道）：6 小时内不再重查
+const NEGATIVE_CHANNEL_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 /// 小房间主动发现的间隔：同一成员 server 两次「拉频道列表 + 试暗号」之间的最小间隔
 const SMALL_DISCOVER_TTL_MS: i64 = 30 * 60 * 1000;
 /// 小房间候选探测遇到瞬态错误（500 / 网络）时的缩短重试间隔，不占用整轮 30 分钟间隔
@@ -136,6 +140,35 @@ struct StoredChannel {
     /// 小房间门禁种类（发现时记录；变化要落盘广播）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gate: Option<String>,
+    /// room/info 频道形态：0 主房间 / 1 小房间/额外频道
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel_pocket_type: Option<i64>,
+    /// room/info 访问策略：0 默认开放 / 1 口令 / 2 最近赠送过礼物
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pocket_access_mode: Option<i64>,
+    /// room/info hasMsgBoard：false = 已关闭/无留言板
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_msg_board: Option<bool>,
+    /// 小房间是否已关闭（hasMsgBoard=false）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed: Option<bool>,
+    /// room/info serverType：1 成员 server / 2 官方 server
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_type: Option<i64>,
+}
+
+/// 小房间频道对外形态（对齐渲染层 `PocketRoomChannel`）。
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SmallChannelInfo {
+    pub server_id: String,
+    pub channel_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_pocket_type: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pocket_access_mode: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -193,6 +226,136 @@ struct ProbeCandidate {
     server_id: String,
     preview_key: String,
     preview_time: i64,
+}
+
+/// room/info 回包解析出的频道归属与元数据。
+#[derive(Clone, Debug, Default)]
+struct RoomOwnerMeta {
+    channel_id: String,
+    server_id: String,
+    owner_id: i64,
+    function_type: Option<String>,
+    channel_pocket_type: Option<i64>,
+    pocket_access_mode: Option<i64>,
+    has_msg_board: Option<bool>,
+    server_type: Option<i64>,
+}
+
+impl RoomOwnerMeta {
+    fn from_value(channel_id: &str, info: &Value) -> Self {
+        let resolved_channel = loose_text(info.get("channelId"));
+        Self {
+            channel_id: if resolved_channel.is_empty() {
+                channel_id.to_string()
+            } else {
+                resolved_channel
+            },
+            server_id: loose_text(info.get("serverId")),
+            owner_id: info.get("ownerId").and_then(Value::as_i64).unwrap_or(0),
+            function_type: info
+                .get("functionType")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string),
+            channel_pocket_type: info.get("channelPocketType").and_then(Value::as_i64),
+            pocket_access_mode: info.get("pocketAccessMode").and_then(Value::as_i64),
+            has_msg_board: info.get("hasMsgBoard").and_then(Value::as_bool),
+            server_type: info.get("serverType").and_then(Value::as_i64),
+        }
+    }
+}
+
+/// 发现轮识别出的“可访问 / 门禁小房间”候选。
+#[derive(Clone, Debug, Default)]
+struct AccessibleSmallRoom {
+    channel_id: String,
+    gate: Option<String>,
+    channel_pocket_type: Option<i64>,
+    pocket_access_mode: Option<i64>,
+    has_msg_board: Option<bool>,
+    closed: Option<bool>,
+    server_type: Option<i64>,
+}
+
+/// 标记可访问（未被门禁拦下）的额外聊天频道：只认房主匹配且唯一的小房间。
+fn mark_accessible_small_room(
+    owner_key: &str,
+    candidate: &PocketServerChannel,
+    info: &RoomOwnerMeta,
+    server_id: &str,
+    official_ids: &HashSet<String>,
+    accessible_candidates: &mut HashSet<String>,
+    accessible: &mut HashMap<String, Option<AccessibleSmallRoom>>,
+) {
+    let candidate_function_type = candidate
+        .channel_custom
+        .as_ref()
+        .and_then(|custom| custom.channel_function_type.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let function_type = info.function_type.clone().or(candidate_function_type);
+    let channel_pocket_type = info.channel_pocket_type.or_else(|| {
+        candidate
+            .channel_custom
+            .as_ref()
+            .and_then(|custom| custom.channel_pocket_type.as_deref())
+            .and_then(|text| text.trim().parse::<i64>().ok())
+    });
+    let official_owner = official_ids.contains(owner_key);
+    if function_type.as_deref() != Some("CHAT_CHANNEL")
+        || info.channel_id != candidate.channel_id
+        || info.owner_id <= 0
+        || info.owner_id.to_string() != owner_key
+        || (!info.server_id.is_empty() && info.server_id != server_id)
+        || (info.server_type == Some(2) && !official_owner)
+    {
+        return;
+    }
+    if let Some(pocket_type) = channel_pocket_type
+        && pocket_type != 1
+    {
+        return;
+    }
+    accessible_candidates.insert(candidate.channel_id.clone());
+    let closed = if official_owner {
+        Some(false)
+    } else {
+        info.has_msg_board.map(|has_msg_board| !has_msg_board)
+    };
+    let entry = AccessibleSmallRoom {
+        channel_id: candidate.channel_id.clone(),
+        gate: None,
+        channel_pocket_type,
+        pocket_access_mode: info.pocket_access_mode,
+        has_msg_board: info.has_msg_board,
+        closed,
+        server_type: info.server_type,
+    };
+    match accessible.get(owner_key) {
+        None => {
+            accessible.insert(owner_key.to_string(), Some(entry));
+        }
+        Some(Some(previous)) if previous.channel_id == entry.channel_id => {}
+        _ => {
+            accessible.insert(owner_key.to_string(), None);
+        }
+    }
+}
+
+/// 负缓存是否仍在有效期内：明确的负缓存有更长的 `expiresAt`，缺省按 30 分钟。
+fn negative_cache_active(info: &Value, now: i64) -> bool {
+    let expires_at = info
+        .get("expiresAt")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| {
+            info.get("resolvedAt")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .saturating_add(EMPTY_CHANNEL_TTL_MS)
+        });
+    now <= expires_at
 }
 
 /// 未读检测状态。
@@ -317,13 +480,10 @@ impl UnreadTracker {
                 match cached {
                     None => to_resolve.push(channel_id),
                     Some(info) => {
-                        // 正向归属终身复用；负缓存按 TTL 重试
+                        // 正向归属终身复用；负缓存按 TTL 重试（明确的负缓存有更长的 expiresAt）
                         let owner = info.get("ownerId").and_then(Value::as_i64).unwrap_or(0);
-                        if owner == 0 {
-                            let at = info.get("resolvedAt").and_then(Value::as_i64).unwrap_or(0);
-                            if now - at > EMPTY_TTL {
-                                to_resolve.push(channel_id);
-                            }
+                        if owner == 0 && !negative_cache_active(info, now) {
+                            to_resolve.push(channel_id);
                         }
                     }
                 }
@@ -404,7 +564,11 @@ impl UnreadTracker {
                     // 系统频道 / 明确非聊天频道不是成员小房间：记负缓存，避免下轮再为它拉元数据并反查
                     guard.room_owners.insert(
                         channel_id.clone(),
-                        json!({ "ownerId": 0, "resolvedAt": now_millis() }),
+                        json!({
+                            "ownerId": 0,
+                            "resolvedAt": now_millis(),
+                            "expiresAt": now_millis() + NEGATIVE_CHANNEL_TTL_MS,
+                        }),
                     );
                     guard.closed_channel_map.remove(&channel_id);
                     dirty = true;
@@ -431,17 +595,31 @@ impl UnreadTracker {
                 .find(|item| loose_text(item.get("channelId")) == channel_id)
                 .map(|item| loose_text(item.get("serverId")))
                 .unwrap_or_default();
-            match crate::room::room_channel_owner(pocket, &channel_id).await {
+            match crate::room::room_channel_owner(cache, pocket, &channel_id).await {
                 Ok(info) => {
                     let owner_id = info.get("ownerId").and_then(Value::as_i64).unwrap_or(0);
                     let server_id = loose_text(info.get("serverId"));
+                    let mut owner_entry = json!({
+                        "ownerId": owner_id,
+                        "resolvedAt": now_millis(),
+                    });
+                    if let Some(object) = owner_entry.as_object_mut() {
+                        for key in [
+                            "functionType",
+                            "channelPocketType",
+                            "pocketAccessMode",
+                            "hasMsgBoard",
+                            "serverType",
+                        ] {
+                            if let Some(value) = info.get(key).filter(|value| !value.is_null()) {
+                                object.insert(key.to_string(), value.clone());
+                            }
+                        }
+                    }
                     let mut guard = self.lock();
                     // 复核时房间已重开：关闭集合里的旧记录作废
                     guard.closed_channel_map.remove(&channel_id);
-                    guard.room_owners.insert(
-                        channel_id.clone(),
-                        json!({ "ownerId": owner_id, "resolvedAt": now_millis() }),
-                    );
+                    guard.room_owners.insert(channel_id.clone(), owner_entry);
                     dirty = true;
                     if owner_id > 0 && followed_ids.contains(&owner_id) {
                         let owner_key = owner_id.to_string();
@@ -466,6 +644,8 @@ impl UnreadTracker {
                                     fail_count: None,
                                     negative_source: None,
                                     gate: None,
+
+                                    ..Default::default()
                                 },
                             );
                             log_line(&format!(
@@ -512,7 +692,8 @@ impl UnreadTracker {
                                     resolved_at: now_millis(),
                                     fail_count: None,
                                     negative_source: None,
-                                    gate: None,
+                                    gate: Some(gate_kind.to_string()),
+                                    ..Default::default()
                                 },
                             );
                             log_line(&format!(
@@ -543,12 +724,16 @@ impl UnreadTracker {
                             "[pocket-unread] 房间已关闭，登记历史频道 {channel_id}"
                         ));
                     } else if err.message.contains("频道不存在") {
-                        // 翻牌 / 礼物回复等非成员房间：负缓存按 TTL 重试
+                        // 翻牌 / 礼物回复等非成员房间：明确负缓存按 6 小时 TTL 重试
                         let mut guard = self.lock();
                         guard.closed_channel_map.remove(&channel_id);
                         guard.room_owners.insert(
                             channel_id.clone(),
-                            json!({ "ownerId": 0, "resolvedAt": now_millis() }),
+                            json!({
+                                "ownerId": 0,
+                                "resolvedAt": now_millis(),
+                                "expiresAt": now_millis() + NEGATIVE_CHANNEL_TTL_MS,
+                            }),
                         );
                         dirty = true;
                     } else {
@@ -600,6 +785,8 @@ impl UnreadTracker {
                     fail_count: None,
                     negative_source: None,
                     gate: None,
+
+                    ..Default::default()
                 },
             );
             drop(guard);
@@ -625,6 +812,8 @@ impl UnreadTracker {
                 fail_count: None,
                 negative_source: None,
                 gate: None,
+
+                ..Default::default()
             },
         );
         drop(guard);
@@ -698,6 +887,14 @@ impl UnreadTracker {
             .any(|channel| channel.channel_id == channel_id)
     }
 
+    /// 该小房间是否已关闭（hasMsgBoard=false）：关闭期间不再探测消息未读，等发现轮复核重开
+    fn is_closed_small_channel_id(&self, channel_id: &str) -> bool {
+        self.lock()
+            .small_channels
+            .values()
+            .any(|channel| channel.channel_id == channel_id && channel.closed == Some(true))
+    }
+
     /// 探测失败累计：大房间连续失败达上限即作废（旧频道不再终身复用）。
     fn note_channel_failure(&self, channel_id: &str) -> bool {
         let mut guard = self.lock();
@@ -727,6 +924,8 @@ impl UnreadTracker {
                 fail_count: None,
                 negative_source: None,
                 gate: None,
+
+                ..Default::default()
             },
         );
         drop(guard);
@@ -761,12 +960,19 @@ impl UnreadTracker {
     }
 
     /// 成员的小房间频道（未发现 / 已作废时为 `None`）。
-    pub fn small_channel(&self, user_id: i64) -> Option<(String, String)> {
-        self.lock()
-            .small_channels
-            .get(&user_id.to_string())
-            .filter(|channel| !channel.channel_id.is_empty())
-            .map(|channel| (channel.server_id.clone(), channel.channel_id.clone()))
+    pub fn small_channel(&self, user_id: i64) -> Option<SmallChannelInfo> {
+        let guard = self.lock();
+        let channel = guard.small_channels.get(&user_id.to_string())?;
+        if channel.channel_id.is_empty() {
+            return None;
+        }
+        Some(SmallChannelInfo {
+            server_id: channel.server_id.clone(),
+            channel_id: channel.channel_id.clone(),
+            channel_pocket_type: channel.channel_pocket_type,
+            pocket_access_mode: channel.pocket_access_mode,
+            closed: channel.closed,
+        })
     }
 
     /// 作废成员的小房间归属（房主更新小房间后旧频道会失效）。
@@ -806,26 +1012,64 @@ impl UnreadTracker {
         cache: &crate::room::RoomCache,
         user_id: i64,
         force: bool,
-    ) -> Result<Option<(String, String)>, String> {
+        official_ids: &[i64],
+    ) -> Result<Option<SmallChannelInfo>, String> {
         if !pocket.authorized() {
             return Ok(None);
         }
-        self.discover_small_channels(pocket, cache, Some(user_id), force)
-            .await?;
+        // 临时房间 / 未关注成员没有大房间缓存：临时解析一次参与本轮枚举，不写入关注频道缓存
+        let needs_extra = self
+            .lock()
+            .channels
+            .get(&user_id.to_string())
+            .map(|channel| channel.channel_id.is_empty())
+            .unwrap_or(true);
+        let mut extra_channel: Option<(i64, String, String)> = None;
+        if needs_extra {
+            match crate::room::room_channel(pocket, user_id).await {
+                Ok(channel) => {
+                    let server_id = loose_text(channel.get("serverId"));
+                    let channel_id = loose_text(channel.get("channelId"));
+                    if !server_id.is_empty() && !channel_id.is_empty() {
+                        extra_channel = Some((user_id, server_id, channel_id));
+                    }
+                }
+                Err(err) => {
+                    if err.contains("登录已过期") || err.contains("登录状态已变更") {
+                        return Err(err);
+                    }
+                    log_line(&format!(
+                        "[pocket-unread] 临时成员大房间解析失败，跳过小房间发现 user={user_id}: {err}"
+                    ));
+                }
+            }
+        }
+        self.discover_small_channels(
+            pocket,
+            cache,
+            Some(user_id),
+            force,
+            official_ids,
+            extra_channel.as_ref(),
+        )
+        .await?;
         Ok(self.small_channel(user_id))
     }
 
     /// 主动发现小房间（门禁频道）。
     ///
-    /// 用 `server/detail` 枚举该 server 的全部频道，逐个 `room/info` 试探：正常回包是普通频道，
-    /// 被暗号 / 赠送鸡腿门禁拦下即小房间（未通过门禁的账号拿不到 `channelInfo`）。
+    /// 用 `server/detail` 枚举该 server 的全部频道，逐个 `room/info` 试探：正常回包是普通频道
+    /// 或已解锁小房间，被暗号 / 赠送鸡腿门禁拦下即小房间（未通过门禁的账号拿不到 `channelInfo`）。
     /// 只枚举「一个 server 下只有一个关注成员」的情况，多成员共用时无法归属。
+    #[allow(clippy::too_many_arguments)]
     pub async fn discover_small_channels(
         &self,
         pocket: &PocketAccount,
         cache: &crate::room::RoomCache,
         targets: Option<i64>,
         force: bool,
+        official_ids: &[i64],
+        extra_channel: Option<&(i64, String, String)>,
     ) -> Result<bool, String> {
         struct DiscoverEntry {
             server_id: String,
@@ -833,60 +1077,71 @@ impl UnreadTracker {
             target_owners: Vec<String>,
             main_channels: HashSet<String>,
         }
-        const EMPTY_TTL: i64 = 30 * 60 * 1000;
         let target_key = targets.map(|id| id.to_string());
         let now = now_millis();
+        let official_set: HashSet<String> = official_ids.iter().map(i64::to_string).collect();
         let previews: Vec<Value> = self.lock().previews.clone();
         let uncertain_servers: HashSet<String> = self
             .uncertain_discover_servers
             .lock()
             .map(|set| set.clone())
             .unwrap_or_default();
-        let (grouped, checked_map): (Vec<DiscoverEntry>, BTreeMap<String, i64>) = {
+        let (grouped, checked_map, small_channel_keys): (
+            Vec<DiscoverEntry>,
+            BTreeMap<String, i64>,
+            HashSet<String>,
+        ) = {
             let guard = self.lock();
+            // 临时房间 / 未进入关注名单的成员：用本轮临时解析的大房间频道参与枚举，不写入 channels
+            let mut channels: BTreeMap<String, (String, String)> = guard
+                .channels
+                .iter()
+                .filter(|(_, channel)| {
+                    !channel.server_id.is_empty() && !channel.channel_id.is_empty()
+                })
+                .map(|(user_id, channel)| {
+                    (
+                        user_id.clone(),
+                        (channel.server_id.clone(), channel.channel_id.clone()),
+                    )
+                })
+                .collect();
+            if let Some((extra_user_id, server_id, channel_id)) = extra_channel {
+                channels
+                    .entry(extra_user_id.to_string())
+                    .or_insert_with(|| (server_id.clone(), channel_id.clone()));
+            }
             let mut owners_by_server: HashMap<String, Vec<String>> = HashMap::new();
-            for (user_id, channel) in &guard.channels {
-                if channel.server_id.is_empty() || channel.channel_id.is_empty() {
-                    continue;
-                }
+            for (user_id, (server_id, _)) in &channels {
                 owners_by_server
-                    .entry(channel.server_id.clone())
+                    .entry(server_id.clone())
                     .or_default()
                     .push(user_id.clone());
             }
             let mut by_server: Vec<DiscoverEntry> = Vec::new();
             let mut index: HashMap<String, usize> = HashMap::new();
-            for (user_id, channel) in &guard.channels {
-                if channel.server_id.is_empty() || channel.channel_id.is_empty() {
-                    continue;
-                }
+            for (user_id, (server_id, _)) in &channels {
                 if let Some(target) = &target_key
                     && user_id != target
                 {
                     continue;
                 }
-                let entry_index = match index.get(&channel.server_id) {
+                let entry_index = match index.get(server_id) {
                     Some(index) => *index,
                     None => {
-                        let owners = owners_by_server
-                            .get(&channel.server_id)
-                            .cloned()
-                            .unwrap_or_default();
+                        let owners = owners_by_server.get(server_id).cloned().unwrap_or_default();
                         let mut main_channels = HashSet::new();
                         for owner in &owners {
-                            if let Some(main) = guard
-                                .channels
-                                .get(owner)
-                                .map(|item| item.channel_id.clone())
-                                .filter(|channel_id| !channel_id.is_empty())
+                            if let Some((_, main)) = channels.get(owner)
+                                && !main.is_empty()
                             {
-                                main_channels.insert(main);
+                                main_channels.insert(main.clone());
                             }
                         }
                         let position = by_server.len();
-                        index.insert(channel.server_id.clone(), position);
+                        index.insert(server_id.clone(), position);
                         by_server.push(DiscoverEntry {
-                            server_id: channel.server_id.clone(),
+                            server_id: server_id.clone(),
                             owners,
                             target_owners: Vec::new(),
                             main_channels,
@@ -899,7 +1154,11 @@ impl UnreadTracker {
                     entry.target_owners.push(user_id.clone());
                 }
             }
-            (by_server, guard.small_discover_at.clone())
+            (
+                by_server,
+                guard.small_discover_at.clone(),
+                guard.small_channels.keys().cloned().collect(),
+            )
         };
 
         let eligible: Vec<DiscoverEntry> = grouped
@@ -911,6 +1170,17 @@ impl UnreadTracker {
                 // 用户点选成员（targets）触发的发现：若上次是瞬态失败，绕过 5 分钟间隔立即重试
                 let user_retry = targets.is_some() && uncertain_servers.contains(&entry.server_id);
                 if user_retry {
+                    return true;
+                }
+                // 官方账号副频道以前被误排除，可能留下「刚枚举过但没记录」的缓存：
+                // 点选官方账号且尚无小房间记录时绕过一次间隔
+                let official_unresolved = targets.is_some()
+                    && entry.target_owners.iter().any(|owner| {
+                        target_key.as_deref() == Some(owner.as_str())
+                            && official_set.contains(owner)
+                            && !small_channel_keys.contains(owner)
+                    });
+                if official_unresolved {
                     return true;
                 }
                 !checked_map
@@ -998,8 +1268,10 @@ impl UnreadTracker {
                 ));
                 continue;
             }
-            let mut found: HashMap<String, (String, String)> = HashMap::new();
+            let mut found: HashMap<String, AccessibleSmallRoom> = HashMap::new();
             let mut normal_candidates: HashSet<String> = HashSet::new();
+            let mut accessible_candidates: HashSet<String> = HashSet::new();
+            let mut accessible: HashMap<String, Option<AccessibleSmallRoom>> = HashMap::new();
             let mut unprobed_shared = false;
             let mut uncertain = false;
             for candidate in &list {
@@ -1062,15 +1334,27 @@ impl UnreadTracker {
                 if let Some(info) = cached_owner {
                     let owner = info.get("ownerId").and_then(Value::as_i64).unwrap_or(0);
                     let resolved_at = info.get("resolvedAt").and_then(Value::as_i64).unwrap_or(0);
-                    if owner == 0 && now - resolved_at <= EMPTY_TTL {
+                    if owner == 0 && negative_cache_active(&info, now) {
                         log_line(&format!(
                             "[pocket-unread] 候选命中负缓存，跳过 room/info 探测 {}",
                             candidate.channel_id
                         ));
                         continue;
                     }
-                    if owner > 0 && now - resolved_at < 5_000 {
+                    if owner > 0 && now.saturating_sub(resolved_at) < 5_000 {
                         normal_candidates.insert(candidate.channel_id.clone());
+                        let mut meta = RoomOwnerMeta::from_value(&candidate.channel_id, &info);
+                        meta.channel_id = candidate.channel_id.clone();
+                        meta.server_id = server_id.clone();
+                        mark_accessible_small_room(
+                            &owner_key,
+                            candidate,
+                            &meta,
+                            &server_id,
+                            &official_set,
+                            &mut accessible_candidates,
+                            &mut accessible,
+                        );
                         continue;
                     }
                 }
@@ -1079,13 +1363,22 @@ impl UnreadTracker {
                 } else {
                     candidate.channel_name.as_str()
                 };
-                match crate::room::room_channel_owner(pocket, &candidate.channel_id).await {
+                match crate::room::room_channel_owner(cache, pocket, &candidate.channel_id).await {
                     Ok(info) => {
                         normal_candidates.insert(candidate.channel_id.clone());
+                        let meta = RoomOwnerMeta::from_value(&candidate.channel_id, &info);
+                        mark_accessible_small_room(
+                            &owner_key,
+                            candidate,
+                            &meta,
+                            &server_id,
+                            &official_set,
+                            &mut accessible_candidates,
+                            &mut accessible,
+                        );
                         log_line(&format!(
                             "[pocket-unread] 候选非小房间：room/info 正常回包 {} {candidate_name} owner={}",
-                            candidate.channel_id,
-                            info.get("ownerId").and_then(Value::as_i64).unwrap_or(0)
+                            candidate.channel_id, meta.owner_id
                         ));
                     }
                     Err(err) => {
@@ -1094,8 +1387,12 @@ impl UnreadTracker {
                         }
                         if let Some(gate) = err.small_room_gate() {
                             found.insert(
-                                owner_key,
-                                (candidate.channel_id.clone(), gate.kind.as_str().to_string()),
+                                owner_key.clone(),
+                                AccessibleSmallRoom {
+                                    channel_id: candidate.channel_id.clone(),
+                                    gate: Some(gate.kind.as_str().to_string()),
+                                    ..Default::default()
+                                },
                             );
                             log_line(&format!(
                                 "[pocket-unread] 候选命中小房间 {} {candidate_name} gate={}",
@@ -1131,24 +1428,82 @@ impl UnreadTracker {
                 }
             }
 
+            for (owner_key, item) in accessible {
+                if let Some(item) = item
+                    && !found.contains_key(&owner_key)
+                {
+                    found.insert(owner_key, item);
+                }
+            }
             let list_ids: HashSet<&str> =
                 list.iter().map(|item| item.channel_id.as_str()).collect();
             let mut invalidated = false;
             {
                 let mut guard = self.lock();
-                for (owner_key, (channel_id, gate)) in &found {
+                for (owner_key, item) in &found {
                     let existing = guard.small_channels.get(owner_key).cloned();
                     if let Some(existing_ref) = &existing
-                        && existing_ref.channel_id == *channel_id
+                        && existing_ref.channel_id == item.channel_id
                     {
-                        if existing_ref.gate.as_deref() != Some(gate.as_str()) {
+                        let mut changed = false;
+                        // 门禁种类可能变（暗号 / 鸡腿之间互转，或变为已解锁 / 已关闭）
+                        if existing_ref.gate != item.gate {
                             if let Some(entry) = guard.small_channels.get_mut(owner_key) {
-                                entry.gate = Some(gate.clone());
+                                entry.gate = item.gate.clone();
                             }
-                            dirty = true;
+                            changed = true;
                             log_line(&format!(
-                                "[pocket-unread] 小房间门禁变化 {owner_key} {channel_id} {gate}"
+                                "[pocket-unread] 小房间门禁变化 {owner_key} {} {:?}",
+                                item.channel_id, item.gate
                             ));
+                        }
+                        if let Some(closed) = item.closed
+                            && existing_ref.closed != Some(closed)
+                        {
+                            if let Some(entry) = guard.small_channels.get_mut(owner_key) {
+                                entry.closed = Some(closed);
+                            }
+                            changed = true;
+                            if closed {
+                                guard.unread_channels.remove(&item.channel_id);
+                            }
+                            log_line(&format!(
+                                "[pocket-unread] 小房间关闭状态变化 {owner_key} {} closed={closed}",
+                                item.channel_id
+                            ));
+                        } else if item.closed.is_none()
+                            && item.gate.is_some()
+                            && existing_ref.closed.is_some()
+                        {
+                            if let Some(entry) = guard.small_channels.get_mut(owner_key) {
+                                entry.closed = None;
+                            }
+                            changed = true;
+                            log_line(&format!(
+                                "[pocket-unread] 小房间门禁重新生效，清除旧关闭状态 {owner_key} {} {:?}",
+                                item.channel_id, item.gate
+                            ));
+                        }
+                        if let Some(entry) = guard.small_channels.get_mut(owner_key) {
+                            if entry.channel_pocket_type != item.channel_pocket_type {
+                                entry.channel_pocket_type = item.channel_pocket_type;
+                                changed = true;
+                            }
+                            if entry.pocket_access_mode != item.pocket_access_mode {
+                                entry.pocket_access_mode = item.pocket_access_mode;
+                                changed = true;
+                            }
+                            if entry.has_msg_board != item.has_msg_board {
+                                entry.has_msg_board = item.has_msg_board;
+                                changed = true;
+                            }
+                            if entry.server_type != item.server_type {
+                                entry.server_type = item.server_type;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            dirty = true;
                         }
                         continue;
                     }
@@ -1162,16 +1517,22 @@ impl UnreadTracker {
                         owner_key.clone(),
                         StoredChannel {
                             server_id: server_id.clone(),
-                            channel_id: channel_id.clone(),
+                            channel_id: item.channel_id.clone(),
                             resolved_at: now_millis(),
                             fail_count: None,
                             negative_source: None,
-                            gate: Some(gate.clone()),
+                            gate: item.gate.clone(),
+                            channel_pocket_type: item.channel_pocket_type,
+                            pocket_access_mode: item.pocket_access_mode,
+                            has_msg_board: item.has_msg_board,
+                            closed: item.closed,
+                            server_type: item.server_type,
                         },
                     );
                     dirty = true;
                     log_line(&format!(
-                        "[pocket-unread] 小房间主动发现 {owner_key} -> {channel_id} gate={gate}"
+                        "[pocket-unread] 小房间主动发现 {owner_key} -> {} gate={:?}",
+                        item.channel_id, item.gate
                     ));
                 }
                 // 旧频道已不在 server 的频道列表里 = 确实被删了（房主「只删不建」）。
@@ -1195,14 +1556,16 @@ impl UnreadTracker {
                         log_line(&format!(
                             "[pocket-unread] 小房间已不存在（列表中已无该频道），作废旧记录 {owner_key} {stale}"
                         ));
-                    } else if normal_candidates.contains(&stale) {
-                        // 频道还在列表里但 room/info 已正常回包 = 门禁解除，不再是小房间，旧归属一并作废
+                    } else if normal_candidates.contains(&stale)
+                        && !accessible_candidates.contains(&stale)
+                    {
+                        // 频道还在列表里但 room/info 正常回包且不是可归属聊天频道 = 不再是小房间，旧归属一并作废
                         guard.small_channels.remove(owner_key);
                         clear_channel_runtime(&mut guard, &stale);
                         dirty = true;
                         invalidated = true;
                         log_line(&format!(
-                            "[pocket-unread] 小房间门禁已解除，作废旧记录 {owner_key} {stale}"
+                            "[pocket-unread] 小房间已不是可归属聊天频道，作废旧记录 {owner_key} {stale}"
                         ));
                     }
                 }
@@ -1769,6 +2132,8 @@ impl UnreadTracker {
                                 fail_count: None,
                                 negative_source: None,
                                 gate: None,
+
+                                ..Default::default()
                             },
                         );
                         dirty = true;
@@ -1805,6 +2170,8 @@ impl UnreadTracker {
                                         fail_count: Some(1),
                                         negative_source: None,
                                         gate: None,
+
+                                        ..Default::default()
                                     },
                                 );
                                 dirty = true;
@@ -2154,6 +2521,7 @@ impl UnreadTracker {
 
         let owned: Vec<(String, String, String)> = candidates
             .iter()
+            .filter(|candidate| !self.is_closed_small_channel_id(&candidate.channel_id))
             .map(|candidate| {
                 (
                     candidate.channel_id.clone(),
@@ -2368,6 +2736,8 @@ fn renew_star_map_miss(
             fail_count: None,
             negative_source: Some("star-map".to_string()),
             gate: None,
+
+            ..Default::default()
         },
     );
     (!already_miss, !already_miss)
@@ -2707,11 +3077,12 @@ impl UnreadStore {
         cache: &crate::room::RoomCache,
         user_id: i64,
         force: bool,
-    ) -> Result<Option<(String, String)>, String> {
+        official_ids: &[i64],
+    ) -> Result<Option<SmallChannelInfo>, String> {
         match self.current_account() {
             Some(account) => {
                 account
-                    .refresh_small_channel(pocket, cache, user_id, force)
+                    .refresh_small_channel(pocket, cache, user_id, force, official_ids)
                     .await
             }
             None => Ok(None),
@@ -2724,11 +3095,20 @@ impl UnreadStore {
         cache: &crate::room::RoomCache,
         targets: Option<i64>,
         force: bool,
+        official_ids: &[i64],
+        extra_channel: Option<&(i64, String, String)>,
     ) -> Result<bool, String> {
         match self.current_account() {
             Some(account) => {
                 account
-                    .discover_small_channels(pocket, cache, targets, force)
+                    .discover_small_channels(
+                        pocket,
+                        cache,
+                        targets,
+                        force,
+                        official_ids,
+                        extra_channel,
+                    )
                     .await
             }
             None => Ok(false),
@@ -2847,6 +3227,8 @@ mod tests {
                         fail_count: None,
                         negative_source: None,
                         gate: None,
+
+                        ..Default::default()
                     },
                 );
             }
@@ -2859,6 +3241,8 @@ mod tests {
                     fail_count: None,
                     negative_source: None,
                     gate: None,
+
+                    ..Default::default()
                 },
             );
             for channel in ["c-keep", "c-drop", "c-small"] {
@@ -2914,6 +3298,8 @@ mod tests {
                 fail_count: None,
                 negative_source: None,
                 gate: None,
+
+                ..Default::default()
             },
         );
         state.unread_channels.insert(
@@ -2958,6 +3344,8 @@ mod tests {
                     fail_count: None,
                     negative_source: None,
                     gate: None,
+
+                    ..Default::default()
                 },
             );
             guard.unread_channels.insert(
@@ -3015,6 +3403,8 @@ mod tests {
                 fail_count: None,
                 negative_source: None,
                 gate: None,
+
+                ..Default::default()
             },
         );
         // 前两次只累计，不清空
@@ -3053,6 +3443,8 @@ mod tests {
                     fail_count: None,
                     negative_source: None,
                     gate: None,
+
+                    ..Default::default()
                 },
             );
             guard.read_marks.insert(
@@ -3103,6 +3495,8 @@ mod tests {
                     fail_count: None,
                     negative_source: None,
                     gate: None,
+
+                    ..Default::default()
                 },
             );
             guard.read_marks.insert(
@@ -3152,6 +3546,8 @@ mod tests {
                     fail_count: None,
                     negative_source: None,
                     gate: None,
+
+                    ..Default::default()
                 },
             );
             guard.unread_channels.insert(
@@ -3195,6 +3591,8 @@ mod tests {
                     fail_count: None,
                     negative_source: None,
                     gate: None,
+
+                    ..Default::default()
                 },
             );
             guard.unread_channels.insert(
@@ -3357,6 +3755,8 @@ mod tests {
                     fail_count: None,
                     negative_source: None,
                     gate: None,
+
+                    ..Default::default()
                 },
             );
             guard.unread_channels.insert(
@@ -3404,6 +3804,196 @@ mod tests {
         assert!(!b_path.exists());
         assert_eq!(store.current_account_id(), None);
         assert!(store.current_account().is_none());
+    }
+
+    #[test]
+    fn accessible_small_room_classification_handles_chat_official_and_uniqueness() {
+        let candidate = |id: &str| PocketServerChannel {
+            channel_id: id.to_string(),
+            channel_name: "频道".to_string(),
+            channel_type: Some(1),
+            icon: None,
+            channel_custom: Some(crate::room::PocketServerChannelCustom {
+                channel_function_type: Some("CHAT_CHANNEL".to_string()),
+                ..Default::default()
+            }),
+            owner_id: Some(1),
+        };
+        let base = RoomOwnerMeta {
+            channel_id: "c2".to_string(),
+            server_id: "s1".to_string(),
+            owner_id: 1,
+            function_type: Some("CHAT_CHANNEL".to_string()),
+            channel_pocket_type: Some(1),
+            pocket_access_mode: Some(0),
+            has_msg_board: Some(true),
+            server_type: Some(1),
+        };
+        let mut candidates = HashSet::new();
+        let mut accessible = HashMap::new();
+        mark_accessible_small_room(
+            "1",
+            &candidate("c2"),
+            &base,
+            "s1",
+            &HashSet::new(),
+            &mut candidates,
+            &mut accessible,
+        );
+        assert!(candidates.contains("c2"));
+        let entry = accessible["1"].as_ref().unwrap();
+        assert_eq!(entry.channel_pocket_type, Some(1));
+        assert_eq!(entry.closed, Some(false));
+
+        // hasMsgBoard=false -> 已关闭
+        let mut closed = base.clone();
+        closed.has_msg_board = Some(false);
+        let mut candidates = HashSet::new();
+        let mut accessible = HashMap::new();
+        mark_accessible_small_room(
+            "1",
+            &candidate("c2"),
+            &closed,
+            "s1",
+            &HashSet::new(),
+            &mut candidates,
+            &mut accessible,
+        );
+        assert_eq!(accessible["1"].as_ref().unwrap().closed, Some(true));
+
+        // 官方 server (serverType=2) 的额外频道只对官方账号本人放行，且 hasMsgBoard=0 不算关闭
+        let mut official = base.clone();
+        official.server_type = Some(2);
+        official.has_msg_board = Some(false);
+        let mut candidates = HashSet::new();
+        let mut accessible = HashMap::new();
+        mark_accessible_small_room(
+            "1",
+            &candidate("c2"),
+            &official,
+            "s1",
+            &HashSet::new(),
+            &mut candidates,
+            &mut accessible,
+        );
+        assert!(
+            accessible.is_empty(),
+            "非官方账号不应认领官方 server 副频道"
+        );
+        let officials: HashSet<String> = ["1".to_string()].into_iter().collect();
+        mark_accessible_small_room(
+            "1",
+            &candidate("c2"),
+            &official,
+            "s1",
+            &officials,
+            &mut candidates,
+            &mut accessible,
+        );
+        assert_eq!(accessible["1"].as_ref().unwrap().closed, Some(false));
+
+        // 非聊天 / 主房间类型 / 房主不匹配都不算小房间
+        for bad in [
+            RoomOwnerMeta {
+                function_type: Some("H5_INFO".to_string()),
+                ..base.clone()
+            },
+            RoomOwnerMeta {
+                channel_pocket_type: Some(0),
+                ..base.clone()
+            },
+            RoomOwnerMeta {
+                owner_id: 2,
+                ..base.clone()
+            },
+            RoomOwnerMeta {
+                server_id: "s2".to_string(),
+                ..base.clone()
+            },
+        ] {
+            let mut candidates = HashSet::new();
+            let mut accessible = HashMap::new();
+            mark_accessible_small_room(
+                "1",
+                &candidate("c2"),
+                &bad,
+                "s1",
+                &HashSet::new(),
+                &mut candidates,
+                &mut accessible,
+            );
+            assert!(accessible.is_empty());
+        }
+
+        // 同房主的多个额外聊天频道无法唯一归属 -> 置 None
+        let mut candidates = HashSet::new();
+        let mut accessible = HashMap::new();
+        mark_accessible_small_room(
+            "1",
+            &candidate("c2"),
+            &base,
+            "s1",
+            &HashSet::new(),
+            &mut candidates,
+            &mut accessible,
+        );
+        let second = RoomOwnerMeta {
+            channel_id: "c3".to_string(),
+            ..base
+        };
+        mark_accessible_small_room(
+            "1",
+            &candidate("c3"),
+            &second,
+            "s1",
+            &HashSet::new(),
+            &mut candidates,
+            &mut accessible,
+        );
+        assert!(accessible["1"].is_none());
+    }
+
+    #[test]
+    fn negative_cache_ttl_prefers_explicit_expiry() {
+        let now = 1_000_000_000i64;
+        assert!(negative_cache_active(
+            &json!({ "resolvedAt": now - 29 * 60 * 1000 }),
+            now
+        ));
+        assert!(!negative_cache_active(
+            &json!({ "resolvedAt": now - 31 * 60 * 1000 }),
+            now
+        ));
+        assert!(negative_cache_active(
+            &json!({
+                "resolvedAt": now - 31 * 60 * 1000,
+                "expiresAt": now + 5 * 60 * 60 * 1000,
+            }),
+            now
+        ));
+    }
+
+    #[test]
+    fn room_owner_meta_reads_extended_fields() {
+        let meta = RoomOwnerMeta::from_value(
+            "c2",
+            &json!({
+                "channelId": "c2",
+                "serverId": "s1",
+                "ownerId": 1,
+                "functionType": "CHAT_CHANNEL",
+                "channelPocketType": 1,
+                "pocketAccessMode": 2,
+                "hasMsgBoard": false,
+                "serverType": 1,
+            }),
+        );
+        assert_eq!(meta.owner_id, 1);
+        assert_eq!(meta.function_type.as_deref(), Some("CHAT_CHANNEL"));
+        assert_eq!(meta.channel_pocket_type, Some(1));
+        assert_eq!(meta.pocket_access_mode, Some(2));
+        assert_eq!(meta.has_msg_board, Some(false));
+        assert_eq!(meta.server_type, Some(1));
     }
 
     #[test]
@@ -3458,6 +4048,8 @@ mod tests {
                 fail_count: None,
                 negative_source: None,
                 gate: None,
+
+                ..Default::default()
             },
         );
         state.small_channels.insert(
@@ -3469,6 +4061,8 @@ mod tests {
                 fail_count: None,
                 negative_source: None,
                 gate: None,
+
+                ..Default::default()
             },
         );
         state.unread_channels.insert(
@@ -3583,6 +4177,8 @@ mod tests {
                 fail_count: None,
                 negative_source: Some("star-map".to_string()),
                 gate: None,
+
+                ..Default::default()
             },
         );
         // 同源空占位续期：推进内存 resolvedAt，但不需要落盘/重复日志

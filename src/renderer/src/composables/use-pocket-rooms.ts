@@ -221,16 +221,26 @@ export function usePocketRooms() {
   /** 正在拉权限的频道 id：切房后旧回包不得覆盖新房间 */
   let permissionChannelId = ''
   /**
-   * 进房 room/info 的实时结论，优先于主进程快照：`'open'` = 确认已重开、
-   * `'closed'` = 确认已关闭。存档频道一律取快照，这里只记判定。
+   * 进房 room/info 的实时关闭结论，按 channelId 存（大小房间互不污染）：`'open'` = 确认未关闭、
+   * `'closed'` = 确认已关闭。存档频道一律取主进程快照，这里只记判定。
    */
-  const closureOverrides = ref<Record<number, 'open' | 'closed'>>({})
+  const closureOverrides = ref<Record<string, 'open' | 'closed'>>({})
   /**
    * 主进程关闭频道快照 → userId → 关闭前的留言频道（线索，未经复核）。
    * 归属只到 server 一级：同一 server 下的旧房间 / 小房间关闭时也会落到成员头上，
    * 所以它不能直接当关闭判据（见 verifyClosureHints 与 resolveRoomClosure）。
    */
   const snapshotClosed = computed(() => pickClosureHints(closedChannels.value, rooms.value))
+  /** 成员主频道对应的 room/info 实时关闭结论（channelId → userId 反查，保持按成员 O(1) 判定） */
+  const bigRoomClosureOverrides = computed(() => {
+    const byUser = new Map<number, 'open' | 'closed'>()
+    for (const room of rooms.value) {
+      const override = closureOverrides.value[room.channelId]
+      if (override)
+        byUser.set(room.userId, override)
+    }
+    return byUser
+  })
   /** 左列每个成员的当前频道：复核结论按 channelId 记，需要 userId → channelId 的反查 */
   const currentChannelIds = computed(() => {
     const map = new Map<number, string>()
@@ -252,7 +262,7 @@ export function usePocketRooms() {
   const closureChecking = new Set<string>()
   /** 该成员是否有「同 server 别的频道已关闭」的快照线索（可能误归属，需复核） */
   function hasClosureHint(room: PocketRoom): boolean {
-    return !!snapshotClosed.value.get(room.userId) && closureOverrides.value[room.userId] !== 'open'
+    return !!snapshotClosed.value.get(room.userId) && closureOverrides.value[room.channelId] !== 'open'
   }
   /**
    * 用当前频道的 room/info 复核关闭线索：房间里有没有留言板才是判据，
@@ -316,7 +326,8 @@ export function usePocketRooms() {
   const isOfficialAccount = (userId: number | null): boolean => userId !== null && officialIds.value.has(userId)
 
   /**
-   * 房间关闭态：undefined = 未关闭，null = 已关闭但还没解析到存档频道（历史仍在旧频道）
+   * 成员大房间关闭态：undefined = 未关闭，null = 已关闭但还没解析到存档频道（历史仍在旧频道）。
+   * 只看大房间主频道的实时结论与主进程快照，不被小房间的关闭态影响。
    */
   function closureOf(userId: number | null): PocketRoomChannel | null | undefined {
     if (userId === null || isOfficialAccount(userId))
@@ -325,11 +336,9 @@ export function usePocketRooms() {
     return resolveRoomClosure({
       archive: snapshotClosed.value.get(userId) ?? null,
       verdict: channelId ? closureVerdicts.value[channelId] : undefined,
-      override: closureOverrides.value[userId],
+      override: bigRoomClosureOverrides.value.get(userId),
     })
   }
-  /** 当前选中房间是否已关闭 */
-  const roomClosed = computed(() => closureOf(selectedUserId.value) !== undefined)
   /** 已关闭房间的历史留言频道；null = 未关闭或没解析到 */
   function archiveChannelOf(userId: number | null): PocketRoomChannel | null {
     return closureOf(userId) ?? null
@@ -380,9 +389,47 @@ export function usePocketRooms() {
   /** 大房间 / 小房间视图（见 PocketRoomViewMode）；切换时换频道重拉 */
   const viewMode = ref<PocketRoomViewMode>('room')
   /** 选中成员的小房间频道；null = 未发现（主进程归属自愈只认 lastMsgList 回包里出现过的频道） */
-  const smallChannel = ref<{ serverId: string, channelId: string } | null>(null)
+  const smallChannel = ref<PocketRoomChannel | null>(null)
+  /** 小房间关闭态：room/info 实时结论优先，其次发现缓存里的 closed（hasMsgBoard=0） */
+  const smallRoomClosed = computed(() => {
+    // 官方账号频道 hasMsgBoard=0 是禁言/只读公告，不是房间关闭
+    if (isOfficialAccount(selectedUserId.value))
+      return false
+    const channel = smallChannel.value
+    if (!channel)
+      return false
+    const override = closureOverrides.value[channel.channelId]
+    if (override === 'open')
+      return false
+    if (override === 'closed')
+      return true
+    return channel.closed === true
+  })
+  /** 当前小房间最新一条消息预览（主进程 lastMsgList 镜像；未解锁也能拿到，门禁页据此展示线索） */
+  const smallRoomPreview = computed(() => {
+    const channel = smallChannel.value
+    if (!channel)
+      return null
+    const last = roomPreviews.value.get(channel.channelId)
+    if (!last)
+      return null
+    const text = normalizePocketRoomPreview(last.msgContent)
+    if (!text)
+      return null
+    return {
+      text,
+      starName: last.starName || '',
+      msgTime: last.msgTime || 0,
+    }
+  })
+  /** 当前选中房间是否已关闭（按当前视图对应频道判定，大小房间互不串台） */
+  const roomClosed = computed(() =>
+    viewMode.value === 'small'
+      ? smallRoomClosed.value
+      : closureOf(selectedUserId.value) !== undefined,
+  )
   /** userId → 已发现的小房间频道缓存（只缓存命中；失效时由 dropSmallChannel 删除） */
-  const smallChannelCache = new Map<number, { serverId: string, channelId: string }>()
+  const smallChannelCache = new Map<number, PocketRoomChannel>()
   /**
    * 频道与 server 元数据（tab 频道名/图标 + 右侧频道资料卡）：连同所属 serverId 一起存，
    * 读取时校验归属——否则切成员后旧 server 的资料会顶到新房间上。
@@ -1744,7 +1791,7 @@ export function usePocketRooms() {
         debugLog('pocket-rooms', '小房间频道查询失败（入口降级隐藏）', error)
       }
     }
-    if (selectedUserId.value === userId && smallChannel.value)
+    if (selectedUserId.value === userId && smallChannel.value && !smallChannel.value.closed)
       void ensureSmallQuestion()
   }
 
@@ -1753,7 +1800,7 @@ export function usePocketRooms() {
    * 返回房主换上的新频道（没有则 null）。旧频道被删后新频道通常已经在列表里，
    * 不必让用户等下一轮检测。
    */
-  async function refreshAfterDrop(userId: number, channelId: string, serverId: string): Promise<{ serverId: string, channelId: string } | null> {
+  async function refreshAfterDrop(userId: number, channelId: string, serverId: string): Promise<PocketRoomChannel | null> {
     smallChannelCache.delete(userId)
     smallQuestionCache.delete(channelId)
     smallGateCache.delete(channelId)
@@ -1788,7 +1835,7 @@ export function usePocketRooms() {
    */
   async function ensureSmallQuestion(): Promise<void> {
     const channel = smallChannel.value
-    if (!channel) {
+    if (!channel || channel.closed) {
       smallQuestion.value = null
       smallGate.value = null
       return
@@ -1939,12 +1986,27 @@ export function usePocketRooms() {
       if (permissionChannelId !== channelId)
         return
       roomPermission.value = permission
-      applyRoomClosure(userId, channelId, isRoomClosed(permission?.hasMsgBoard ?? null))
+      // 小房间权限成功返回 = room/info 未被门禁拦下：同步清掉门禁/题面缓存，避免再走一次 gate 查询
+      if (permission && smallChannel.value?.channelId === channelId) {
+        const at = Date.now()
+        smallGateCache.set(channelId, { gate: null, at })
+        smallGate.value = null
+        smallQuestionCache.set(channelId, { question: null, at })
+        smallQuestion.value = null
+      }
+      applyRoomClosure(userId, channelId, isOfficialAccount(userId) ? false : isRoomClosed(permission?.hasMsgBoard ?? null))
     }
     catch (error) {
       // 也有的关闭形态是直接回错，文案由服务端给
-      if (permissionChannelId === channelId)
-        applyRoomClosure(userId, channelId, isRoomClosed(null, error instanceof Error ? error.message : String(error)))
+      if (permissionChannelId === channelId) {
+        applyRoomClosure(
+          userId,
+          channelId,
+          isOfficialAccount(userId)
+            ? false
+            : isRoomClosed(null, error instanceof Error ? error.message : String(error)),
+        )
+      }
       debugLog('pocket-rooms', '房间发言权限拉取失败', error)
     }
   }
@@ -1956,7 +2018,7 @@ export function usePocketRooms() {
   function applyRoomClosure(userId: number, channelId: string, closed: boolean): void {
     if (permissionChannelId !== channelId || selectedUserId.value !== userId)
       return
-    closureOverrides.value[userId] = closed ? 'closed' : 'open'
+    closureOverrides.value = { ...closureOverrides.value, [channelId]: closed ? 'closed' : 'open' }
   }
 
   /** 在选中成员下打开指定频道（大房间或小房间）：首屏拉取 + 启动轮询 */
@@ -2488,6 +2550,10 @@ export function usePocketRooms() {
     smallQuestionLoading,
     /** 不可作答的门禁（赠送鸡腿等）：锁定层改成说明，不给输入框 */
     smallGateNotice,
+    /** 小房间是否已关闭（hasMsgBoard=0 / 实时 room/info 结论）：页签与空态用 */
+    smallRoomClosed,
+    /** 小房间最新一条消息预览（未解锁也能展示） */
+    smallRoomPreview,
     chatStatus,
     chatStatusText,
     roomClosed,

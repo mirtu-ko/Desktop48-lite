@@ -19,15 +19,13 @@ pub(crate) async fn dispatch(
         "pocketRefreshSmallChannel" => {
             let user_id: i64 = arg(args, 0)?;
             let force: bool = arg(args, 1).unwrap_or(false);
+            let official_ids = ctx.official_ids();
             match ctx
                 .unread
-                .refresh_small_channel(&ctx.pocket, &ctx.room_cache, user_id, force)
+                .refresh_small_channel(&ctx.pocket, &ctx.room_cache, user_id, force, &official_ids)
                 .await
             {
-                Ok(Some((server_id, channel_id))) => Ok(json!({
-                    "serverId": server_id,
-                    "channelId": channel_id,
-                })),
+                Ok(Some(channel)) => to_value(&channel),
                 Ok(None) => Ok(Value::Null),
                 Err(err) => Err(err),
             }
@@ -41,19 +39,26 @@ pub(crate) async fn dispatch(
         // 小房间的暗号问题；null = 无门禁
         "pocketGetRoomQuestion" => {
             let channel_id: String = arg(args, 0)?;
-            crate::room::room_question(&ctx.pocket, &channel_id).await
+            crate::room::room_question(&ctx.room_cache, &ctx.pocket, &channel_id).await
         }
         // 小房间门禁定性（暗号 / 赠送鸡腿 / 贡献守护 / 未知）；null = 无门禁
         "pocketGetRoomGate" => {
             let channel_id: String = arg(args, 0)?;
-            crate::room::room_gate(&ctx.pocket, &channel_id).await
+            crate::room::room_gate(&ctx.room_cache, &ctx.pocket, &channel_id).await
         }
         // 提交小房间暗号：服务端校验通过才放行
         "pocketCheckRoomAnswer" => {
-            let _channel_id: String = arg(args, 0)?;
+            let channel_id: String = arg(args, 0)?;
             let question_id: String = arg(args, 1)?;
             let answer: String = arg(args, 2)?;
-            crate::room::check_room_answer(&ctx.pocket, &question_id, &answer).await
+            crate::room::check_room_answer(
+                &ctx.room_cache,
+                &ctx.pocket,
+                &channel_id,
+                &question_id,
+                &answer,
+            )
+            .await
         }
 
         // 全量快照：渲染层启动时回取一次，之后变化走 pocketUnreadBatch。

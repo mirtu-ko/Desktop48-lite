@@ -284,6 +284,19 @@ impl Database {
         })
     }
 
+    /// 官方账号 userId 列表（`officialInfo` 段）：小房间发现据此区分官方 server 的副频道。
+    pub fn official_ids(&self) -> Vec<i64> {
+        let data = self.read();
+        section(&data, "officialInfo")
+            .iter()
+            .filter_map(|item| match item.get("userId") {
+                Some(Value::Number(number)) => number.as_i64(),
+                Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `starInfo` 段（成员主表，**带 `userId`**）。
     ///
     /// 与 `all_members()` 的 `allmembers` 段不同：那一段是首字母 / 生日之类的展示资料，
@@ -1026,6 +1039,18 @@ mod tests {
                 "downloadDirectory": ""
             }
         })
+    }
+
+    #[test]
+    fn official_ids_reads_numeric_and_string_user_ids() {
+        let db = Database::from_value(json!({
+            "officialInfo": [
+                { "userId": 1000, "realName": "官方号" },
+                { "userId": "2000" },
+                { "userId": null },
+            ],
+        }));
+        assert_eq!(db.official_ids(), vec![1000, 2000]);
     }
 
     #[test]
