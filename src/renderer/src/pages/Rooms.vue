@@ -74,6 +74,7 @@ const {
   chatEpoch,
   messageTrimAllowed,
   messageScope,
+  scopeReloading,
   viewMode,
   smallChannel,
   roomChannelName,
@@ -1619,7 +1620,10 @@ const composerMounted = computed(() =>
   && !smallLocked.value
   && !roomClosed.value,
 )
-const composerVisible = computed(() => composerMounted.value && chatStatus.value === 'ready')
+const composerVisible = computed(() =>
+  composerMounted.value
+  && (chatStatus.value === 'ready' || scopeReloading.value),
+)
 
 /**
  * 发言阻断原因（房间级不可发言的唯一判定口）：
@@ -2271,6 +2275,10 @@ const LOADING_TEXT = '正在加载房间消息…'
  * 列表为空时状态交给中部空态卡片，底部不再重复（见 .main-foot 的 v-if）。
  */
 const statusText = computed(() => {
+  // 切换消息范围时旧消息仍在屏上、输入条也保持常驻：不要在这时插入底部加载行，
+  // 否则 .main-foot 会突然多出一行高度，把输入框顶得跳一下。
+  if (scopeReloading.value)
+    return ''
   if (chatStatus.value === 'loading')
     return LOADING_TEXT
   if (chatStatus.value === 'error')

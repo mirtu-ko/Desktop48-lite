@@ -386,6 +386,8 @@ export function usePocketRooms() {
   const chatEpoch = ref(0)
   /** 消息范围（见 PocketRoomMessageScope）；切房时官方号默认 all，其余默认 member */
   const messageScope = ref<PocketRoomMessageScope>('member')
+  /** 切换消息范围后的重拉中：房间与连接仍就绪，输入条不能随 loading 隐藏 */
+  const scopeReloading = ref(false)
   /** selectRoom 复位默认范围时置位：这次赋值不是用户切档，不触发 watcher 重拉/重开 */
   let suppressScopeReload = false
   /** 大房间 / 小房间视图（见 PocketRoomViewMode）；切换时换频道重拉 */
@@ -1201,6 +1203,7 @@ export function usePocketRooms() {
     historyMissStreak = 0
     messages.value = []
     chatEpoch.value++
+    scopeReloading.value = false
     historyExhausted.value = false
     essenceMessages.value = []
     essenceCursor = 0
@@ -2079,12 +2082,14 @@ export function usePocketRooms() {
     historyExhausted.value = false
     chatStatus.value = 'loading'
     chatStatusText.value = ''
+    scopeReloading.value = true
     try {
       await fetchRoomPage(channel, 0, 'replace')
     }
     catch (error) {
       if (requestId !== selectRequestId)
         return
+      scopeReloading.value = false
       messages.value = []
       messageKeys = new Set()
       chatStatus.value = 'error'
@@ -2093,6 +2098,7 @@ export function usePocketRooms() {
     }
     if (requestId !== selectRequestId)
       return
+    scopeReloading.value = false
     chatStatus.value = 'ready'
     chatStatusText.value = ''
     syncMessagePoll()
@@ -2688,6 +2694,7 @@ export function usePocketRooms() {
     chatEpoch,
     messageTrimAllowed,
     messageScope,
+    scopeReloading,
     viewMode,
     smallChannel,
     roomChannelName,
