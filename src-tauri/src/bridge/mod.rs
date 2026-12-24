@@ -111,7 +111,7 @@ pub const CHANNELS: &[&str] = &[
     "pocketFollowMember",
     "pocketUnfollowMember",
     // 口袋聊天室弹幕（Rust 持有 TCP 长连接，事件走 pocketDanmakuBatch）
-    "pocketGetChatroomId",
+    "pocketGetLiveRoom",
     "pocketDanmakuStart",
     "pocketDanmakuSend",
     "pocketDanmakuStop",
@@ -200,7 +200,7 @@ const FLOAT_WINDOW_CHANNELS: &[&str] = &[
     "recordTaskRemove",
     // 弹幕与登录态只读
     "pocketGetAuthState",
-    "pocketGetChatroomId",
+    "pocketGetLiveRoom",
     "pocketGetLiveResult",
     // 直播弹幕发送前的成员房间禁言检测（channel 解析 + room/info 权限）
     "pocketGetRoomChannel",
@@ -348,6 +348,8 @@ impl BridgeContext {
         // 出口闸门被任务下载器共用，先落地再分发
         let gate = Arc::new(net::NetGate::new());
         let bilibili_live = crate::bilibili_live::BilibiliLive::new(data_dir, bilibili_vault);
+        let media = media::MediaServer::new();
+        media.set_bilibili_live(bilibili_live.clone());
         Ok(Self {
             gate: gate.clone(),
             http,
@@ -355,7 +357,7 @@ impl BridgeContext {
             // 迁移完成后再装载；只读，不创建/改写数据库文件。
             // 装载放在后台（见 lib.rs setup），这里先给空库，首屏不用等 1.6 MB 解析。
             db: Arc::new(crate::db_slot::DatabaseSlot::empty()),
-            media: media::MediaServer::new(),
+            media,
             sleep: SleepBlocker::new(),
             pocket: Arc::new(pocket),
             bilibili: bilibili::BilibiliRoomCache::new(),
@@ -751,7 +753,7 @@ impl BridgeContext {
             // 口袋直播弹幕
             "pocketDanmakuStart"
             | "pocketDanmakuSend"
-            | "pocketGetChatroomId"
+            | "pocketGetLiveRoom"
             | "pocketGetLiveResult"
             | "pocketDanmakuStop"
             | "roomAlbumDownload" => channels::danmaku::dispatch(self, channel, args, caller).await,
@@ -1184,7 +1186,7 @@ mod tests {
         for channel in [
             "createLiveStream",
             "stopLiveStream",
-            "pocketGetChatroomId",
+            "pocketGetLiveRoom",
             "pocketDanmakuStart",
             "pocketDanmakuSend",
             "danmakuStart",

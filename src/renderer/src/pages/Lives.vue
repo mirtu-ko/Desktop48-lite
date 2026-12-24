@@ -125,33 +125,6 @@ const viewState = computed<LiveViewState>(() => {
   return lastLoadFailed.value ? 'error' : 'idle'
 })
 
-/**
- * 空态（白天无人直播）的等待期内容：静默轮询自动感知开播 + 公演排期预告 + 最近回放。
- * 轮询只在「本页可见 + 空态」时运行，发现新直播即把展示权交回列表（refreshList）；
- * 可见性由 composable 自己挂 onMounted / onActivated / onDeactivated 维护，页面无需接线。
- */
-const {
-  shows: previewShows,
-  showsTitle: previewShowsTitle,
-  showsLoaded: previewShowsLoaded,
-  hasShows: hasPreviewShows,
-  ongoingShows,
-  refreshShows,
-  removeShow,
-  playbacks: previewPlaybacks,
-  playbacksTitle: previewPlaybacksTitle,
-  hasPlaybacks: hasPreviewPlaybacks,
-  previewBilibiliRooms,
-  bilibiliRoomCount,
-  hasBilibiliRooms,
-  lastCheckText,
-  waitedText,
-} = useLiveIdle({
-  // 首屏未落定 / 加载失败都不算空态：前者会在每次进页面时白拉一次公演，后者应由用户重试
-  isEmpty: () => viewState.value === 'idle',
-  onLiveFound: () => refreshList(false, true),
-})
-
 /** 关注名单非空才值得重排：空名单直接复用原数组，省掉一次全量拷贝 + 排序 */
 const hasFollowed = computed(() => followedMembers.value.length > 0)
 
@@ -187,8 +160,43 @@ const needOngoingShows = computed(() => (
   viewState.value === 'list' && shouldShowOngoingShowsInList(visibleLiveList.value.length, onlyFollowed.value)
 ))
 
+/**
+ * 空态（白天无人直播）的等待期内容：静默轮询自动感知开播 + 公演排期预告 + 最近回放。
+ * 轮询只在「本页可见 + 空态」时运行，发现新直播即把展示权交回列表（refreshList）；
+ * 可见性由 composable 自己挂 onMounted / onActivated / onDeactivated 维护，页面无需接线。
+ * B 站关注直播预览同时服务空态与列表态在播较少（与进行中公演同一判定条件）。
+ */
+const {
+  shows: previewShows,
+  showsTitle: previewShowsTitle,
+  showsLoaded: previewShowsLoaded,
+  hasShows: hasPreviewShows,
+  ongoingShows,
+  refreshShows,
+  removeShow,
+  playbacks: previewPlaybacks,
+  playbacksTitle: previewPlaybacksTitle,
+  hasPlaybacks: hasPreviewPlaybacks,
+  previewBilibiliRooms,
+  bilibiliRoomCount,
+  hasBilibiliRooms,
+  refreshBilibiliRooms,
+  lastCheckText,
+  waitedText,
+} = useLiveIdle({
+  // 首屏未落定 / 加载失败都不算空态：前者会在每次进页面时白拉一次公演，后者应由用户重试
+  isEmpty: () => viewState.value === 'idle',
+  onLiveFound: () => refreshList(false, true),
+  wantBilibiliRooms: () => needOngoingShows.value,
+})
+
 const showOngoingShowsSection = computed(() => (
   needOngoingShows.value && ongoingShows.value.length > 0
+))
+
+/** 列表态在播较少且 Cookie 有效、B 站关注里有正在开播的房间时，额外展示 Bilibili 直播分区 */
+const showBilibiliRoomsSection = computed(() => (
+  needOngoingShows.value && hasBilibiliRooms.value
 ))
 
 /** 卡片区最多展示 4 场，标题仍保留进行中总场数（与空态 todayShows/previewShows 同口径） */
@@ -252,7 +260,7 @@ function onLiveUnavailable(liveId: string) {
   const index = liveList.value.findIndex(item => item.liveId === liveId)
   debugLog('list', `③收到下架广播: ${liveId}（来自播放器链的 live-unavailable 事件）在本页列表中: ${index !== -1}${index !== -1 ? ' → 从列表移除' : ' → 忽略'}`)
   if (index !== -1)
-    liveList.value.splice(index, 1)
+    liveList.value = liveList.value.filter(item => item.liveId !== liveId)
   removeLive(liveId)
   removeShow(liveId)
 }
@@ -265,8 +273,13 @@ function refreshList(forceLiveStatus = true, silent = false) {
   pendingSilentRefresh = silent
   void refreshFromTop({ keepList: true })
   // 空态或列表态少直播时同步刷新公演排期，手动刷新可立即感知公演开演/结束
-  if (viewState.value === 'idle' || needOngoingShows.value)
+  if (viewState.value === 'idle' || needOngoingShows.value) {
     void refreshShows(forceLiveStatus)
+    // B 站关注直播由 useLiveIdle 随空态/列表条件与页面激活自动加载；这里只在手动刷新时强制刷新，
+    // 避免激活回页时与 watcher 重复请求
+    if (forceLiveStatus)
+      void refreshBilibiliRooms(true)
+  }
 }
 
 onMounted(() => {
@@ -496,6 +509,29 @@ onUnmounted(() => {
               @click="onShowClick(show)"
             >
               <ShowCard :show="show" hint="" />
+            </div>
+          </div>
+        </section>
+        <section v-if="showBilibiliRoomsSection" class="live-bilibili-rooms">
+          <h2 class="section-title section-title--bili">
+            Bilibili直播 · {{ bilibiliRoomCount }} 场
+            <button
+              type="button"
+              class="section-more"
+              aria-label="查看全部 Bilibili 关注直播"
+              @click="goToAll('/lives/bilibili')"
+            >
+              查看全部
+            </button>
+          </h2>
+          <div class="idle-bilibili">
+            <div
+              v-for="room in previewBilibiliRooms"
+              :key="room.roomId"
+              class="idle-bilibili-item lift-card clickable"
+              @click="openBilibiliRoom(room)"
+            >
+              <BilibiliFollowCard :room="room" />
             </div>
           </div>
         </section>
@@ -796,10 +832,13 @@ onUnmounted(() => {
   min-width: 0;
 }
 
-/* 列表态直播人数较少时伴随展示的进行中公演分区，左右边距与 .card-grid 对齐 */
-.live-ongoing-shows {
+/* 列表态直播人数较少时伴随展示的进行中公演 / Bilibili 直播分区，左右边距与 .card-grid 对齐 */
+.live-ongoing-shows,
+.live-bilibili-rooms {
   padding: 0 var(--space-page-x) 8px;
+}
 
+.live-ongoing-shows {
   .section-title--live {
     --st-accent: var(--color-lives);
   }

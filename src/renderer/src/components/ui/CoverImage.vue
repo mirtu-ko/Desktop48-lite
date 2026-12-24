@@ -21,13 +21,21 @@ const props = defineProps<{
 }>()
 
 const failed = ref(false)
+const retryVersion = ref(0)
 
 // 只有失败过的图才拼 version，未失败的原样用 src（见 Tools.retryImageUrl）
-const requestSrc = computed(() => Tools.retryImageUrl(props.src, failed.value ? Number(props.version) || 0 : 0))
+const requestSrc = computed(() => Tools.retryImageUrl(props.src, retryVersion.value))
 
-// 换源或刷新版本变化时重置失败态
-watch(() => [props.src, props.version], () => {
+// 换源时重置失败态与重试版本；成功的图不因刷新版本变化而重新下载
+watch(() => props.src, () => {
   failed.value = false
+  retryVersion.value = 0
+})
+watch(() => props.version, (version) => {
+  if (!failed.value)
+    return
+  failed.value = false
+  retryVersion.value = Number(version) || 0
 })
 
 function onError() {

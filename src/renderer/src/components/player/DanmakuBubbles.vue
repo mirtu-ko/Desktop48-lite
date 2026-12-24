@@ -2,10 +2,12 @@
 import type { DanmakuOverlayItem } from '@renderer/composables/use-danmaku-overlay'
 import type { PropType } from 'vue'
 import { debugLog } from '@renderer/utils/debug'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 
-defineProps({
+const props = defineProps({
   items: { type: Array as PropType<DanmakuOverlayItem[]>, default: () => [] },
+  /** 函数式取值：父组件传入稳定 getter，数组更新只在气泡层内部订阅，不重渲染播放器整页 */
+  getItems: { type: Function as PropType<() => DanmakuOverlayItem[]>, default: undefined },
   /** 紧凑模式：气泡内边距与圆角收紧，适配小尺寸独立播放窗 */
   compact: { type: Boolean, default: false },
   /** 「全部弹幕」面板展开时隐藏实时层（保留渲染树，见 .is-hidden 说明） */
@@ -13,6 +15,9 @@ defineProps({
   /** 左侧黑边模式：黑底上无画面要隔离，去掉卡片底色与描边，只留文字 */
   plain: { type: Boolean, default: false },
 })
+
+/** 列表：优先用函数式取值，兼容直接传数组的旧用法 */
+const list = computed(() => (props.getItems ? props.getItems() : props.items))
 
 /**
  * 离场气泡钉位：column-reverse 下脱流的绝对定位子元素会先坠到列表底部再淡出；
@@ -48,7 +53,7 @@ function onEmoteError(item: DanmakuOverlayItem, index: number) {
     @before-leave="onBeforeLeave"
   >
     <div
-      v-for="item in items"
+      v-for="item in list"
       :key="item.id"
       class="danmaku-bubble"
     >
@@ -184,7 +189,7 @@ function onEmoteError(item: DanmakuOverlayItem, index: number) {
   color: var(--brand-primary-light);
 }
 
-/* 等级徽章：作者名旁的小号圆角片；字号略小于正文，避免抢戏。
+/* 等级徽章：作者名旁的小号圆角片；字号小于正文，避免抢戏。
  * 对齐靠外层 flex-start 顶对齐（理由见 .danmaku-bubble）；顶对齐后胶囊中心仍比名字墨迹
  * 中心高 ~1px——PingFang 类字体墨迹偏上（实测墨迹中心在基线上 0.36em，顶对齐胶囊中心
  * 在 0.43em），下移 0.09em 让胶囊对准墨迹中心 */
@@ -197,7 +202,7 @@ function onEmoteError(item: DanmakuOverlayItem, index: number) {
   background: rgba(255, 212, 121, 0.16);
   box-shadow: inset 0 0 0 1px rgba(255, 212, 121, 0.4);
   color: #ffd479;
-  font-size: 0.78em;
+  font-size: 0.7em;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
@@ -208,15 +213,17 @@ function onEmoteError(item: DanmakuOverlayItem, index: number) {
   border-radius: 1em;
 }
 
-/* 新弹幕入场：从下方轻浮入位 */
+/* 入场只动独立的 translate 属性，不碰 transform：TransitionGroup 的 FLIP 补位靠内联 transform，
+ * CSS 动画优先级更高会把它盖掉，气泡直接瞬移补位。投放节拍 250ms 小于入场 280ms，
+ * 高密度时每条气泡都会在入场中途撞上下一批而跳一下。translate 与 transform 叠加，互不干扰 */
 @keyframes danmaku-rise {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    translate: 0 8px;
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    translate: 0 0;
   }
 }
 </style>

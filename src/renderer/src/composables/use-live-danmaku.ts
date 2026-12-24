@@ -1,4 +1,4 @@
-import { type PocketChatMessage, type PocketDisableNotice, type PocketRankUser, type SelfEchoClaim, isSelfEcho } from '@renderer/utils/pocket-chat-message'
+import { type LiveAnnouncement, type PocketChatMessage, type PocketDisableNotice, type PocketRankUser, type SelfEchoClaim, isSelfEcho } from '@renderer/utils/pocket-chat-message'
 import { useLiveDanmakuOverlay } from '@renderer/composables/use-danmaku-overlay'
 import { connectPocketChatroom, disconnectPocketChatroom, sendPocketBarrage } from '@renderer/services/pocket-chatroom'
 import type { PocketChatStatus } from '@renderer/services/pocket-chatroom'
@@ -39,6 +39,10 @@ export function useLiveDanmaku(options: {
   onLiveEnd?: () => void
   /** 连麦/PK 换流信号（INFORM_PULL_STREAM）：宿主拉详情重建流，不进气泡层 */
   onLiveRestream?: () => void
+  /** 直播间公告（LIVE_ANNOUNCE）：宿主展示公告面板，不进气泡层 */
+  onAnnouncement?: (announcement: LiveAnnouncement) => void
+  /** 口袋会话断线重连：宿主补拉公告等实时状态 */
+  onPocketReconnected?: () => void
 }) {
   const { items: danmakuItems, push, tick, reset } = useLiveDanmakuOverlay()
 
@@ -123,8 +127,10 @@ export function useLiveDanmaku(options: {
 
   function stopPocket() {
     // 按当前房间断开：在途/已建会话都由 service 层在册管理，destroy 幂等
-    if (activePocketRoomId)
+    if (activePocketRoomId) {
       disconnectPocketChatroom(activePocketRoomId)
+      reset()
+    }
     activePocketRoomId = ''
     pocketReceivedCount = 0
     pocketStatus.value = 'disconnected'
@@ -150,7 +156,12 @@ export function useLiveDanmaku(options: {
       // 串扰过滤锚点必须是真 liveId：传聊天室 ID 会和消息扩展里的 liveId 比对失败，整条流被丢光
       liveId: options.liveId?.() || '',
       onStatus: (status, message) => {
+        if (activePocketRoomId !== roomId)
+          return
+        const reconnected = status === 'connected' && pocketStatus.value === 'reconnecting'
         pocketStatus.value = status
+        if (reconnected)
+          options.onPocketReconnected?.()
         if (import.meta.env.DEV)
           debugLog('live', `口袋弹幕: ${status}`, message || '')
         if (status === 'connected' && !pocketConnectedTracked) {
@@ -164,6 +175,12 @@ export function useLiveDanmaku(options: {
         }
       },
       onMessage: (message) => {
+        // 公告单独路由：右上角公告面板，不进气泡层。
+        if (message.announcement) {
+          if (activePocketRoomId === roomId)
+            options.onAnnouncement?.(message.announcement)
+          return
+        }
         // 榜单消息单独路由：右上角榜单面板，不进气泡层。
         // 实时字段与榜单同报文但可独立变化：无榜单时也要下发在线人数
         if (message.kind === 'rank') {
@@ -210,7 +227,11 @@ export function useLiveDanmaku(options: {
     if (!roomId)
       throw new Error('互动消息未连接，请稍后再试')
     const text = content.trim()
-    const result = await sendPocketBarrage(roomId, options.liveId?.() || '', text)
+    const liveId = options.liveId?.() || ''
+    const result = await sendPocketBarrage(roomId, liveId, text)
+    // 换场/断开后旧请求的回应不能再落到新场次：上屏和待认领都要丢弃
+    if (roomId !== activePocketRoomId || liveId !== (options.liveId?.() || ''))
+      return
     // 服务端收下即先上屏：上行不保证回推，只等 13/7 会像什么都没发生。
     // 认领依据记全（消息 ID + 本人口袋 userId）：正文相同不构成「这条是我发的」
     pendingSelfEcho.push({
@@ -316,7 +337,7 @@ export function useLiveDanmaku(options: {
     () => [options.roomId(), options.pocketRoomId?.() || '', options.enabled(), pocketAccountKey(pocketAuthState.value)] as const,
     ([, , , account], [, , , previousAccount]) => {
       // 账号指纹变化（含换 token / 大小号切换）时断开旧口袋会话，让 sync 按新身份重建
-      if (previousAccount !== undefined && account !== previousAccount)
+      if (activePocketRoomId && account !== previousAccount)
         stopPocket()
       sync()
     },

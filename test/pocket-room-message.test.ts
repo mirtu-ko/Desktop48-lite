@@ -31,6 +31,7 @@ function view(overrides: Partial<PocketRoomMessageView>): PocketRoomMessageView 
     isMember: false,
     msgTime: 0,
     quote: null,
+    giftImage: '',
     imageUrl: '',
     imageWidth: 0,
     imageHeight: 0,
@@ -222,6 +223,50 @@ describe('normalizePocketRoomMessage', () => {
       extInfo: '{}',
     }
     expect(normalizePocketRoomMessage(raw)!.liveIsPlayback).toBe(true)
+  })
+
+  it('礼物图片取自 giftInfo.picPath（相对路径补 source.48.cn），兼容 giftPic / 嵌套 gift 与完整 URL', () => {
+    const make = (bodys: Record<string, unknown>) => ({
+      msgType: 'GIFT_TEXT',
+      bodys: JSON.stringify(bodys),
+      extInfo: '{}',
+    })
+    expect(normalizePocketRoomMessage(make({ giftInfo: { giftName: '小心心', giftNum: 1, picPath: '/mediasource/live/gift/1.png' } }))!.giftImage)
+      .toBe('https://source.48.cn/mediasource/live/gift/1.png')
+    expect(normalizePocketRoomMessage(make({ giftInfo: { giftName: '荧光棒', gift: { picPath: '/gift/2.png' } } }))!.giftImage)
+      .toBe('https://source.48.cn/gift/2.png')
+    expect(normalizePocketRoomMessage(make({ giftInfo: { giftName: '星愿', giftPic: 'https://cdn.example.com/g.png' } }))!.giftImage)
+      .toBe('https://cdn.example.com/g.png')
+  })
+
+  it('presentNormal 展示礼物名与数量；无图时 giftImage 为空串', () => {
+    const message = normalizePocketRoomMessage({
+      msgType: 'PRESENT_NORMAL',
+      bodys: JSON.stringify({ giftInfo: { giftName: '小心心', giftNum: 3 } }),
+      extInfo: '{}',
+    })!
+    expect(message.kind).toBe('gift')
+    expect(message.text).toBe('[礼物] 小心心 x3')
+    expect(message.giftImage).toBe('')
+  })
+
+  it('礼物对象只有 presentInfo 时文案与图片口径一致', () => {
+    const message = normalizePocketRoomMessage({
+      msgType: 'PRESENT_NORMAL',
+      bodys: JSON.stringify({ presentInfo: { giftName: '小心心', giftNum: 2, picPath: '/mediasource/live/gift/present.png' } }),
+      extInfo: '{}',
+    })!
+    expect(message.text).toBe('[礼物] 小心心 x2')
+    expect(message.giftImage).toBe('https://source.48.cn/mediasource/live/gift/present.png')
+  })
+
+  it('超长数字 liveId 从原始报文无损解析', () => {
+    const raw = {
+      msgType: 'SHARE_LIVE',
+      bodys: '{"shareInfo":{"liveId":1338579072986189824}}',
+      extInfo: '{}',
+    }
+    expect(normalizePocketRoomMessage(raw)!.liveId).toBe('1338579072986189824')
   })
 
   it('非对象输入不 panic', () => {

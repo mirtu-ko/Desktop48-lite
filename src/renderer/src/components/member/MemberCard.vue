@@ -2,6 +2,7 @@
 import type { MemberDetail } from '@renderer/utils/member-merge'
 import { Hide, Star, StarFilled, User, View } from '@element-plus/icons-vue'
 import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
+import MemberAvatar from '@renderer/components/ui/MemberAvatar.vue'
 import { pinyinLine } from '@renderer/utils/member-text'
 import { segments } from '@renderer/utils/text-highlight'
 import Tools from '@renderer/utils/tools'
@@ -90,18 +91,13 @@ const subSegments = computed(() =>
       <div class="avatar-wrap">
         <!-- 悬浮流光环：常驻的静态队色环由 .avatar-wrap::before 画，这层只在悬浮时淡入并旋转 -->
         <span class="avatar-flow" />
-        <el-image class="avatar" :src="member.avatar" fit="cover" lazy>
-          <template #placeholder>
-            <div class="media-ph" />
-          </template>
-          <template #error>
-            <div class="media-ph">
-              <el-icon :size="30">
-                <User />
-              </el-icon>
-            </div>
-          </template>
-        </el-image>
+        <MemberAvatar class="avatar" :src="member.avatar" :alt="member.realName" loading="lazy">
+          <div class="media-ph avatar">
+            <el-icon :size="30">
+              <User />
+            </el-icon>
+          </div>
+        </MemberAvatar>
 
         <!-- 排名徽章：总选排名非 0 的成员在头像左上角显示皇冠，数字内嵌皇冠中 -->
         <span v-if="member.ranking" class="rank-crown">

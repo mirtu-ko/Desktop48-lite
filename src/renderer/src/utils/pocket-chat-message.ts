@@ -12,6 +12,13 @@
  * 下播（CLOSELIVE）与换流信号（INFORM_PULL_STREAM）同样不进气泡层，由宿主执行关播 / 重建。
  */
 
+import { revivePocketId } from '@common/pocket-ids'
+
+export interface LiveAnnouncement {
+  text: string
+  time?: number
+}
+
 /** 归一后的聊天室消息 */
 export interface PocketChatMessage {
   kind: 'barrage' | 'gift' | 'system' | 'rank'
@@ -39,6 +46,8 @@ export interface PocketChatMessage {
   liveEnd?: boolean
   /** 连麦/PK 换流信号（INFORM_PULL_STREAM）：宿主拉详情重建流，不进气泡层 */
   liveRestream?: boolean
+  /** 直播间公告（LIVE_ANNOUNCE）：宿主展示在公告面板，不进气泡层 */
+  announcement?: LiveAnnouncement
 }
 
 /**
@@ -74,6 +83,7 @@ const BARRAGE_PREFIX = 'BARRAGE_'
 /** 富文本进场 / 顶部通知横幅（如 BARRAGE_NOTIFY_2023）：text 为 HTML 片段，不能按普通弹幕原样上屏 */
 const BARRAGE_NOTIFY_PREFIX = 'BARRAGE_NOTIFY'
 const GIFT_PREFIXES = ['PRESENT_', 'GIFT_']
+const ENTRY_TYPES = new Set(['EVENT_VIP_ENTER', 'EVENT_HAVEHEAD_ENTER', 'EVENT_NOHEAD_ENTER'])
 
 /**
  * 连麦/PK 消息类型（官方 z7/a 门禁集合 + 类型表，共 14 类）：由 cohost 模块消费，
@@ -161,7 +171,7 @@ function parseJson(value: unknown): Record<string, unknown> | null {
   if (typeof value !== 'string' || !value.trim())
     return null
   try {
-    const parsed = JSON.parse(value)
+    const parsed = JSON.parse(value, revivePocketId)
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : null
@@ -176,15 +186,17 @@ function parseJson(value: unknown): Record<string, unknown> | null {
  * （attach / custom / remoteExtension / msg_attach_ …），逐候选合并、再展开一层嵌套。
  */
 export function parseMessageExtension(msg: Record<string, unknown>): Record<string, unknown> {
+  // 云信文本帧的属性 3 同时映射为 attach 和 text。用户输入的 JSON 不是业务扩展。
+  const attach = msg.type === 'text' && msg.attach === msg.text ? undefined : msg.attach
   const candidates = [
     msg.msg_attach_,
     msg.msgAttach,
     msg.attachment,
-    typeof msg.attach === 'string' ? msg.attach : null,
+    typeof attach === 'string' ? attach : null,
     msg.custom,
     msg.remoteExtension,
     msg.ext,
-    parseJson(msg.attach)?.custom,
+    parseJson(attach)?.custom,
   ]
   let extension: Record<string, unknown> = {}
   for (const candidate of candidates) {
@@ -268,9 +280,13 @@ function stripHtmlText(html: string): string {
 /** 弹幕正文：扩展 text 优先，礼物附言（attachData.text）与 SDK 的 msg.text 兜底 */
 function extractBarrageText(msg: Record<string, unknown>, extension: Record<string, unknown>): string {
   const giftInfo = parseJson(extension.giftInfo) || {}
-  const attachData = parseJson(extension.attachData) || parseJson(giftInfo.attachData) || {}
-  return str(extension.text) || str(attachData.text) || str(giftInfo.attachData ? (parseJson(giftInfo.attachData) as Record<string, unknown> | null)?.text : '')
-    || str(msg.text)
+  const candidates = [extension.text, parseJson(extension.attachData)?.text, parseJson(giftInfo.attachData)?.text, msg.text]
+  for (const value of candidates) {
+    const text = typeof value === 'number' && Number.isFinite(value) ? String(value) : str(value)
+    if (text)
+      return text
+  }
+  return ''
 }
 
 /**
@@ -278,7 +294,7 @@ function extractBarrageText(msg: Record<string, unknown>, extension: Record<stri
  * @param msg SDK 消息对象（未知形状，按字段探测）
  * @param liveId 直播 ID：扩展带 sourceId/liveId 时用于过滤跨直播间串扰；缺省不校验
  */
-export function normalizePocketChatMessage(
+function normalizePocketMessage(
   msg: Record<string, unknown>,
   liveId?: string,
 ): PocketChatMessage | null {
@@ -288,11 +304,35 @@ export function normalizePocketChatMessage(
   const messageType = (str(extension.messageType) || str(extension.msgType) || str(extension.type))
     .toUpperCase()
 
+  const explicitBarrage = messageType.startsWith(BARRAGE_PREFIX)
+    || (msg.type === 'text' && (!messageType || messageType === 'TEXT'))
   // 跨直播间串扰过滤：两侧都带 id 且不相等时丢弃（任一侧缺省视为同房间）
   const expected = liveId ? String(liveId) : ''
-  const sourceId = str(extension.sourceId) || str(extension.liveId)
-  if (expected && sourceId && sourceId !== expected)
-    return null
+  if (expected) {
+    for (const id of [extension.sourceId, extension.liveId]) {
+      if (typeof id === 'number' && !Number.isSafeInteger(id))
+        return null
+      const sourceId = strLoose(id)
+      if (!sourceId)
+        continue
+      if (sourceId !== expected)
+        return null
+      // 普通弹幕已由 sourceId 确认归属，不再让辅助字段 liveId 否决。
+      if (explicitBarrage)
+        break
+    }
+  }
+
+  if (messageType === 'LIVE_ANNOUNCE') {
+    // 明确的空正文是撤销公告，缺字段的报文不改变状态。
+    const body = typeof extension.text === 'string' ? extension.text : msg.text
+    if (typeof body !== 'string')
+      return null
+    const text = body.trim()
+    const time = Number(msg.time)
+    const announcement = { text, time: time > 0 && Number.isFinite(time) ? time : undefined }
+    return { kind: 'system', text: '', nick: '', userId: '', announcement }
+  }
 
   // 连麦/PK 换流信号：官方直接换流地址；我们的推流地址主体不变、token 变，
   // 故只当「拉详情换 token」的触发器，报文里的 pullStream 字段不采信
@@ -324,24 +364,23 @@ export function normalizePocketChatMessage(
     return { kind: 'rank', text: '', nick: '', userId: '', rankUsers, liveOnline: stats.online, liveAllMoney: stats.allMoney }
   }
 
-  // 进场提示：liveIntoPromptDescribe 即描述语（如「进入了房间」），用户在扩展 user 字段。
-  // 昵称放 nick 字段（渲染层作作者前缀样式），正文只留动作描述
+  const user = extractUser(msg, extension)
+  const hasGiftPayload = !!(extension.giftInfo || extension.presentInfo || extension.present || extension.gift)
+  // 进场装扮字段也会随聊天、礼物等消息下发。只有无类型、无正文的旧报文才靠它推断进场。
   const intoDescribe = str(extension.liveIntoPromptDescribe)
-  if (intoDescribe) {
-    const intoUser = extractUser(msg, extension)
+  const legacyEntry = !messageType && intoDescribe && !hasGiftPayload && !extractBarrageText(msg, extension)
+  if (ENTRY_TYPES.has(messageType) || legacyEntry) {
     return {
       kind: 'system',
-      text: intoDescribe,
-      nick: intoUser.nick,
-      userId: intoUser.userId,
-      level: intoUser.level || undefined,
-      avatar: intoUser.avatar || undefined,
+      text: intoDescribe || '进入了房间',
+      nick: user.nick,
+      userId: user.userId,
+      level: user.level || undefined,
+      avatar: user.avatar || undefined,
     }
   }
 
-  const user = extractUser(msg, extension)
-  const hasGiftPayload = !!(extension.giftInfo || extension.presentInfo || extension.present || extension.gift)
-  const isGift = !messageType.startsWith(BARRAGE_PREFIX)
+  const isGift = !explicitBarrage
     && (GIFT_PREFIXES.some(prefix => messageType.startsWith(prefix)) || hasGiftPayload)
   if (isGift) {
     const gift = extractGift(extension)
@@ -377,7 +416,7 @@ export function normalizePocketChatMessage(
     const text = extractBarrageText(msg, extension)
     if (!text)
       return null
-    return { kind: 'barrage', text, nick: user.nick, userId: user.userId, uuid: str(msg.uuid) || undefined, level: user.level || undefined, avatar: user.avatar || undefined }
+    return { kind: 'barrage', text, nick: user.nick, userId: user.userId, level: user.level || undefined, avatar: user.avatar || undefined }
   }
 
   // 未知类型的兜底（尽量参考显示）：带正文的以系统气泡上屏（用户接受噪音），
@@ -395,6 +434,18 @@ export function normalizePocketChatMessage(
   }
 }
 
+/**
+ * 归一入口：补上消息 ID（`uuid`，发送端认领自己那条回推时要靠它，见 isSelfEcho）。
+ */
+export function normalizePocketChatMessage(
+  msg: Record<string, unknown>,
+  liveId?: string,
+): PocketChatMessage | null {
+  const normalized = normalizePocketMessage(msg, liveId)
+  // 入参可能是 null / 非对象（上游直接透传 SDK 消息），取 ID 前先挡一道
+  const uuid = msg && typeof msg === 'object' ? strLoose(msg.uuid) : ''
+  return normalized && uuid ? { ...normalized, uuid } : normalized
+}
 
 /** 自发弹幕的认领记录（发送回执 + 本人口袋 userId） */
 export interface SelfEchoClaim {

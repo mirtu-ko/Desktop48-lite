@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -35,10 +35,10 @@ use crate::net;
 
 pub const SERVER_HOST: &str = "127.0.0.1";
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-/// 等首帧的上限，**必须小于** `STREAM_IDLE_TIMEOUT`：拉流任务自己的空闲超时也会在
-/// 首块数据前触发，两个计时器同时到点就分不清该回 504 还是 502 了。
+/// 等首帧的上限：必须大于单个候选的请求超时（10s），否则首候选还在等响应时就被
+/// 门控取消，既来不及切下一个候选，也走不到失败清理缓存。
 #[cfg(not(test))]
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(25);
 #[cfg(test)]
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 /// 单场直播最多并发几条拉流：播放器重连时新旧连接可能短暂并存，
@@ -49,6 +49,9 @@ const MAX_STREAMS_PER_SESSION: usize = 3;
 #[serde(rename_all = "camelCase")]
 pub struct LiveStreamSession {
     pub url: String,
+    /// B 站会话的本地 HLS 兜底地址（FLV 候选全挂时由前端切换）；48 源不返回该字段
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hls_url: Option<String>,
     pub live_id: String,
     /// B 站流实际画质（服务端可能降级）；48 源不返回该字段
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,6 +76,8 @@ struct StreamExtras {
     qualities: Option<Vec<crate::bilibili_live::BilibiliLiveQuality>>,
     available_max_qn: Option<u32>,
     candidates: Vec<String>,
+    fallback_candidates: Vec<String>,
+    room_id: u64,
     referer: String,
 }
 
@@ -83,6 +88,8 @@ struct Session {
     token: String,
     kind: StreamKind,
     candidates: Vec<String>,
+    fallback_candidates: Vec<String>,
+    room_id: u64,
     referer: String,
 }
 
@@ -95,6 +102,8 @@ struct Inner {
     active_seq: AtomicU64,
     port: AtomicU16,
     started: AtomicBool,
+    /// B 站缓存清理句柄：由 BridgeContext 在构造后注入（单测可不注入）
+    bilibili_live: Mutex<Option<crate::bilibili_live::BilibiliLive>>,
 }
 
 impl Inner {
@@ -105,6 +114,7 @@ impl Inner {
             active_seq: AtomicU64::new(0),
             port: AtomicU16::new(0),
             started: AtomicBool::new(false),
+            bilibili_live: Mutex::new(None),
         }
     }
 
@@ -172,6 +182,13 @@ impl MediaServer {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Inner::new()),
+        }
+    }
+
+    /// 注入 B 站缓存句柄：拉流失败时清理 playurl 缓存，供下次重试重新解析。
+    pub fn set_bilibili_live(&self, live: crate::bilibili_live::BilibiliLive) {
+        if let Ok(mut guard) = self.inner.bilibili_live.lock() {
+            *guard = Some(live);
         }
     }
 
@@ -292,6 +309,18 @@ impl MediaServer {
         let Some(input_url) = candidates.first().cloned() else {
             return Err("未获取到 B 站直播流地址（可能尚未开播或需要登录 Cookie）".to_string());
         };
+        // HTTP-HLS(ts/avc) 兜底候选：只接受白名单内地址，非法项直接跳过，不影响 FLV 主链路
+        let mut fallback_candidates: Vec<String> = Vec::new();
+        for candidate in &stream.fallback_candidates {
+            if candidate.is_empty()
+                || candidates.contains(candidate)
+                || fallback_candidates.contains(candidate)
+                || !net::is_allowed_bilibili_media_url(candidate)
+            {
+                continue;
+            }
+            fallback_candidates.push(candidate.clone());
+        }
         let referer = if stream.referer.is_empty() {
             "https://live.bilibili.com/".to_string()
         } else {
@@ -314,6 +343,8 @@ impl MediaServer {
                 qualities: Some(qualities),
                 available_max_qn: stream.available_max_qn,
                 candidates,
+                fallback_candidates,
+                room_id: stream.room_id,
                 referer,
             },
         )
@@ -341,6 +372,8 @@ impl MediaServer {
                 session.input_url != input_url
                     || session.kind != kind
                     || session.candidates != extras.candidates
+                    || session.fallback_candidates != extras.fallback_candidates
+                    || session.room_id != extras.room_id
                     || session.referer != extras.referer
             }
             None => true,
@@ -361,16 +394,27 @@ impl MediaServer {
                 token: token.clone(),
                 kind,
                 candidates: extras.candidates,
+                fallback_candidates: extras.fallback_candidates.clone(),
+                room_id: extras.room_id,
                 referer: extras.referer,
             },
         );
         drop(sessions);
 
+        let hls_url = if extras.fallback_candidates.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "http://{SERVER_HOST}:{}/live/{token}/{safe_id}.m3u8",
+                self.port()
+            ))
+        };
         Ok(LiveStreamSession {
             url: format!(
                 "http://{SERVER_HOST}:{}/live/{token}/{safe_id}.flv",
                 self.port()
             ),
+            hls_url,
             live_id: live_id.to_string(),
             qn: extras.qn,
             qualities: extras.qualities,
@@ -453,7 +497,7 @@ pub fn safe_live_id(live_id: &str) -> String {
 
 fn router(inner: Arc<Inner>) -> Router {
     Router::new()
-        .route("/live/{token}/{file}", get(live_flv).options(preflight))
+        .route("/live/{token}/{file}", get(live_stream).options(preflight))
         .fallback(not_found)
         .with_state(inner)
 }
@@ -548,9 +592,17 @@ async fn not_found(headers: HeaderMap) -> Response {
     error_response(StatusCode::NOT_FOUND, "File not found", origin)
 }
 
-async fn live_flv(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveFileKind {
+    Flv,
+    HlsPlaylist,
+    HlsSegment,
+}
+
+async fn live_stream(
     State(inner): State<Arc<Inner>>,
     AxumPath((token, file)): AxumPath<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     method: Method,
 ) -> Response {
@@ -559,9 +611,18 @@ async fn live_flv(
         Err(message) => return error_response(StatusCode::FORBIDDEN, message, None),
     };
 
-    let Some(live_id) = file.strip_suffix(".flv").filter(|id| !id.is_empty()) else {
+    let (live_id, file_kind) = if let Some(id) = file.strip_suffix(".flv") {
+        (id, LiveFileKind::Flv)
+    } else if let Some(id) = file.strip_suffix(".m3u8") {
+        (id, LiveFileKind::HlsPlaylist)
+    } else if let Some(id) = file.strip_suffix(".ts") {
+        (id, LiveFileKind::HlsSegment)
+    } else {
         return error_response(StatusCode::NOT_FOUND, "File not found", origin);
     };
+    if live_id.is_empty() {
+        return error_response(StatusCode::NOT_FOUND, "File not found", origin);
+    }
 
     // 会话 + token 必须在同一把锁里取：否则 stop / 重新登记后仍可能拿到旧会话。
     let session = {
@@ -582,6 +643,27 @@ async fn live_flv(
             origin,
         );
     };
+
+    match file_kind {
+        LiveFileKind::HlsPlaylist => {
+            return serve_hls_playlist(
+                &inner,
+                &session,
+                live_id,
+                query.get("u").map(String::as_str),
+                origin,
+                method,
+            )
+            .await;
+        }
+        LiveFileKind::HlsSegment => {
+            let Some(upstream) = query.get("u").map(String::as_str) else {
+                return error_response(StatusCode::BAD_REQUEST, "缺少 HLS 分片地址", origin);
+            };
+            return serve_hls_segment(&inner, &session, upstream, origin, method).await;
+        }
+        LiveFileKind::Flv => {}
+    }
 
     // HEAD 不触发拉流：探测可用性不应产生拉流会话。
     if method == Method::HEAD {
@@ -702,6 +784,11 @@ async fn live_flv(
                 FIRST_FRAME_TIMEOUT.as_millis()
             );
             let _ = cancel_tx.send(true);
+            // 门控超时属于拉流失败而非用户主动停止：清掉 playurl 缓存，
+            // 避免下一次重试在 30s 强制冷却内继续拿到同一份坏候选。
+            if matches!(session.kind, StreamKind::BilibiliFlv) {
+                clear_bilibili_stream_cache(&inner, session.room_id);
+            }
             error_response(StatusCode::GATEWAY_TIMEOUT, "等待直播流超时", origin)
         }
     }
@@ -747,6 +834,307 @@ impl Drop for CancelOnDrop {
     }
 }
 
+const BILIBILI_HLS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+    AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn encode_query_value(value: &str) -> String {
+    let mut url = reqwest::Url::parse("http://local/").expect("valid base url");
+    url.query_pairs_mut().append_pair("u", value);
+    // 必须取 query() 的原始（已编码）字符串；query_pairs() 会重新解码，
+    // 导致上游 URL 里的 ?a=1&b=2 在本地查询串里变成未编码的 &，被 Axum 拆成独立参数。
+    url.query()
+        .and_then(|query| query.strip_prefix("u="))
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn hls_url_kind(upstream: &str) -> Option<&'static str> {
+    let path = reqwest::Url::parse(upstream)
+        .ok()?
+        .path()
+        .to_ascii_lowercase();
+    if path.ends_with(".m3u8") {
+        Some("m3u8")
+    } else if path.ends_with(".ts") {
+        Some("ts")
+    } else {
+        None
+    }
+}
+
+fn local_hls_url(token: &str, live_id: &str, port: u16, upstream: &str) -> String {
+    let suffix = hls_url_kind(upstream).unwrap_or("ts");
+    format!(
+        "http://{SERVER_HOST}:{port}/live/{token}/{live_id}.{suffix}?u={}",
+        encode_query_value(upstream)
+    )
+}
+
+fn clear_bilibili_stream_cache(inner: &Arc<Inner>, room_id: u64) {
+    let live = inner
+        .bilibili_live
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(live) = live {
+        live.clear_stream_cache(Some(room_id));
+    }
+}
+
+fn rewrite_uri_attributes(
+    line: &str,
+    base: &reqwest::Url,
+    token: &str,
+    live_id: &str,
+    port: u16,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(index) = rest.find("URI=\"") {
+        out.push_str(&rest[..index + 5]);
+        let after = &rest[index + 5..];
+        let Some(end) = after.find('"') else {
+            out.push_str(after);
+            rest = "";
+            break;
+        };
+        let uri = &after[..end];
+        let resolved = base
+            .join(uri)
+            .map_err(|_| "B 站 HLS 播放列表地址无效".to_string())?;
+        if !net::is_allowed_bilibili_media_url(resolved.as_str()) {
+            return Err("B 站直播流地址不在允许范围内".to_string());
+        }
+        // 只代理播放列表/分片；EXT-X-KEY / EXT-X-MAP 等 URI 保留原绝对地址，不能硬改成 .ts
+        if hls_url_kind(resolved.as_str()).is_some() {
+            out.push_str(&local_hls_url(token, live_id, port, resolved.as_str()));
+        } else {
+            out.push_str(resolved.as_str());
+        }
+        out.push('"');
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn rewrite_hls_playlist(
+    text: &str,
+    base: &reqwest::Url,
+    token: &str,
+    live_id: &str,
+    port: u16,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len() + 1024);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            out.push_str(&rewrite_uri_attributes(
+                trimmed, base, token, live_id, port,
+            )?);
+        } else {
+            let resolved = base
+                .join(trimmed)
+                .map_err(|_| "B 站 HLS 播放列表地址无效".to_string())?;
+            if !net::is_allowed_bilibili_media_url(resolved.as_str()) {
+                return Err("B 站直播流地址不在允许范围内".to_string());
+            }
+            if hls_url_kind(resolved.as_str()).is_some() {
+                out.push_str(&local_hls_url(token, live_id, port, resolved.as_str()));
+            } else {
+                out.push_str(resolved.as_str());
+            }
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+async fn fetch_hls_playlist(
+    client: &reqwest::Client,
+    url: &str,
+    referer: &str,
+) -> Result<(String, reqwest::Url), String> {
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .header(reqwest::header::USER_AGENT, BILIBILI_HLS_USER_AGENT)
+        .header(reqwest::header::REFERER, referer)
+        .send()
+        .await
+        .map_err(|err| format!("请求 B 站 HLS 播放列表失败: {err}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "B 站 HLS 播放列表返回 HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let final_url = response.url().clone();
+    let text = response
+        .text()
+        .await
+        .map_err(|err| format!("读取 B 站 HLS 播放列表失败: {err}"))?;
+    Ok((text, final_url))
+}
+
+async fn serve_hls_playlist(
+    inner: &Arc<Inner>,
+    session: &Session,
+    live_id: &str,
+    upstream: Option<&str>,
+    origin: Option<&str>,
+    method: Method,
+) -> Response {
+    // HEAD 也要先做白名单校验：不能对外宣称一个非法/不存在的上游地址可用。
+    if let Some(url) = upstream {
+        if !net::is_allowed_bilibili_media_url(url) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "B 站直播流地址不在允许范围内",
+                origin,
+            );
+        }
+    } else if !session
+        .fallback_candidates
+        .iter()
+        .any(|url| net::is_allowed_bilibili_media_url(url))
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "B 站直播流地址不在允许范围内",
+            origin,
+        );
+    }
+    if method == Method::HEAD {
+        let mut response = StatusCode::OK.into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.apple.mpegurl"),
+        );
+        no_cache_headers(response.headers_mut());
+        return apply_cors(response, origin);
+    }
+    let client = match net::new_bilibili_media_client() {
+        Ok(client) => client,
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err, origin),
+    };
+    let mut fetched = None;
+    let mut last_error = String::from("未获取到 B 站 HLS 播放列表地址");
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(url) = upstream {
+        candidates.push(url);
+    }
+    for url in &session.fallback_candidates {
+        let url = url.as_str();
+        if !candidates.contains(&url) && net::is_allowed_bilibili_media_url(url) {
+            candidates.push(url);
+        }
+    }
+    if candidates.is_empty() {
+        return error_response(StatusCode::BAD_GATEWAY, &last_error, origin);
+    }
+    for url in candidates {
+        match fetch_hls_playlist(&client, url, &session.referer).await {
+            Ok(value) => {
+                fetched = Some(value);
+                break;
+            }
+            Err(err) => last_error = err,
+        }
+    }
+    let Some((text, final_url)) = fetched else {
+        clear_bilibili_stream_cache(inner, session.room_id);
+        return error_response(StatusCode::BAD_GATEWAY, &last_error, origin);
+    };
+    let body = match rewrite_hls_playlist(
+        &text,
+        &final_url,
+        &session.token,
+        live_id,
+        inner.port.load(Ordering::SeqCst),
+    ) {
+        Ok(body) => body,
+        Err(err) => {
+            clear_bilibili_stream_cache(inner, session.room_id);
+            return error_response(StatusCode::BAD_GATEWAY, &err, origin);
+        }
+    };
+    let mut response = Response::new(Body::from(body));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.apple.mpegurl"),
+    );
+    no_cache_headers(response.headers_mut());
+    apply_cors(response, origin)
+}
+
+async fn serve_hls_segment(
+    inner: &Arc<Inner>,
+    session: &Session,
+    upstream: &str,
+    origin: Option<&str>,
+    method: Method,
+) -> Response {
+    if !net::is_allowed_bilibili_media_url(upstream) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "B 站直播流地址不在允许范围内",
+            origin,
+        );
+    }
+    if method == Method::HEAD {
+        let mut response = StatusCode::OK.into_response();
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+        no_cache_headers(response.headers_mut());
+        return apply_cors(response, origin);
+    }
+    let client = match net::new_bilibili_media_client() {
+        Ok(client) => client,
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err, origin),
+    };
+    let request = client
+        .get(upstream)
+        .header(reqwest::header::USER_AGENT, BILIBILI_HLS_USER_AGENT)
+        .header(reqwest::header::REFERER, &session.referer);
+    // 超时只约束等响应头；分片 body 可能持续数秒，不能用总超时把正常长分片掐断。
+    let response = match tokio::time::timeout(Duration::from_secs(10), request.send()).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => {
+            clear_bilibili_stream_cache(inner, session.room_id);
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("请求 B 站 HLS 分片失败: {err}"),
+                origin,
+            );
+        }
+        Err(_) => {
+            clear_bilibili_stream_cache(inner, session.room_id);
+            return error_response(StatusCode::BAD_GATEWAY, "请求 B 站 HLS 分片超时", origin);
+        }
+    };
+    if !response.status().is_success() {
+        clear_bilibili_stream_cache(inner, session.room_id);
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("B 站 HLS 分片返回 HTTP {}", response.status().as_u16()),
+            origin,
+        );
+    }
+    let status = response.status();
+    let mut resp = Response::new(Body::from_stream(response.bytes_stream()));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+    no_cache_headers(resp.headers_mut());
+    apply_cors(resp, origin)
+}
+
 /// 内置 RTMP 拉流：把 audio/video 消息补上 FLV tag 头推进响应通道；B 站源直接转发 HTTP-FLV 字节。
 fn spawn_native(
     inner: &Arc<Inner>,
@@ -777,9 +1165,27 @@ fn spawn_native(
             if candidates.is_empty() {
                 return Err("未获取到 B 站直播流地址（可能尚未开播或需要登录 Cookie）".to_string());
             }
+            let room_id = session.room_id;
+            let has_fallback = !session.fallback_candidates.is_empty();
+            let bilibili_live = inner
+                .bilibili_live
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
             let client = net::new_bilibili_media_client()?;
             tokio::spawn(async move {
-                match play_bilibili_flv(&client, &candidates, &referer, cancel, tx).await {
+                match play_bilibili_flv(
+                    &client,
+                    &candidates,
+                    &referer,
+                    cancel,
+                    tx,
+                    room_id,
+                    has_fallback,
+                    bilibili_live,
+                )
+                .await
+                {
                     Ok(()) => eprintln!("[media] {live_id} B 站 HTTP-FLV 拉流结束"),
                     Err(err) => eprintln!("[media] {live_id} B 站 HTTP-FLV 拉流失败: {err}"),
                 }
@@ -792,30 +1198,58 @@ fn spawn_native(
 
 /// 转发 B 站 CDN 的 HTTP-FLV 字节。只带 UA / Referer，不带任何 Cookie；
 /// 尚未输出任何字节就失败的候选会按序切换下一个（与 FFmpeg 候选切换语义一致）。
+/// 全部候选失败且非主动停止时清理该房间 playurl 缓存，供下次重试重新解析；
+/// 但若还有 HLS 兜底候选且 FLV 连首帧都没产出，先保留缓存让 HLS 代理继续使用。
 async fn play_bilibili_flv(
+    client: &reqwest::Client,
+    candidates: &[String],
+    referer: &str,
+    cancel: watch::Receiver<bool>,
+    tx: mpsc::Sender<Result<crate::rtmp::client::Chunk, std::io::Error>>,
+    room_id: u64,
+    has_fallback: bool,
+    bilibili_live: Option<crate::bilibili_live::BilibiliLive>,
+) -> Result<(), String> {
+    let (result, had_output) =
+        play_bilibili_flv_stream(client, candidates, referer, cancel, tx).await;
+    // 已出画后的断流重试会重新解析 FLV，需要清缓存；未出画且存在 HLS 兜底时
+    // 由 HLS 代理失败路径负责清缓存，避免过早清掉 HLS 正在使用的 playurl。
+    if result.is_err()
+        && (had_output || !has_fallback)
+        && let Some(live) = bilibili_live
+    {
+        live.clear_stream_cache(Some(room_id));
+    }
+    result
+}
+
+async fn play_bilibili_flv_stream(
     client: &reqwest::Client,
     candidates: &[String],
     referer: &str,
     mut cancel: watch::Receiver<bool>,
     tx: mpsc::Sender<Result<crate::rtmp::client::Chunk, std::io::Error>>,
-) -> Result<(), String> {
+) -> (Result<(), String>, bool) {
     const BILIBILI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
         AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     if candidates.is_empty() {
-        return Err("未获取到 B 站直播流地址（可能尚未开播或需要登录 Cookie）".to_string());
+        return (
+            Err("未获取到 B 站直播流地址（可能尚未开播或需要登录 Cookie）".to_string()),
+            false,
+        );
     }
     let mut last_error = String::from("B 站直播流未产出数据");
     for url in candidates {
         if *cancel.borrow() {
-            return Ok(());
+            return (Ok(()), false);
         }
         let request = client
             .get(url)
             .header(reqwest::header::USER_AGENT, BILIBILI_USER_AGENT)
             .header(reqwest::header::REFERER, referer);
         let response = tokio::select! {
-            _ = cancel.changed() => return Ok(()),
+            _ = cancel.changed() => return (Ok(()), false),
             result = tokio::time::timeout(Duration::from_secs(10), request.send()) => {
                 match result {
                     Err(_) => {
@@ -839,7 +1273,7 @@ async fn play_bilibili_flv(
         let mut has_output = false;
         let attempt_error = loop {
             let item = tokio::select! {
-                _ = cancel.changed() => return Ok(()),
+                _ = cancel.changed() => return (Ok(()), has_output),
                 item = tokio::time::timeout(
                     STREAM_IDLE_TIMEOUT,
                     futures_util::StreamExt::next(&mut stream),
@@ -849,7 +1283,7 @@ async fn play_bilibili_flv(
                 Err(_) => break "读取 B 站直播流超时".to_string(),
                 Ok(None) => {
                     if has_output {
-                        return Ok(());
+                        return (Ok(()), true);
                     }
                     break "B 站直播流未产出数据即结束".to_string();
                 }
@@ -864,17 +1298,17 @@ async fn play_bilibili_flv(
                         elapsed_ms: started.elapsed().as_millis() as u32,
                     };
                     if tx.send(Ok(chunk)).await.is_err() {
-                        return Ok(());
+                        return (Ok(()), true);
                     }
                 }
             }
         };
         if has_output {
-            return Err(attempt_error);
+            return (Err(attempt_error), true);
         }
         last_error = attempt_error;
     }
-    Err(last_error)
+    (Err(last_error), false)
 }
 
 #[cfg(test)]
@@ -1127,6 +1561,9 @@ mod tests {
                 "https://fast.bilivideo.com/live/stream.flv?qn=250".to_string(),
                 "https://backup.bilivideo.com/live/stream.flv?qn=250".to_string(),
             ],
+            fallback_candidates: vec![
+                "https://hls.bilivideo.com/live/stream.m3u8?qn=250".to_string(),
+            ],
             room_id: 5050,
             title: "测试直播".to_string(),
             qn: 250,
@@ -1146,10 +1583,18 @@ mod tests {
         let session = media.create_bilibili_session("bili-1", &stream).unwrap();
         assert_eq!(session.qn, Some(250));
         assert_eq!(session.qualities, Some(stream.qualities.clone()));
+        assert!(
+            session
+                .hls_url
+                .as_deref()
+                .is_some_and(|url| url.ends_with(".m3u8"))
+        );
         {
             let sessions = media.inner.sessions.lock().unwrap();
             let stored = sessions.get("bili-1").unwrap();
             assert_eq!(stored.candidates, stream.candidates);
+            assert_eq!(stored.fallback_candidates, stream.fallback_candidates);
+            assert_eq!(stored.room_id, 5050);
             assert_eq!(stored.referer, "https://live.bilibili.com/5050");
         }
 
@@ -1161,6 +1606,7 @@ mod tests {
         let legacy = crate::bilibili_live::BilibiliLiveStream {
             url: "https://cn-hbwh-cm-01-01.bilivideo.com/live/stream.flv?qn=250".to_string(),
             candidates: vec![],
+            fallback_candidates: vec![],
             room_id: 5050,
             title: "测试直播".to_string(),
             qn: 250,
@@ -1182,6 +1628,55 @@ mod tests {
             assert_eq!(stored.referer, "https://live.bilibili.com/");
         }
         media.cleanup();
+    }
+
+    #[test]
+    fn rewrite_hls_playlist_proxies_segments_and_uri_attributes() {
+        let base = reqwest::Url::parse("https://hls.bilivideo.com/live/index.m3u8?qn=250").unwrap();
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:2.0,\nseg-1.ts?a=1&b=2\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nsub/index.m3u8?x=1&y=2\n";
+        let rewritten = rewrite_hls_playlist(text, &base, "tok", "bili-1", 1234).unwrap();
+        assert!(
+            rewritten.contains(
+                "#EXT-X-KEY:METHOD=AES-128,URI=\"https://hls.bilivideo.com/live/key.bin\""
+            )
+        );
+        assert!(rewritten.contains(
+            "http://127.0.0.1:1234/live/tok/bili-1.ts?u=https%3A%2F%2Fhls.bilivideo.com%2Flive%2Fseg-1.ts%3Fa%3D1%26b%3D2"
+        ));
+        assert!(rewritten.contains(
+            "http://127.0.0.1:1234/live/tok/bili-1.m3u8?u=https%3A%2F%2Fhls.bilivideo.com%2Flive%2Fsub%2Findex.m3u8%3Fx%3D1%26y%3D2"
+        ));
+        assert!(!rewritten.contains("URI=\"http://127.0.0.1:1234/live/tok/bili-1.ts?u=https%3A%2F%2Fhls.bilivideo.com%2Flive%2Fkey.bin"));
+        assert!(rewritten.contains("https://hls.bilivideo.com/live/key.bin"));
+        let bad = rewrite_hls_playlist(
+            "https://evil.example.com/seg.ts\n",
+            &base,
+            "tok",
+            "bili-1",
+            1234,
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn encode_query_value_keeps_query_delimiters_encoded() {
+        let encoded = encode_query_value("https://hls.bilivideo.com/live/seg.ts?a=1&b=2");
+        assert_eq!(
+            encoded,
+            "https%3A%2F%2Fhls.bilivideo.com%2Flive%2Fseg.ts%3Fa%3D1%26b%3D2"
+        );
+        assert!(!encoded.contains('&'));
+    }
+
+    #[test]
+    fn local_hls_url_uses_url_path_not_query() {
+        let url = local_hls_url(
+            "tok",
+            "bili-1",
+            1234,
+            "https://hls.bilivideo.com/live/index.m3u8?token=seg.ts",
+        );
+        assert!(url.contains("/live/tok/bili-1.m3u8?u="), "{url}");
     }
 
     #[test]

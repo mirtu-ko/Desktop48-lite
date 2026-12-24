@@ -7,13 +7,14 @@
 import type { BilibiliRoomHint } from '@common/bilibili-rooms'
 import type { LiveResultView } from '@renderer/services/live-result'
 import type { LoadFailureKind } from '@renderer/utils/live-stream'
-import type { PocketDisableNotice, PocketRankUser } from '@renderer/utils/pocket-chat-message'
+import type { LiveAnnouncement, PocketDisableNotice, PocketRankUser } from '@renderer/utils/pocket-chat-message'
 import type { PropType } from 'vue'
 import { formatBilibiliQnLabel } from '@common/bilibili-rooms'
 import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
 import { useBilibiliRoom } from '@renderer/composables/use-bilibili-room'
 import { useDanmakuLayer } from '@renderer/composables/use-danmaku-layer'
 import { useLiveDanmaku } from '@renderer/composables/use-live-danmaku'
+import { useLivePanelExpansion, useLivePanelVisibility } from '@renderer/composables/use-live-panel-visibility'
 import { useLivePlayer } from '@renderer/composables/use-live-player'
 import { useLiveSession } from '@renderer/composables/use-live-session'
 import useMediaDownload from '@renderer/composables/use-media-download'
@@ -75,7 +76,7 @@ const props = defineProps({
   nickname: { type: String, default: '' },
 })
 
-const emit = defineEmits(['close', 'avatar', 'aspect', 'playing', 'source'])
+const emit = defineEmits(['close', 'avatar', 'aspect', 'playing', 'source', 'announcement'])
 
 const nativeVideo = ref<HTMLVideoElement | null>(null)
 // 电台模式的 audio 元素由 RadioStage 挂载/卸载时经 @audio 事件回传
@@ -99,6 +100,8 @@ const failedEndAvatars = reactive(new Set<string>())
 const isManuallyUnmounted = ref(false)
 
 let livePlayTracked = false
+/** 当前本地播放地址对应的流是否已出过首帧（用于仅首帧前切 HLS 兜底） */
+let liveFrameSeen = false
 /** 本次播放会话起点（performance.now）：量首帧/恢复耗时 */
 let sessionStartedAt = 0
 /** 一次播放会话只报一条 live:end（下架等关窗路径不走 finishLiveEnded，需单独去重） */
@@ -253,8 +256,11 @@ const session = useLiveSession({
 
 // 详情展示状态直接解构给模板（解构出的仍是 ref，不丢响应性）。
 // localPlaybackUrl = 本地 HTTP-FLV 地址，下方 watch 盯着它重建播放器
-const { localPlaybackUrl, coverImage, realName, carousels, carouselTime, chatroomId, ownerUserId, activeRtmpUrl } = session
+const { localPlaybackUrl, hlsPlaybackUrl, coverImage, realName, carousels, carouselTime, chatroomId, ownerUserId, activeRtmpUrl } = session
+const { announcement } = session.notice
 const { activeStreamSource, activeBilibiliQn } = session
+// 公告入口已提升到浮窗标题栏；播放器只上报状态，不再在画面上渲染公告面板。
+watch(announcement, (value: LiveAnnouncement | undefined) => emit('announcement', value ?? null), { immediate: true })
 const { activeBilibiliQualities, activeBilibiliMaxQn, preferredBilibiliQn, switchBilibiliQuality } = session
 
 // ── 成员房间禁言检测（限制直播弹幕发送）──────────────────────────
@@ -419,40 +425,10 @@ function toggleDanmaku() {
 // ── 互动榜单（口袋 LIVEUPDATE 消息）─────────────────────────────
 // 榜单不进气泡层（锚点见 useDanmakuLayer.topLeft）；收起时留一条标题胶囊，点击展开；
 // 同报文的 online / allMoney 路由到胶囊在线人数与榜单礼物流水段。
-// 控制条上的奖杯按钮只控整体显隐（rankVisible），与榜单自身收起/展开（rankExpanded）解耦
-const RANK_EXPANDED_STORAGE_KEY = 'desktop48:live:rank-expanded'
-function loadSavedRankExpanded(): boolean {
-  try {
-    return globalThis.localStorage?.getItem(RANK_EXPANDED_STORAGE_KEY) === '1'
-  }
-  catch {
-    // 忽略存储读取失败
-  }
-  return false
-}
+// 互动榜记忆显隐与展开状态，收到新内容时保留当前选择。
 const rankUsers = ref<PocketRankUser[]>([])
-/** 控制条奖杯按钮：整体显示/隐藏互动榜，不改变收起/展开状态 */
-const rankVisible = ref(true)
-const rankExpanded = ref(loadSavedRankExpanded())
-/** 收起入口与展开标题栏：切换后把焦点交给新出现的那个，键盘操作不丢位置 */
-const rankCollapsedEl = ref<HTMLButtonElement | null>(null)
-const rankHeaderEl = ref<HTMLButtonElement | null>(null)
-function setRankExpanded(next: boolean, moveFocus = false) {
-  if (rankExpanded.value === next)
-    return
-  rankExpanded.value = next
-  try {
-    globalThis.localStorage?.setItem(RANK_EXPANDED_STORAGE_KEY, next ? '1' : '0')
-  }
-  catch {
-    // 忽略存储写入失败
-  }
-  if (moveFocus)
-    void nextTick(() => (next ? rankHeaderEl.value : rankCollapsedEl.value)?.focus())
-}
-function toggleRankVisible() {
-  rankVisible.value = !rankVisible.value
-}
+const rankVisible = useLivePanelVisibility(props.compact)
+const rankPanel = useLivePanelExpansion()
 /** 加载失败的榜单头像（按 userId 记账）：回退首字母占位 */
 const failedRankAvatars = reactive(new Set<string>())
 
@@ -532,7 +508,14 @@ const { danmakuItems, stop: stopDanmaku, sendBarrage, pocketStatus } = useLiveDa
   onDisableSpeak: handleDisableSpeak,
   onLiveEnd: closeLiveEnded,
   onLiveRestream: handleLiveRestream,
+  onAnnouncement: session.notice.fromChat,
+  onPocketReconnected: session.refreshLiveRoom,
 })
+
+/** 传给 DanmakuBubbles 的取值器：弹幕更新只重渲染气泡层，不带动 LivePlayer 模板整体重渲染 */
+function getDanmakuItems() {
+  return danmakuItems.value
+}
 
 // ── 弹幕发送 ────────────────────────────────────────────────────
 // 发送走播放器已建立的同一条聊天室会话（13/6），因此入口只在「个人直播 + 已登录 +
@@ -934,7 +917,7 @@ async function recoverStream() {
     return
   debugLog('live', `①直播:重试恢复尝试（第 ${retry.retryCount.value + 1} 次）`)
   try {
-    const data = await session.fetchLiveDetail()
+    const data = await session.fetchLiveDetail({ syncAnnouncement: true })
     // 拉详情期间可能已进结束态（CLOSELIVE 与断流常结伴而来）：此时再重建就是把停掉的流拉回来
     if (isManuallyUnmounted.value || liveEnded.value)
       return
@@ -950,7 +933,7 @@ async function recoverStream() {
       throw new Error('未获取到直播播放地址')
     }
     if (props.source === 'user' && !chatroomId.value)
-      void session.refreshChatroomId()
+      void session.refreshLiveRoom()
     // 公演 B 站源可能没有 48 源地址（空串），仍交给会话按配置尝试 B 站后再回落
     const started = await session.restartLiveStream(data.playStreamPath)
     if (!started && !data.playStreamPath)
@@ -977,6 +960,7 @@ async function recoverStream() {
 function beginSession() {
   debugLog('live', `①直播会话开始（liveId=${props.liveId}, source=${props.source}），复位 loading 与重试计数`)
   sessionStartedAt = performance.now()
+  liveFrameSeen = false
   mediaLoading.value = true
   retry.reset()
   // 换场 / 重开允许新会话重新上报终态
@@ -1000,6 +984,7 @@ function onPlayerCanPlay() {
   clearLoadFailure()
   stallRetries = 0
   retry.markRecovered()
+  liveFrameSeen = true
   // 首次出画才算成功播放；断流重连后的 canplay 不重复计数
   if (!livePlayTracked) {
     livePlayTracked = true
@@ -1024,6 +1009,23 @@ function rebuildMedia() {
   player.resetMediaElement()
 }
 
+/** B 站 FLV 首帧/网络失败后是否已切到 HLS 兜底（新会话地址变化时复位） */
+const usingHlsFallback = ref(false)
+
+/** 尝试切到 B 站 HLS 兜底；当前无 HLS 地址或已切过则返回 false 走原重试链 */
+function tryFallbackHls(): boolean {
+  // 仅首帧前失败才切 HLS；已出画后的网络/冻结/解码错误走原重试链，
+  // 避免播放中途把 FLV 静默换成 HLS（进度/缓冲行为不一致）。
+  if (liveFrameSeen || usingHlsFallback.value || !hlsPlaybackUrl.value)
+    return false
+  usingHlsFallback.value = true
+  debugLog('live', 'FLV 播放失败，切换 HLS 兜底')
+  mediaLoading.value = true
+  player.destroyPlayer()
+  mountPlayer(hlsPlaybackUrl.value, 'hls')
+  return true
+}
+
 /** 媒体元素/FLV 错误统一处理：网络错误保持 loading 重试，致命错误先销毁播放器 */
 function handleStreamError(reason: string, isNetwork: boolean) {
   // 结束态、失败卡、状态查询在途都不再驱动自动重试：前两者已有明确归属，
@@ -1037,6 +1039,10 @@ function handleStreamError(reason: string, isNetwork: boolean) {
     starName: realName.value,
     liveId: props.liveId,
   })
+  // B 站 FLV 候选全挂（媒体响应 404/超时）：先试 HLS 兜底，不消耗重试预算；
+  // HLS 也失败时 usingHlsFallback 已为 true，自然回到原重试链重新解析 FLV。
+  if (tryFallbackHls())
+    return
   if (isNetwork) {
     debugLog('live', `①直播:网络错误（${reason}），保持 loading 并重试`)
     mediaLoading.value = true
@@ -1162,7 +1168,7 @@ async function handleLiveRestream() {
   debugLog('live', '①直播:收到换流信号（连麦/PK），拉详情换 token 重建流')
   mediaLoading.value = true
   try {
-    const data = await session.fetchLiveDetail()
+    const data = await session.fetchLiveDetail({ syncAnnouncement: true })
     if (isManuallyUnmounted.value || liveEnded.value)
       return
     // 换流期间若已转回放态，直接进下播结束卡，不把 VOD 地址喂给直播转流链
@@ -1178,7 +1184,7 @@ async function handleLiveRestream() {
       return
     }
     if (props.source === 'user' && !chatroomId.value)
-      void session.refreshChatroomId()
+      void session.refreshLiveRoom()
     if (props.source !== 'bilibili' && data.playStreamPath && data.playStreamPath === activeRtmpUrl.value) {
       debugLog('live', '①直播:换流信号但详情地址未变，跳过重建')
       mediaLoading.value = false
@@ -1266,13 +1272,16 @@ useMediaShortcuts({
   },
 })
 
-/** 挂载播放器；环境不支持 HTTP-FLV 时统一在此提示 */
-function mountPlayer(path: string) {
-  if (!player.setupPlayer(path)) {
-    ElMessage.error('当前环境不支持 HTTP-FLV 直播播放')
+/** 挂载播放器；环境不支持所选格式时统一在此提示 */
+function mountPlayer(path: string, format: 'flv' | 'hls' = 'flv') {
+  if (!player.setupPlayer(path, format)) {
+    // 环境不支持 HTTP-FLV 时同样尝试 HLS 兜底（仅一次，避免循环）
+    if (format === 'flv' && tryFallbackHls())
+      return
+    ElMessage.error(format === 'hls' ? '当前环境不支持 HLS 直播播放' : '当前环境不支持 HTTP-FLV 直播播放')
     return
   }
-  // 空地址时播放器并未挂载，等真正拿到本地 FLV 地址再开始计时
+  // 空地址时播放器并未挂载，等真正拿到本地地址再开始计时
   if (path)
     armStallWatchdog()
 }
@@ -1286,6 +1295,9 @@ async function resumeLive() {
   // 播放器仍在则直接续播，否则按缓存地址重建或全量拉流
   if (player.hasPlayer()) {
     player.play()
+  }
+  else if (usingHlsFallback.value && hlsPlaybackUrl.value) {
+    mountPlayer(hlsPlaybackUrl.value, 'hls')
   }
   else if (localPlaybackUrl.value) {
     mountPlayer(localPlaybackUrl.value)
@@ -1333,6 +1345,8 @@ onMounted(() => {
     (newPath) => {
       if (isManuallyUnmounted.value)
         return
+      usingHlsFallback.value = false
+      liveFrameSeen = false
       mountPlayer(newPath)
     },
     { immediate: true },
@@ -1406,7 +1420,7 @@ onUnmounted(() => {
         :class="{ 'is-compact': compact }"
         :style="{ fontSize: `${danmakuFontSize}px`, ...danmakuPosition }"
       >
-        <DanmakuBubbles :items="danmakuItems" :compact="compact" :plain="danmakuFloating" />
+        <DanmakuBubbles :get-items="getDanmakuItems" :compact="compact" :plain="danmakuFloating" />
       </div>
 
       <!-- 弹幕输入条：展开时压在控制条上方，气泡层随之抬起（useDanmakuLayer 的 extraBottom）。
@@ -1520,94 +1534,101 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <!-- 互动榜单：收起只留标题胶囊；点击展开，展开后的标题栏再点收起 -->
-      <template v-if="rankUsers.length && rankVisible && !mediaLoading && !liveEnded">
-        <button
-          v-if="!rankExpanded"
-          ref="rankCollapsedEl"
-          type="button"
-          class="rank-collapsed"
-          :style="rankPosition"
-          :title="liveAllMoney > 0 ? `展开互动榜，本场累计礼物 ${liveAllMoney.toLocaleString()}` : '展开互动榜'"
-          :aria-label="`展开互动榜，共 ${rankUsers.length} 人${liveAllMoney > 0 ? `，本场累计礼物 ${liveAllMoney.toLocaleString()}` : ''}`"
-          aria-expanded="false"
-          @click="setRankExpanded(true, true)"
-        >
-          <MediaIcon name="trophy" class="rank-collapsed__icon" />
-          <span class="rank-collapsed__avatars" aria-hidden="true">
-            <template v-for="(user, index) in rankUsers.slice(0, 3)" :key="user.userId || index">
-              <img
-                v-if="user.avatar && !failedRankAvatars.has(user.userId || String(index))"
-                class="rank-panel__avatar rank-collapsed__avatar"
-                :src="Tools.sourceUrl(user.avatar)"
-                referrerpolicy="no-referrer"
-                loading="lazy"
-                alt=""
-                @error="failedRankAvatars.add(user.userId || String(index))"
-              >
-              <span
-                v-else
-                class="rank-panel__avatar rank-panel__avatar--fallback rank-collapsed__avatar"
-              >{{ (user.userName || '神')[0] }}</span>
-            </template>
-          </span>
-          <span v-if="liveAllMoney > 0" class="rank-collapsed__gift">
-            {{ formatViewNum(liveAllMoney) }}
-          </span>
-        </button>
-
-        <div
-          v-else
-          id="live-rank-panel"
-          class="rank-panel"
-          :style="rankPosition"
-          role="region"
-          aria-label="互动榜"
-        >
+      <!-- 互动榜共用弹幕层的画面锚点，独立于弹幕开关；公告入口在浮窗标题栏。 -->
+      <div
+        v-if="!mediaLoading && !liveEnded && !loadFailed && rankUsers.length"
+        class="live-panels"
+        :style="rankPosition"
+        @dblclick.stop
+      >
+        <template v-if="rankUsers.length && rankVisible">
           <button
-            ref="rankHeaderEl"
+            v-if="!rankPanel.expanded.value"
+            :ref="rankPanel.toggleEl"
             type="button"
-            class="rank-panel__title"
-            title="收起互动榜"
-            aria-label="收起互动榜"
-            aria-expanded="true"
-            @click="setRankExpanded(false, true)"
+            class="live-panel-summary"
+            :title="liveAllMoney > 0 ? `展开互动榜，本场累计礼物 ${liveAllMoney.toLocaleString()}` : '展开互动榜'"
+            :aria-label="`展开互动榜，共 ${rankUsers.length} 人${liveAllMoney > 0 ? `，本场累计礼物 ${liveAllMoney.toLocaleString()}` : ''}`"
+            aria-expanded="false"
+            @click="rankPanel.toggle"
           >
-            <MediaIcon name="trophy" />
-            <span>互动榜</span>
-            <span class="rank-panel__end">
-              <span v-if="liveAllMoney > 0" class="rank-panel__gift" :title="`本场累计礼物 ${liveAllMoney.toLocaleString()}`">
-                礼物 {{ formatViewNum(liveAllMoney) }}
-              </span>
-              <MediaIcon name="chevronDown" class="rank-panel__chevron is-open" />
+            <MediaIcon name="trophy" class="live-panel-summary__icon" />
+            <span class="rank-collapsed__avatars" aria-hidden="true">
+              <template v-for="(user, index) in rankUsers.slice(0, 3)" :key="user.userId || index">
+                <img
+                  v-if="user.avatar && !failedRankAvatars.has(user.userId || String(index))"
+                  class="rank-panel__avatar rank-collapsed__avatar"
+                  :src="Tools.sourceUrl(user.avatar)"
+                  referrerpolicy="no-referrer"
+                  loading="lazy"
+                  alt=""
+                  @error="failedRankAvatars.add(user.userId || String(index))"
+                >
+                <span
+                  v-else
+                  class="rank-panel__avatar rank-panel__avatar--fallback rank-collapsed__avatar"
+                >{{ (user.userName || '神')[0] }}</span>
+              </template>
+            </span>
+            <span v-if="liveAllMoney > 0" class="rank-collapsed__gift">
+              {{ formatViewNum(liveAllMoney) }}
             </span>
           </button>
+
           <div
-            v-for="(user, index) in rankUsers.slice(0, 10)"
-            :key="user.userId || index"
-            class="rank-panel__row"
+            v-else
+            id="live-rank-panel"
+            class="live-panel"
+            role="region"
+            aria-label="互动榜"
           >
-            <span class="rank-panel__index" :class="{ 'is-top': index < 3 }">{{ index + 1 }}</span>
-            <!-- 头像：加载失败或服务端未给时回退用户名首字母 -->
-            <img
-              v-if="user.avatar && !failedRankAvatars.has(user.userId || String(index))"
-              class="rank-panel__avatar"
-              :src="Tools.sourceUrl(user.avatar)"
-              referrerpolicy="no-referrer"
-              loading="lazy"
-              alt=""
-              @error="failedRankAvatars.add(user.userId || String(index))"
+            <button
+              :ref="rankPanel.toggleEl"
+              type="button"
+              class="live-panel__title"
+              title="收起互动榜"
+              aria-label="收起互动榜"
+              aria-expanded="true"
+              @click="rankPanel.toggle"
             >
-            <span v-else class="rank-panel__avatar rank-panel__avatar--fallback">{{ (user.userName || '神')[0] }}</span>
-            <span class="rank-panel__name" :title="user.userName || '神秘用户'">{{ user.userName || '神秘用户' }}</span>
-            <!-- 等级 + 贡献值：右对齐贴尾，任一缺失时只展示另一项 -->
-            <span v-if="user.level || user.money" class="rank-panel__meta">
-              <span v-if="user.level" class="rank-panel__level">Lv.{{ user.level }}</span>
-              <span v-if="user.money" class="rank-panel__money">{{ user.money.toLocaleString() }}</span>
-            </span>
+              <MediaIcon name="trophy" />
+              <span>互动榜</span>
+              <span class="live-panel__end">
+                <span v-if="liveAllMoney > 0" class="live-panel__meta" :title="`本场累计礼物 ${liveAllMoney.toLocaleString()}`">
+                  礼物 {{ formatViewNum(liveAllMoney) }}
+                </span>
+                <MediaIcon name="chevronDown" class="live-panel__chevron is-open" />
+              </span>
+            </button>
+            <div class="live-panel__body">
+              <div
+                v-for="(user, index) in rankUsers.slice(0, 10)"
+                :key="user.userId || index"
+                class="rank-panel__row"
+              >
+                <span class="rank-panel__index" :class="{ 'is-top': index < 3 }">{{ index + 1 }}</span>
+                <!-- 头像：加载失败或服务端未给时回退用户名首字母 -->
+                <img
+                  v-if="user.avatar && !failedRankAvatars.has(user.userId || String(index))"
+                  class="rank-panel__avatar"
+                  :src="Tools.sourceUrl(user.avatar)"
+                  referrerpolicy="no-referrer"
+                  loading="lazy"
+                  alt=""
+                  @error="failedRankAvatars.add(user.userId || String(index))"
+                >
+                <span v-else class="rank-panel__avatar rank-panel__avatar--fallback">{{ (user.userName || '神')[0] }}</span>
+                <span class="rank-panel__name" :title="user.userName || '神秘用户'">{{ user.userName || '神秘用户' }}</span>
+                <!-- 等级 + 贡献值：右对齐贴尾，任一缺失时只展示另一项 -->
+                <span v-if="user.level || user.money" class="rank-panel__meta">
+                  <span v-if="user.level" class="rank-panel__level">Lv.{{ user.level }}</span>
+                  <span v-if="user.money" class="rank-panel__money">{{ user.money.toLocaleString() }}</span>
+                </span>
+              </div>
+            </div>
           </div>
-        </div>
-      </template>
+        </template>
+      </div>
 
       <LiveGiftPanel
         v-if="giftOpen && (canGift || giftPanel?.hasOrder)"
@@ -1675,15 +1696,15 @@ onUnmounted(() => {
             <MediaIcon name="panelLeft" />
           </button>
 
-          <!-- 榜单显隐开关：只控整体显示，与榜单自身收起/展开无关；有榜单数据才给入口 -->
+          <!-- 互动榜入口：只在本场有榜单数据时出现。 -->
           <button
             v-if="rankUsers.length"
-            class="player-capsule__btn rank-toggle"
+            class="player-capsule__btn live-panel-toggle"
             :class="{ 'is-on': rankVisible }"
             :title="rankVisible ? '隐藏互动榜' : '显示互动榜'"
             :aria-label="rankVisible ? '隐藏互动榜' : '显示互动榜'"
             :aria-expanded="rankVisible"
-            @click="toggleRankVisible"
+            @click="rankVisible = !rankVisible"
           >
             <MediaIcon name="trophy" />
           </button>
@@ -2252,19 +2273,19 @@ onUnmounted(() => {
   }
 }
 
-/* 榜单开关与面板：开关同弹幕语言；面板挂操作按钮（.player-actions 高约 36px）下方 */
-.rank-toggle.is-on {
+/* 互动榜开关激活时转金色。 */
+.live-panel-toggle.is-on {
   color: #f7ba2a;
 }
 
-/* 收起态：一条可点的排行摘要，锚点、圆角和底色与展开面板同源 */
-.rank-collapsed {
-  position: absolute;
-  z-index: 29;
+/* 收起态：一条可点的摘要胶囊，圆角和底色与展开面板同源 */
+.live-panel-summary {
+  flex: none;
   display: flex;
   align-items: center;
   gap: fp(4px, 6px);
-  max-width: fp(232px, 288px);
+  box-sizing: border-box;
+  max-width: min(100%, fp(232px, 288px));
   padding: fp(4px, 7px) fp(8px, 11px);
   border: 0;
   border-radius: fp(9px, 13px);
@@ -2288,7 +2309,7 @@ onUnmounted(() => {
   }
 }
 
-.rank-collapsed__icon {
+.live-panel-summary__icon {
   flex: none;
   font-size: fp(16px, 20px);
   color: #f7ba2a;
@@ -2317,26 +2338,52 @@ onUnmounted(() => {
   }
 }
 
-.rank-panel {
+.live-panels {
   position: absolute;
   /* left / top 由脚本注入（useDanmakuLayer.topLeft）：锚画面左边缘、贴窗口顶，与气泡层同一内缩量。
-     宽度 / 内距 / 字号随 --fp-step 放大：面板同比例变宽，行内各件也不挤 */
+     right / bottom 约束容器可用范围，窄窗按容器宽度收窄，避免与右上角操作按钮抢位 */
+  right: var(--fp-inset);
+  bottom: calc(var(--fp-control-gap) + var(--dm-compose-clearance));
+  container-type: inline-size;
   z-index: 29;
-  min-width: fp(118px, 148px);
-  max-width: fp(232px, 288px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--fp-gap);
+  pointer-events: none;
+
+  > * {
+    pointer-events: auto;
+  }
+}
+
+.live-panel {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: min(100%, fp(232px, 288px));
   max-height: 45%;
-  overflow-y: auto;
+  min-height: 0;
   padding: fp(7px, 12px) fp(8px, 14px);
   border-radius: fp(9px, 13px);
   /* 实色深底（非磨砂）：悬在视频上的 backdrop-filter 每帧成本高，加深底色压画面 */
   background: rgba(0, 0, 0, 0.72);
   color: #fff;
   font-size: var(--fp-font);
+  line-height: 1.4;
   user-select: none;
 }
 
-.rank-panel__title {
+@container (width < 420px) {
+  .live-panel:first-child,
+  .live-panel-summary:first-child {
+    margin-top: calc(var(--fp-btn) + var(--fp-gap));
+  }
+}
+
+.live-panel__title {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--fp-gap);
   width: 100%;
@@ -2360,7 +2407,7 @@ onUnmounted(() => {
   }
 }
 
-.rank-panel__end {
+.live-panel__end {
   display: inline-flex;
   align-items: center;
   gap: var(--fp-gap);
@@ -2369,14 +2416,23 @@ onUnmounted(() => {
 }
 
 /* 累计礼物流水（LIVEUPDATE.allMoney）：标题行右端，金色与贡献值列同语言 */
-.rank-panel__gift {
+.live-panel__meta {
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--fp-font-sm);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: #f7ba2a;
 }
 
-.rank-panel__chevron {
+.live-panel__body {
+  overflow-y: auto;
+  padding-block: fp(1.5px, 3px);
+}
+
+.live-panel__chevron {
   flex: none;
   color: rgba(255, 255, 255, 0.68);
   transition:
@@ -2388,20 +2444,20 @@ onUnmounted(() => {
   }
 }
 
-.rank-panel__title:hover .rank-panel__chevron {
+.live-panel__title:hover .live-panel__chevron {
   color: #fff;
 }
 
-.rank-collapsed:focus-visible,
-.rank-panel__title:focus-visible,
-.rank-toggle:focus-visible {
+.live-panel-summary:focus-visible,
+.live-panel__title:focus-visible,
+.live-panel-toggle:focus-visible {
   outline: 2px solid #f7ba2a !important;
   outline-offset: 2px;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rank-collapsed,
-  .rank-panel__chevron {
+  .live-panel-summary,
+  .live-panel__chevron {
     transition: none;
   }
 }
@@ -2410,8 +2466,11 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: fp(5px, 8px);
-  padding: fp(1.5px, 3px) 0;
   line-height: 1.4;
+
+  & + & {
+    margin-top: fp(3px, 6px);
+  }
 }
 
 /* 序号与尾部徽标按 em 定宽：字号已随浮层曲线走，宽跟着字号走即可，不必再写一条曲线 */

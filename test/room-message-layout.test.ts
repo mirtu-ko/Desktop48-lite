@@ -21,6 +21,7 @@ function mockMessage(overrides: Partial<PocketRoomMessageView> & { id: string })
     isMember: true,
     level: 0,
     text: 'hello',
+    giftImage: '',
     imageUrl: '',
     imageWidth: 0,
     imageHeight: 0,

@@ -2,12 +2,13 @@ import type { PlaybackProgressSample } from '@renderer/utils/live-stream'
 import type { Ref } from 'vue'
 import { debugLog } from '@renderer/utils/debug'
 import { isPlaybackStarving, readPlaybackProgress } from '@renderer/utils/live-stream'
+import Hls from 'hls.js'
 import mpegts from 'mpegts.js'
 
 /**
- * mpegts 播放器实例管理：
+ * 直播播放器实例管理（mpegts.js HTTP-FLV + hls.js HLS 兜底）：
  * 创建/销毁/复位媒体元素，错误经回调上抛给组件编排层。
- * 直播用本地 HTTP-FLV + 追帧配置，低延迟优先。
+ * 直播优先本地 HTTP-FLV 低延迟；FLV 候选全挂时组件切到本地 HLS 地址重建。
  */
 export function useLivePlayer(options: {
   /** 电台模式返回 audio 元素，普通直播返回 video 元素 */
@@ -20,14 +21,16 @@ export function useLivePlayer(options: {
   /** loadedmetadata：仅非电台模式挂载，用于刷新视频尺寸 */
   onLoadedMetadata: () => void
   /**
-   * 错误上抛。isNetwork=true 表示 mpegts 网络错误
-   * （调用方保持 loading 并进入重试）；false 为致命错误
-   * （调用方销毁播放器后再重试）。
+   * 错误上抛。isNetwork=true 表示网络错误（调用方保持 loading 并进入重试）；
+   * false 为致命错误（调用方销毁播放器后再重试）。
    */
   onError: (reason: string, isNetwork: boolean) => void
 }) {
 
   let player: ReturnType<typeof mpegts.createPlayer> | null = null
+  let hls: Hls | null = null
+  /** 每次重建递增：异步回调（HLS manifest/error、冻结守卫）据此忽略旧实例事件 */
+  let activeSeq = 0
 
   /**
    * 播放期冻结守卫：`stream-idle-guard` 只认零字节，数据以低于码率「细水长流」时画面冻在
@@ -55,12 +58,12 @@ export function useLivePlayer(options: {
 
   /** 冻结守卫：与播放器实例绑定，重建/销毁/卸载自动注销，调用方无需额外收拾 */
   function startStarvationWatch(
-    instance: ReturnType<typeof mpegts.createPlayer>,
+    seq: number,
     mediaElement: HTMLVideoElement | HTMLAudioElement,
   ) {
     stopStarvationWatch()
     starvationTimer = setInterval(() => {
-      if (player !== instance || options.isDisposed()) {
+      if (seq !== activeSeq || options.isDisposed()) {
         stopStarvationWatch()
         return
       }
@@ -90,21 +93,33 @@ export function useLivePlayer(options: {
   }
 
   function destroyPlayer() {
+    activeSeq++
     stopStarvationWatch()
     if (player) {
       player.destroy()
       player = null
     }
+    if (hls) {
+      hls.destroy()
+      hls = null
+    }
   }
 
   function hasPlayer() {
-    return player !== null
+    return player !== null || hls !== null
   }
 
   function play() {
-    if (!player)
+    if (player) {
+      void Promise.resolve(player.play()).catch((error) => {
+        console.error('[use-live-player] 播放失败:', error)
+      })
       return
-    void Promise.resolve(player.play()).catch((error) => {
+    }
+    const mediaElement = options.getMedia()
+    if (!mediaElement)
+      return
+    void Promise.resolve(mediaElement.play()).catch((error) => {
       console.error('[use-live-player] 播放失败:', error)
     })
   }
@@ -124,16 +139,100 @@ export function useLivePlayer(options: {
   }
 
   /**
-   * 按本地 FLV 地址创建并挂载 mpegts 播放器。
-   * @returns false 表示当前环境不支持 HTTP-FLV（调用方负责提示用户）
+   * 按本地地址创建并挂载播放器：默认 HTTP-FLV（mpegts.js），format='hls' 时用 hls.js（不支持则尝试原生 HLS）。
+   * @returns false 表示当前环境不支持所选格式（调用方负责提示用户）
    */
-  function setupPlayer(path: string): boolean {
+  function setupPlayer(path: string, format: 'flv' | 'hls' = 'flv'): boolean {
     const mediaElement = options.getMedia()
     if (!mediaElement || !path)
       return true
 
-    // 播放地址变化时，销毁旧实例并按最新本地 FLV 地址重新挂载。
+    // 播放地址变化时，销毁旧实例并按最新地址重新挂载。
     destroyPlayer()
+    const seq = ++activeSeq
+
+    const handleCanPlay = () => {
+      if (seq !== activeSeq)
+        return
+      debugLog('live', format === 'hls' ? 'HLS 媒体可播放（canplay）' : '媒体可播放（canplay）')
+      options.mediaLoading.value = false
+      // 起播归 stall 看门狗；canplay 后才武装冻结守卫，慢起播不抢重试预算
+      startStarvationWatch(seq, mediaElement)
+      options.onCanPlay()
+    }
+    const handleLoadedMetadata = () => {
+      if (seq !== activeSeq)
+        return
+      options.onLoadedMetadata()
+    }
+    const handleError = () => {
+      if (seq !== activeSeq)
+        return
+      options.onError(format === 'hls' ? 'hls media error' : 'native media error', false)
+    }
+    // 上游推流中断（如主播开始/停止连麦导致 RTMP 签名地址失效）→ 主进程拉流任务结束 →
+    // 本地响应结束。响应没有 Content-Length，mpegts 判为「下载完成」而非 Early-EOF，
+    // **不发 ERROR**；它随后 endOfStream 并把时长校正到最后一段，浏览器播完缓冲即触发 ended
+    // （状态转为暂停，此时再调 play() 也无法继续）。
+    // 直播流正常播放时永远不会 ended，故此处一律按网络错误上抛，交由重试重建。
+    const handleEnded = () => {
+      if (seq !== activeSeq)
+        return
+      debugLog('live', format === 'hls' ? 'HLS 流已结束（上游推流中断），按网络错误处理并重建' : '媒体流已结束（上游推流中断），按网络错误处理并重建')
+      options.onError(format === 'hls' ? 'hls stream ended' : 'media ended', true)
+    }
+
+    if (format === 'hls') {
+      mediaElement.oncanplay = handleCanPlay
+      if (!options.isRadio())
+        mediaElement.onloadedmetadata = handleLoadedMetadata
+      mediaElement.onerror = handleError
+      mediaElement.onended = handleEnded
+
+      if (Hls.isSupported()) {
+        const created = new Hls({
+          enableWorker: true,
+          lowLatencyMode: true,
+          backBufferLength: 30,
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 6,
+          maxLiveSyncPlaybackRate: 1.1,
+        })
+        hls = created
+        created.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (seq === activeSeq)
+            play()
+        })
+        created.on(Hls.Events.ERROR, (_event, data) => {
+          if (seq !== activeSeq)
+            return
+          if (!data.fatal)
+            return
+          console.error('[use-live-player] HLS 错误:', data.type, data.details)
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            options.mediaLoading.value = true
+            options.onError(`hls:${data.details}`, true)
+            return
+          }
+          options.onError(`hls:${data.details}`, false)
+        })
+        created.attachMedia(mediaElement)
+        created.loadSource(path)
+        debugLog('live', `hls.js 播放器已挂载: ${path}`)
+        return true
+      }
+
+      if (mediaElement.canPlayType('application/vnd.apple.mpegurl')) {
+        mediaElement.src = path
+        mediaElement.load()
+        play()
+        debugLog('live', `原生 HLS 播放器已挂载: ${path}`)
+        return true
+      }
+
+      options.mediaLoading.value = false
+      return false
+    }
 
     if (!mpegts.isSupported() || !mpegts.getFeatureList().mseLivePlayback) {
       options.mediaLoading.value = false
@@ -178,38 +277,14 @@ export function useLivePlayer(options: {
     play()
     debugLog('live', `mpegts 播放器已挂载: ${path}`)
 
-    mediaElement.oncanplay = () => {
-      debugLog('live', '媒体可播放（canplay）')
-      options.mediaLoading.value = false
-      // 起播归 stall 看门狗；canplay 后才武装冻结守卫，慢起播不抢重试预算
-      startStarvationWatch(created, mediaElement)
-      options.onCanPlay()
-    }
-
+    mediaElement.oncanplay = handleCanPlay
     if (!options.isRadio())
-      mediaElement.onloadedmetadata = () => options.onLoadedMetadata()
-
-    mediaElement.onerror = () => {
-      options.onError('native media error', false)
-    }
-
-    // 上游推流中断（如主播开始/停止连麦导致 RTMP 签名地址失效）→ 主进程拉流任务结束 →
-    // 本地 FLV 响应结束。响应没有 Content-Length，mpegts 判为「下载完成」而非 Early-EOF，
-    // **不发 ERROR**；它随后 endOfStream 并把时长校正到最后一段，浏览器播完缓冲即触发 ended
-    // （状态转为暂停，此时再调 play() 也无法继续）。
-    // 直播流正常播放时永远不会 ended，故此处一律按网络错误上抛，交由重试重建。
-    // ⚠️ 不要改用 mpegts 的 LOADING_COMPLETE：enableWorker 下 worker 回传的包只有
-    // { msg, event }、不带 extraData，主线程按 `'extraData' in packet` 判断后直接丢弃。
-    mediaElement.onended = () => {
-      if (player !== created)
-        return
-
-      debugLog('live', '媒体流已结束（上游推流中断），按网络错误处理并重建')
-      options.onError('media ended', true)
-    }
+      mediaElement.onloadedmetadata = handleLoadedMetadata
+    mediaElement.onerror = handleError
+    mediaElement.onended = handleEnded
 
     created.on(mpegts.Events.ERROR, (errorType, errorDetail, errorInfo) => {
-      if (options.isDisposed()) {
+      if (seq !== activeSeq || options.isDisposed()) {
         created.destroy()
         if (player === created)
           player = null

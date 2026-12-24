@@ -15,7 +15,7 @@
 
 import type { PocketRoomQChatMessage } from '@preload/ipc-contract'
 
-import { toMessageId } from '@common/pocket-ids'
+import { revivePocketId, toMessageId } from '@common/pocket-ids'
 import { replacePocketEmoji } from '../data/pocket-emojis'
 
 /** 消息类别：决定气泡样式与正文占位文案 */
@@ -82,6 +82,8 @@ export interface PocketRoomMessageView {
 
   /** 图片直链（IMAGE/EXPRESSIMAGE）；空串 = 非图片或取不到 URL */
   imageUrl: string
+  /** 礼物图片直链（礼物消息 giftInfo 的 picPath / giftPic 等）；空串 = 无图，只显示文案 */
+  giftImage: string
   /** 图片原始宽度；0 = 未返回（无法预留占位，加载时仍会轻微抖动） */
   imageWidth: number
   /** 图片原始高度；0 = 未返回 */
@@ -172,7 +174,7 @@ function parseJson(value: unknown): Record<string, unknown> | null {
   if (typeof value !== 'string' || !value.trim())
     return null
   try {
-    const parsed = JSON.parse(value)
+    const parsed = JSON.parse(value, revivePocketId)
     return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null
   }
   catch {
@@ -265,6 +267,26 @@ function bodyText(msg: Record<string, unknown>, body: Record<string, unknown> | 
   return filled.includes(OBJECT_REPLACEMENT_CHAR)
     ? filled.split(OBJECT_REPLACEMENT_CHAR).join('').trim()
     : filled
+}
+
+/** 房间消息的礼物对象：不同客户端/消息类型分别在 giftInfo、presentInfo 等字段 */
+function giftInfoOf(body: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  return parseJson(body?.giftInfo) || parseJson(body?.presentInfo)
+    || parseJson(body?.present) || parseJson(body?.gift) || body || {}
+}
+
+const GIFT_IMAGE_KEYS = ['picPath', 'giftPic', 'giftPicPath', 'giftImage', 'image', 'img', 'pic', 'icon']
+
+/**
+ * 礼物图片：协议放在 giftInfo（或嵌套 gift）的 picPath / giftPic 等字段里，
+ * 相对路径挂 source.48.cn；取不到返回空串，气泡退回纯文案。
+ */
+function giftImageOf(gift: Record<string, unknown> | null): string {
+  if (!gift)
+    return ''
+  const nested = parseJson(gift.gift)
+  const raw = firstStr(gift, GIFT_IMAGE_KEYS) || firstStr(nested, GIFT_IMAGE_KEYS)
+  return raw ? mediaUrl(raw, 'source') : ''
 }
 
 /**
@@ -360,8 +382,7 @@ function messageText(msgType: string, msg: Record<string, unknown>, body: Record
     case 'GIFT_TEXT':
     case 'RED_PACKET_2024':
     case 'ZHONGQIU_ACTIVITY_LANTERN_FANS': {
-      const info = parseJson(body?.giftInfo) || body || {}
-      return giftSummary(info) || '[礼物]'
+      return giftSummary(giftInfoOf(body)) || '[礼物]'
     }
     case 'VOTE':
       return '[投票]'
@@ -478,6 +499,7 @@ export function normalizePocketRoomMessage(raw: unknown): PocketRoomMessageView 
   let videoPoster = ''
   let videoWidth = 0
   let videoHeight = 0
+  let giftImage = ''
 
   if (msgType === 'IMAGE') {
     imageUrl = mediaUrl(firstStr(body, ['url', 'imageUrl', 'imgUrl']), 'source')
@@ -517,6 +539,9 @@ export function normalizePocketRoomMessage(raw: unknown): PocketRoomMessageView 
     else
       videoUrl = mediaUrl(firstStr(answer, ['url']), 'mp4')
   }
+
+  if (kind === 'gift')
+    giftImage = giftImageOf(giftInfoOf(body))
 
   // 直播分享目标：各字段从分享正文取。字段名对齐参考实现 yaya_msg 的解析——
   // LIVEPUSH 封面在 livePushInfo.liveCover，SHARE_LIVE 封面在 shareInfo.sharePic（相对路径挂 source.48.cn）；
@@ -559,6 +584,7 @@ export function normalizePocketRoomMessage(raw: unknown): PocketRoomMessageView 
     quote,
 
     imageUrl,
+    giftImage,
     imageWidth,
     imageHeight,
     audioUrl,

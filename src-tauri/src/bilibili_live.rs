@@ -145,6 +145,8 @@ pub struct BilibiliLiveStream {
     pub url: String,
     /// 全部白名单内的 HTTP-FLV 候选（已按线路健康度排序，去重）
     pub candidates: Vec<String>,
+    /// 白名单内的 HTTP-HLS(ts/avc) 兜底候选：FLV 候选全部失败时按顺序尝试
+    pub fallback_candidates: Vec<String>,
     pub room_id: u64,
     pub title: String,
     /// 服务端实际返回的画质（current_qn）
@@ -161,6 +163,8 @@ pub struct BilibiliLiveStream {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BilibiliFlvSelection {
     pub candidates: Vec<String>,
+    /// HTTP-HLS(ts/avc) 兜底候选（B 站 FLV 线路偶发 404 时 HLS 往往仍可用）
+    pub fallback_candidates: Vec<String>,
     pub qn: u32,
     pub qualities: Vec<BilibiliLiveQuality>,
 }
@@ -199,12 +203,16 @@ struct Inner {
     validation_cache: Mutex<HashMap<String, (Instant, BilibiliCookieValidation)>>,
     follow_cache: Mutex<Option<FollowCacheEntry>>,
     follow_last_forced: Mutex<Option<Instant>>,
+    /// 关注列表缓存代际：Cookie 变更/手动清缓存时递增，在途请求回包若跨代际则禁止回写
+    follow_generation: AtomicU64,
     follow_lock: tokio::sync::Mutex<()>,
     stream_cache: Mutex<HashMap<String, CachedStream>>,
+    /// 请求房间号（可能是短号）→ 真实房间号：缓存统一按真实号写入，短号查缓存/清缓存都能对齐
+    room_id_canonical: Mutex<HashMap<u64, u64>>,
     /// 服务端降级后观察到的房间画质上限（roomId → (记录时间, 最高可用 qn)）：
     /// 如未登录请求原画只返回 250，后续切到低档再切回时仍知道原画不可用。
     quality_caps: Mutex<HashMap<u64, (Instant, u32)>>,
-    stream_lock: tokio::sync::Mutex<()>,
+    stream_locks: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     wbi_cache: Mutex<Option<(Instant, String)>>,
     risk_cooldown_until: Mutex<Option<Instant>>,
     buvid_cache: Mutex<Option<(Instant, String)>>,
@@ -230,10 +238,12 @@ impl BilibiliLive {
                 validation_cache: Mutex::new(HashMap::new()),
                 follow_cache: Mutex::new(None),
                 follow_last_forced: Mutex::new(None),
+                follow_generation: AtomicU64::new(0),
                 follow_lock: tokio::sync::Mutex::new(()),
                 stream_cache: Mutex::new(HashMap::new()),
+                room_id_canonical: Mutex::new(HashMap::new()),
                 quality_caps: Mutex::new(HashMap::new()),
-                stream_lock: tokio::sync::Mutex::new(()),
+                stream_locks: Mutex::new(HashMap::new()),
                 wbi_cache: Mutex::new(None),
                 risk_cooldown_until: Mutex::new(None),
                 buvid_cache: Mutex::new(None),
@@ -377,6 +387,7 @@ impl BilibiliLive {
         if let Ok(mut guard) = self.inner.follow_last_forced.lock() {
             *guard = None;
         }
+        self.inner.follow_generation.fetch_add(1, Ordering::SeqCst);
         self.clear_stream_cache(None);
         let next = self.inner.auth_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.auth_tx.send_replace(next);
@@ -589,8 +600,12 @@ impl BilibiliLive {
         if force && let Ok(mut last) = self.inner.follow_last_forced.lock() {
             *last = Some(Instant::now());
         }
+        let generation = self.inner.follow_generation.load(Ordering::SeqCst);
         let rooms = self.load_followed_rooms(http).await?;
-        if let Ok(mut cache) = self.inner.follow_cache.lock() {
+        // 请求期间若 Cookie 变更 / 缓存被清，旧代际结果不得回写覆盖新状态
+        if self.inner.follow_generation.load(Ordering::SeqCst) == generation
+            && let Ok(mut cache) = self.inner.follow_cache.lock()
+        {
             *cache = Some(FollowCacheEntry {
                 at: Instant::now(),
                 rooms: rooms.clone(),
@@ -606,6 +621,19 @@ impl BilibiliLive {
         if let Ok(mut guard) = self.inner.follow_last_forced.lock() {
             *guard = None;
         }
+        self.inner.follow_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn stream_lock_for(&self, room_id: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .inner
+            .stream_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(room_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     async fn load_followed_rooms(
@@ -729,16 +757,42 @@ impl BilibiliLive {
     /// 清掉直播地址缓存；传 roomId 只清该房间所有画质，不传则清全部并重置 WBI / 风控冷却。
     pub fn clear_stream_cache(&self, room_id: Option<u64>) {
         if let Some(room_id) = room_id {
-            let prefix = format!("{room_id}:");
+            let canonical = self
+                .inner
+                .room_id_canonical
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&room_id).copied())
+                .unwrap_or(room_id);
+            // 收集指向同一真实房间号的短号别名：无论按真实号还是短号清理都能命中
+            let mut room_ids = HashSet::new();
+            room_ids.insert(room_id);
+            room_ids.insert(canonical);
+            if let Ok(map) = self.inner.room_id_canonical.lock() {
+                for (alias, real) in map.iter() {
+                    if *real == canonical {
+                        room_ids.insert(*alias);
+                    }
+                }
+            }
+            let prefixes: Vec<String> = room_ids.iter().map(|id| format!("{id}:")).collect();
             if let Ok(mut guard) = self.inner.stream_cache.lock() {
-                guard.retain(|key, _| !key.starts_with(&prefix));
+                guard.retain(|key, cached| {
+                    !prefixes.iter().any(|prefix| key.starts_with(prefix))
+                        && !room_ids.contains(&cached.stream.room_id)
+                });
             }
             if let Ok(mut guard) = self.inner.quality_caps.lock() {
-                guard.remove(&room_id);
+                for id in &room_ids {
+                    guard.remove(id);
+                }
             }
             return;
         }
         if let Ok(mut guard) = self.inner.stream_cache.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.inner.room_id_canonical.lock() {
             guard.clear();
         }
         if let Ok(mut guard) = self.inner.quality_caps.lock() {
@@ -784,14 +838,31 @@ impl BilibiliLive {
                 "无效的 B 站直播画质",
             ));
         }
-        let key = format!("{room_id}:{qn}");
+        let canonical_room_id = self
+            .inner
+            .room_id_canonical
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&room_id).copied())
+            .unwrap_or(room_id);
+        let key = format!("{canonical_room_id}:{qn}");
         if let Some(stream) = self.cached_stream(&key, force) {
             return Ok(stream);
         }
         if self.risk_cooldown_active() {
             return Err(self.api_risk_error("B 站接口触发风控，请稍后重试或保存登录 Cookie"));
         }
-        let _guard = self.inner.stream_lock.lock().await;
+        let lock = self.stream_lock_for(canonical_room_id);
+        let _guard = lock.lock().await;
+        // 等锁期间短号→真实号映射可能已被别的请求写入，必须在锁内重读并重算缓存 key
+        let canonical_room_id = self
+            .inner
+            .room_id_canonical
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&room_id).copied())
+            .unwrap_or(room_id);
+        let key = format!("{canonical_room_id}:{qn}");
         if let Some(stream) = self.cached_stream(&key, force) {
             return Ok(stream);
         }
@@ -799,6 +870,16 @@ impl BilibiliLive {
             return Err(self.api_risk_error("B 站接口触发风控，请稍后重试或保存登录 Cookie"));
         }
         let stream = self.resolve_stream_uncached(http, room_id, qn).await?;
+        let real_room_id = stream.room_id;
+        if let Ok(mut map) = self.inner.room_id_canonical.lock() {
+            map.insert(room_id, real_room_id);
+            map.insert(real_room_id, real_room_id);
+        }
+        let key = format!("{real_room_id}:{qn}");
+        // 并发请求可能已按真实房间号写入缓存：再次检查，命中则直接复用
+        if let Some(cached) = self.cached_stream(&key, force) {
+            return Ok(cached);
+        }
         let now = Instant::now();
         if let Ok(mut cache) = self.inner.stream_cache.lock() {
             cache.insert(
@@ -1018,7 +1099,8 @@ impl BilibiliLive {
         };
         // 服务端实际画质低于请求画质（如匿名请求原画只给超清）：记录该房间当前身份的
         // 可用画质上限，供菜单把拿不到的档位（如原画）置灰。
-        if picked.qn > 0 && qn > picked.qn
+        if picked.qn > 0
+            && qn > picked.qn
             && let Ok(mut caps) = self.inner.quality_caps.lock()
         {
             let now = Instant::now();
@@ -1027,19 +1109,14 @@ impl BilibiliLive {
             entry.0 = now;
             entry.1 = entry.1.min(picked.qn);
         }
-        let mut available_max_qn = self
-            .inner
-            .quality_caps
-            .lock()
-            .ok()
-            .and_then(|mut caps| {
-                let (at, cap) = *caps.get(&real_room_id)?;
-                if at.elapsed() >= STREAM_CACHE_TTL {
-                    caps.remove(&real_room_id);
-                    return None;
-                }
-                Some(cap)
-            });
+        let mut available_max_qn = self.inner.quality_caps.lock().ok().and_then(|mut caps| {
+            let (at, cap) = *caps.get(&real_room_id)?;
+            if at.elapsed() >= STREAM_CACHE_TTL {
+                caps.remove(&real_room_id);
+                return None;
+            }
+            Some(cap)
+        });
         if let Some(cap) = available_max_qn
             && picked.qn > cap
         {
@@ -1054,13 +1131,15 @@ impl BilibiliLive {
             .and_then(|parsed| parsed.host_str().map(str::to_string))
             .unwrap_or_default();
         log_line(&format!(
-            "[bilibili-live] 已解析直播流: roomId={real_room_id}, qn={}, host={host}, candidates={}",
+            "[bilibili-live] 已解析直播流: roomId={real_room_id}, qn={}, host={host}, candidates={}, fallbackCandidates={}",
             picked.qn,
-            candidates.len()
+            candidates.len(),
+            picked.fallback_candidates.len()
         ));
         Ok(BilibiliLiveStream {
             url,
             candidates,
+            fallback_candidates: picked.fallback_candidates.clone(),
             room_id: real_room_id,
             title,
             qn: picked.qn,
@@ -1576,46 +1655,37 @@ fn room_referer(room_id: u64) -> String {
     format!("https://live.bilibili.com/{room_id}")
 }
 
-/// 从 getRoomPlayInfo 的 playurl 中收集全部 HTTP-FLV 候选：
-/// 只保留 http_stream/flv/avc 且域名在白名单内的地址；跳过 fmp4、hevc。
-pub fn pick_bilibili_flv_selection(
+struct AvcCodecUrls {
+    current_qn: u32,
+    accept_qn: Vec<u32>,
+    urls: Vec<String>,
+    /// 是否存在至少一条 host/extra 完整、需要走白名单校验的地址
+    saw_url: bool,
+}
+
+/// 按协议/封装/解码器遍历 AVC codec 并收集白名单内地址，供 FLV 主候选与 HLS 兜底共用
+fn collect_avc_codec_urls(
     playurl: Option<&Value>,
-) -> Result<Option<BilibiliFlvSelection>, BilibiliLiveError> {
+    protocol_name: &str,
+    format_names: &[&str],
+) -> Vec<AvcCodecUrls> {
     let Some(playurl) = playurl else {
-        return Ok(None);
+        return Vec::new();
     };
     let Some(streams) = playurl.get("stream").and_then(Value::as_array) else {
-        return Ok(None);
+        return Vec::new();
     };
-    let mut qn_desc: HashMap<u32, String> = HashMap::new();
-    if let Some(descs) = playurl.get("g_qn_desc").and_then(Value::as_array) {
-        for item in descs {
-            if let Some(qn) = positive_qn(item.get("qn"))
-                && let Some(desc) = item
-                    .get("desc")
-                    .and_then(Value::as_str)
-                    .filter(|desc| !desc.is_empty())
-            {
-                qn_desc.insert(qn, desc.to_string());
-            }
-        }
-    }
-
-    let mut candidates: Vec<String> = Vec::new();
-    let mut seen_urls: HashSet<String> = HashSet::new();
-    let mut qn_set: HashSet<u32> = HashSet::new();
-    let mut first_qn: Option<u32> = None;
-    let mut saw_candidate = false;
-
+    let mut results = Vec::new();
     for stream in streams {
-        if stream.get("protocol_name").and_then(Value::as_str) != Some("http_stream") {
+        if stream.get("protocol_name").and_then(Value::as_str) != Some(protocol_name) {
             continue;
         }
         let Some(formats) = stream.get("format").and_then(Value::as_array) else {
             continue;
         };
         for format in formats {
-            if format.get("format_name").and_then(Value::as_str) != Some("flv") {
+            let format_name = format.get("format_name").and_then(Value::as_str);
+            if !format_names.iter().any(|name| Some(*name) == format_name) {
                 continue;
             }
             let Some(codecs) = format.get("codec").and_then(Value::as_array) else {
@@ -1636,40 +1706,103 @@ pub fn pick_bilibili_flv_selection(
                     continue;
                 };
                 let current_qn = positive_qn(codec.get("current_qn")).unwrap_or(0);
-                if current_qn > 0 {
-                    qn_set.insert(current_qn);
-                }
-                if let Some(accepted) = codec.get("accept_qn").and_then(Value::as_array) {
-                    for item in accepted {
-                        if let Some(qn) = positive_qn(Some(item)) {
-                            qn_set.insert(qn);
+                let accept_qn = codec
+                    .get("accept_qn")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| positive_qn(Some(item)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut urls = Vec::new();
+                let mut saw_url = false;
+                if let Some(infos) = codec.get("url_info").and_then(Value::as_array) {
+                    for info in infos {
+                        let (Some(host), Some(extra)) = (
+                            info.get("host").and_then(Value::as_str),
+                            info.get("extra").and_then(Value::as_str),
+                        ) else {
+                            continue;
+                        };
+                        saw_url = true;
+                        let url = build_bilibili_media_url(host, base_url, extra);
+                        if is_allowed_bilibili_media_url(&url) {
+                            urls.push(url);
                         }
                     }
                 }
-                let Some(infos) = codec.get("url_info").and_then(Value::as_array) else {
-                    continue;
-                };
-                let mut codec_has_valid = false;
-                for info in infos {
-                    let (Some(host), Some(extra)) = (
-                        info.get("host").and_then(Value::as_str),
-                        info.get("extra").and_then(Value::as_str),
-                    ) else {
-                        continue;
-                    };
-                    saw_candidate = true;
-                    let url = build_bilibili_media_url(host, base_url, extra);
-                    if !is_allowed_bilibili_media_url(&url) {
-                        continue;
-                    }
-                    codec_has_valid = true;
-                    if seen_urls.insert(url.clone()) {
-                        candidates.push(url);
-                    }
-                }
-                if codec_has_valid && first_qn.is_none() && current_qn > 0 {
-                    first_qn = Some(current_qn);
-                }
+                results.push(AvcCodecUrls {
+                    current_qn,
+                    accept_qn,
+                    urls,
+                    saw_url,
+                });
+            }
+        }
+    }
+    results
+}
+
+/// 从 getRoomPlayInfo 的 playurl 中收集全部 HTTP-FLV 候选，并收集 HTTP-HLS(ts/avc) 兜底候选：
+/// 只保留 http_stream/flv/avc 与 http_hls/ts/avc 且域名在白名单内的地址；跳过 fmp4、hevc。
+pub fn pick_bilibili_flv_selection(
+    playurl: Option<&Value>,
+) -> Result<Option<BilibiliFlvSelection>, BilibiliLiveError> {
+    let Some(playurl) = playurl else {
+        return Ok(None);
+    };
+    if playurl.get("stream").and_then(Value::as_array).is_none() {
+        return Ok(None);
+    }
+    let mut qn_desc: HashMap<u32, String> = HashMap::new();
+    if let Some(descs) = playurl.get("g_qn_desc").and_then(Value::as_array) {
+        for item in descs {
+            if let Some(qn) = positive_qn(item.get("qn"))
+                && let Some(desc) = item
+                    .get("desc")
+                    .and_then(Value::as_str)
+                    .filter(|desc| !desc.is_empty())
+            {
+                qn_desc.insert(qn, desc.to_string());
+            }
+        }
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut fallback_candidates: Vec<String> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut qn_set: HashSet<u32> = HashSet::new();
+    let mut first_qn: Option<u32> = None;
+    let mut saw_candidate = false;
+
+    for item in collect_avc_codec_urls(Some(playurl), "http_stream", &["flv"]) {
+        if item.current_qn > 0 {
+            qn_set.insert(item.current_qn);
+        }
+        for accepted in item.accept_qn {
+            qn_set.insert(accepted);
+        }
+        if item.saw_url {
+            saw_candidate = true;
+        }
+        let has_urls = !item.urls.is_empty();
+        for url in item.urls {
+            if seen_urls.insert(url.clone()) {
+                candidates.push(url);
+            }
+        }
+        if has_urls && first_qn.is_none() && item.current_qn > 0 {
+            first_qn = Some(item.current_qn);
+        }
+    }
+
+    // HTTP-HLS(ts/avc) 作为 FLV 全挂时的兜底：实测 B 站 FLV 路径偶发 404 期间 HLS 仍正常返回分片
+    for item in collect_avc_codec_urls(Some(playurl), "http_hls", &["ts"]) {
+        for url in item.urls {
+            if seen_urls.insert(url.clone()) {
+                fallback_candidates.push(url);
             }
         }
     }
@@ -1703,6 +1836,7 @@ pub fn pick_bilibili_flv_selection(
 
     Ok(Some(BilibiliFlvSelection {
         candidates,
+        fallback_candidates,
         qn,
         qualities,
     }))
@@ -2147,6 +2281,45 @@ mod tests {
     }
 
     #[test]
+    fn selection_collects_hls_fallback_candidates() {
+        let playurl = json!({
+            "stream": [
+                { "protocol_name": "http_stream", "format": [{ "format_name": "flv", "codec": [
+                    { "codec_name": "avc", "current_qn": 250, "accept_qn": [250],
+                      "base_url": "/live/a.flv?", "url_info": [
+                        { "host": "https://a.bilivideo.com", "extra": "qn=250" }
+                      ] }
+                ] }] },
+                { "protocol_name": "http_hls", "format": [{ "format_name": "ts", "codec": [
+                    { "codec_name": "avc", "current_qn": 250, "accept_qn": [250],
+                      "base_url": "/live/a.m3u8?", "url_info": [
+                        { "host": "https://hls.bilivideo.com", "extra": "qn=250" },
+                        { "host": "https://evil.example.com", "extra": "qn=250" }
+                      ] },
+                    { "codec_name": "hevc", "current_qn": 250, "accept_qn": [250],
+                      "base_url": "/live/h.m3u8?", "url_info": [
+                        { "host": "https://hls.bilivideo.com", "extra": "qn=250" }
+                      ] }
+                ] }, { "format_name": "fmp4", "codec": [
+                    { "codec_name": "avc", "current_qn": 250, "accept_qn": [250],
+                      "base_url": "/live/f.m3u8?", "url_info": [
+                        { "host": "https://hls.bilivideo.com", "extra": "qn=250" }
+                      ] }
+                ] }] }
+            ]
+        });
+        let selection = pick_bilibili_flv_selection(Some(&playurl))
+            .unwrap()
+            .unwrap();
+        assert_eq!(selection.qn, 250);
+        assert_eq!(selection.candidates.len(), 1);
+        assert_eq!(
+            selection.fallback_candidates,
+            vec!["https://hls.bilivideo.com/live/a.m3u8?qn=250".to_string()]
+        );
+    }
+
+    #[test]
     fn buvid_cookie_helpers_fill_only_when_missing() {
         assert!(cookie_has_buvid3("SESSDATA=x; buvid3=ABC"));
         assert!(!cookie_has_buvid3("SESSDATA=x"));
@@ -2171,6 +2344,68 @@ mod tests {
             "https://api.live.bilibili.com/xlive/web-ucenter/user/following?page=2&page_size=10&ignoreRecord=1&hit_ab=true"
         );
         assert_eq!(room_referer(5050), "https://live.bilibili.com/5050");
+    }
+
+    #[test]
+    fn clear_stream_cache_removes_aliases_and_quality_caps() {
+        let dir = temp_dir("clear-cache");
+        let live = memory_live(&dir);
+        let stream = |room_id: u64| BilibiliLiveStream {
+            url: format!("https://a.bilivideo.com/live/{room_id}.flv"),
+            candidates: vec![format!("https://a.bilivideo.com/live/{room_id}.flv")],
+            fallback_candidates: Vec::new(),
+            room_id,
+            title: String::new(),
+            qn: 250,
+            qualities: Vec::new(),
+            available_max_qn: None,
+            referer: REFERER.to_string(),
+        };
+        {
+            let mut map = live.inner.room_id_canonical.lock().unwrap();
+            map.insert(1, 100);
+            map.insert(100, 100);
+        }
+        let now = Instant::now();
+        {
+            let mut cache = live.inner.stream_cache.lock().unwrap();
+            for (key, room_id) in [("1:250", 1u64), ("100:250", 100), ("200:250", 200)] {
+                cache.insert(
+                    key.to_string(),
+                    CachedStream {
+                        stream: stream(room_id),
+                        expires_at: now + STREAM_CACHE_TTL,
+                        fetched_at: now,
+                    },
+                );
+            }
+        }
+        {
+            let mut caps = live.inner.quality_caps.lock().unwrap();
+            for id in [1u64, 100, 200] {
+                caps.insert(id, (now, 250));
+            }
+        }
+        live.clear_stream_cache(Some(1));
+        let cache = live.inner.stream_cache.lock().unwrap();
+        assert!(!cache.contains_key("1:250"));
+        assert!(!cache.contains_key("100:250"));
+        assert!(cache.contains_key("200:250"));
+        let caps = live.inner.quality_caps.lock().unwrap();
+        assert!(!caps.contains_key(&1));
+        assert!(!caps.contains_key(&100));
+        assert!(caps.contains_key(&200));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clear_follow_cache_advances_generation() {
+        let dir = temp_dir("follow-gen");
+        let live = memory_live(&dir);
+        let before = live.inner.follow_generation.load(Ordering::SeqCst);
+        live.clear_follow_cache();
+        assert!(live.inner.follow_generation.load(Ordering::SeqCst) > before);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

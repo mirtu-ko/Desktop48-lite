@@ -1683,11 +1683,11 @@ impl PocketAccount {
         })
     }
 
-    /// 直播 ID → 聊天室 ID（`getLiveOne`）。未登录返回 `Ok(None)`。
+    /// 直播 ID → 聊天室 ID 与公告（`getLiveOne`）。未登录返回 `Ok(None)`。
     ///
     /// `chatroomId` 为空时兜底 `roomId`：**0 表示无聊天室，绝不能当真值**
     /// （`'0'` 拿去连聊天室必然失败）。
-    pub async fn live_chatroom_id(&self, live_id: &str) -> Result<Option<String>, String> {
+    pub async fn live_room(&self, live_id: &str) -> Result<Option<Value>, String> {
         let Some(token) = self.token() else {
             return Ok(None);
         };
@@ -1715,16 +1715,27 @@ impl PocketAccount {
             .get("chatroomId")
             .map(loose_number_text)
             .unwrap_or_default();
-        if !chatroom.is_empty() && chatroom != "0" {
-            return Ok(Some(chatroom));
+        let chatroom = if !chatroom.is_empty() && chatroom != "0" {
+            chatroom
+        } else {
+            // 兜底 roomId（yaya 同款）：**0 表示无聊天室，绝不能当真值**
+            let room = content
+                .get("roomId")
+                .map(loose_number_text)
+                .unwrap_or_default();
+            let room_number = room.parse::<f64>().unwrap_or(0.0);
+            if room_number > 0.0 {
+                format!("{}", room_number as i64)
+            } else {
+                String::new()
+            }
+        };
+        let mut result = Map::new();
+        result.insert("chatroomId".to_string(), json!(chatroom));
+        if let Some(announcement) = content.get("announcement").and_then(Value::as_str) {
+            result.insert("announcement".to_string(), json!(announcement.trim()));
         }
-        // 兜底 roomId（yaya 同款）：**0 表示无聊天室，绝不能当真值**
-        let room = content
-            .get("roomId")
-            .map(loose_number_text)
-            .unwrap_or_default();
-        let room_number = room.parse::<f64>().unwrap_or(0.0);
-        Ok((room_number > 0.0).then(|| format!("{}", room_number as i64)))
+        Ok(Some(Value::Object(result)))
     }
 
     /// 直播结束复盘（`live/result`）：必须带 token；进行中也可查。

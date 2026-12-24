@@ -11,6 +11,7 @@ import FloatAudioBar from '@renderer/components/floats/FloatAudioBar.vue'
 import EventBus from '@renderer/services/event-bus'
 import { installPocketUnread, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
 import { useAppShortcuts } from '@renderer/composables/use-app-shortcuts'
+import { useNativeTitle } from '@renderer/composables/use-native-title'
 import { scrollPageToTop } from '@renderer/utils/page-scroll'
 import { computed, KeepAlive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -18,6 +19,9 @@ import { useRoute, useRouter } from 'vue-router'
 /** 主窗口骨架：自定义标题栏 + 页面层 + 底部悬浮 Dock + 全局浮层。 */
 const route = useRoute()
 const router = useRouter()
+
+// 浏览器原生 title 在无边框窗口里常不弹，全局改用静止 1 秒后的轻量浮层
+useNativeTitle()
 
 // 房间未读：Rust 60s 轮询检测，本 store 只做镜像；Dock「房间」项据此显示角标
 const { totalUnread } = usePocketUnreadStore()

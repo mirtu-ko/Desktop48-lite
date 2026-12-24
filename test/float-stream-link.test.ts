@@ -28,7 +28,7 @@ function componentTag(source: string, tag: string): string {
 describe('子播放器上报原始播放地址', () => {
   it('直播会话声明 source 事件，且上报 activeRtmpUrl（不是本机 127.0.0.1 转流地址）', () => {
     expect(LIVE_PLAYER).toMatch(/defineEmits\(\[[^\]]*'source'[^\]]*\]\)/)
-    expect(LIVE_PLAYER).toContain('const { localPlaybackUrl, coverImage, realName, carousels, carouselTime, chatroomId, ownerUserId, activeRtmpUrl } = session')
+    expect(LIVE_PLAYER).toContain('const { localPlaybackUrl, hlsPlaybackUrl, coverImage, realName, carousels, carouselTime, chatroomId, ownerUserId, activeRtmpUrl } = session')
     // 下播后 RTMP 已失效：结束态必须上报空串，否则按钮可复制出打不开的地址
     const watchBlock = LIVE_PLAYER.match(/watch\(\s*\[activeRtmpUrl, liveEnded\][\s\S]*?\n\)/)?.[0] ?? ''
     expect(watchBlock).toContain('emit(\'source\', ended ? \'\' : url)')

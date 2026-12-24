@@ -81,11 +81,11 @@ pub(crate) async fn dispatch(
                 .await?;
             to_value(&result)
         }
-        // 直播 ID → 聊天室 ID（与 Electron `getChatroomId` 同源）
-        "pocketGetChatroomId" => {
+        // 直播 ID → 聊天室 ID 与公告（与 Electron `getLiveRoom` 同源）
+        "pocketGetLiveRoom" => {
             let live_id: String = arg(args, 0)?;
-            let chatroom_id = ctx.pocket.live_chatroom_id(&live_id).await?;
-            Ok(Value::String(chatroom_id.unwrap_or_default()))
+            let room = ctx.pocket.live_room(&live_id).await?;
+            Ok(room.unwrap_or(Value::Null))
         }
         // 直播复盘（下播后的总观看 / 时长 / 礼物流水 / 榜单）
         "pocketGetLiveResult" => {

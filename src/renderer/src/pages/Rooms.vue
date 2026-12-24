@@ -557,6 +557,15 @@ watch(messageScope, () => {
   cancelSmoothScroll()
   unreadAnchor.value = null
   unreadJumped.value = false
+  // 换范围是换一批消息：旧列表的滚动位置/高度不能沿用到新列表，否则切档后
+  // 会停在旧 scrollTop 对应的半空位置（甚至把旧偏移当新列表位置）。
+  // 与切房同口径：重新钉底、清「N 条新消息」并作废旧滚动基线，新列表回包后由
+  // messages 监听滚到底；在途上翻请求的结果也会被 selectRequestId 丢弃。
+  atBottom.value = true
+  newCount.value = 0
+  lastSeenScrollTop = -1
+  preservingScroll = false
+  void nextTick(() => scrollToBottom())
 })
 
 /**
@@ -1247,6 +1256,7 @@ async function onLoadMore() {
   }
   const prevHeight = el.scrollHeight
   const prevTop = el.scrollTop
+  const epoch = chatEpoch.value
   preservingScroll = true
   try {
     await loadMoreHistory()
@@ -1255,6 +1265,10 @@ async function onLoadMore() {
     preservingScroll = false
   }
   await nextTick()
+  // 加载期间换房 / 换消息范围 / 重开频道：旧列表的 prevTop/prevHeight 已无意义，
+  // 不能再按「头部插入」去改新列表的视口（否则会沿用旧滚动高度停到半空）。
+  if (epoch !== chatEpoch.value)
+    return
   // 加载期间用户点了浮标回底 / 平滑回底在途：不能再按「头部插入」把视口拽回旧位置
   if (smoothRaf === 0) {
     if (atBottom.value) {
@@ -1284,6 +1298,7 @@ async function fillLoadPage() {
   const stickBottom = atBottom.value
   const prevHeight = el.scrollHeight
   const prevTop = el.scrollTop
+  const epoch = chatEpoch.value
   preservingScroll = true
   try {
     await loadMoreHistory()
@@ -1292,6 +1307,8 @@ async function fillLoadPage() {
     preservingScroll = false
   }
   await nextTick()
+  if (epoch !== chatEpoch.value)
+    return
   if (stickBottom && atBottom.value) {
     scrollToBottom()
     return
@@ -2154,6 +2171,14 @@ const messageImageUrls = computed(() => messageImageState.value.urls)
 const messageImageMetas = computed(() => messageImageState.value.metas)
 const messageImageIndex = computed(() => messageImageState.value.indexMap)
 
+/** 加载失败的礼物图片：退回纯文案，不再显示破图 */
+const failedGiftImages = ref<Set<string>>(new Set())
+function markGiftImageFailed(src: string) {
+  if (!src || failedGiftImages.value.has(src))
+    return
+  failedGiftImages.value = new Set(failedGiftImages.value).add(src)
+}
+
 /** 短时刻（MM-DD HH:mm）：直播分享卡的时刻行 */
 function shortTime(ts: number | string) {
   return formatShortTime(ts)
@@ -2661,6 +2686,7 @@ onMounted(() => {
                     message.imageUrl ? messageImageUrls : null,
                     message.imageUrl ? messageImageIndex.get(message.id) : null,
                     message.kind === 'live' ? isSharedLiveOnAir(message.liveId) : null,
+                    message.giftImage ? failedGiftImages.has(message.giftImage) : false,
                   ]"
                   class="msg-item"
                 >
@@ -2773,6 +2799,7 @@ onMounted(() => {
                           :class="{
                             'msg-bubble--media': message.imageUrl || message.audioUrl || message.videoUrl,
                             'msg-bubble--live': message.kind === 'live',
+                            'msg-bubble--gift': message.kind === 'gift',
                           }"
                         >
                           <!-- 图片：PreviewImage（el-image 全屏预览 + 下载工具条，按原始尺寸占位；
@@ -2871,6 +2898,16 @@ onMounted(() => {
                             </span>
                           </button>
                           <template v-else>
+                            <!-- 礼物图片：协议在 giftInfo.picPath 等字段里，随文案并排展示；取不到图或加载失败只留文案 -->
+                            <img
+                              v-if="message.kind === 'gift' && message.giftImage && !failedGiftImages.has(message.giftImage)"
+                              class="msg-gift-image"
+                              :src="message.giftImage"
+                              alt=""
+                              loading="lazy"
+                              referrerpolicy="no-referrer"
+                              @error="markGiftImageFailed(message.giftImage)"
+                            >
                             <!-- 正文：超长的先收起（由 measureLongText 量出高度登记），末行渐隐提示还有内容 -->
                             <div
                               class="msg-text"
@@ -4545,6 +4582,22 @@ onMounted(() => {
 .msg-row--gift .msg-bubble {
   color: var(--msg-gift-ink);
   background: color-mix(in srgb, var(--el-color-warning) 14%, transparent);
+}
+
+/* 礼物消息：图片与名称/数量并排，图片小图标化，避免撑高气泡。
+ * 必须 inline-flex（不是 flex）：flex 是块级容器会把气泡拉成通栏 */
+.msg-bubble--gift {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(100%, 420px);
+}
+
+.msg-gift-image {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
 }
 
 /* 成员（xox）消息整卡提亮：房间页的主角是成员发言，与普通用户气泡拉开层级。

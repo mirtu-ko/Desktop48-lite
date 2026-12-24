@@ -140,6 +140,8 @@ export interface RoomAlbumDownloadResult {
 /** createLiveStream 返回：本地 HTTP-FLV 播放地址（对端：main/stream.ts） */
 export interface LiveStreamSession {
   url: string
+  /** B 站会话的本地 HLS 兜底地址（FLV 候选全挂时切换；48 源不返回） */
+  hlsUrl?: string
   liveId: string
   /** B 站会话实际画质 qn（服务端 current_qn，可能低于请求值；48 源不返回） */
   qn?: number
@@ -610,8 +612,8 @@ export interface PocketRawChatMessage {
   attach: string
   /** 业务扩展 JSON 字符串（messageType / user / giftInfo 等都在里面） */
   custom: string
-  /** 正文（文本消息取 attach，自定义消息取扩展文本属性） */
-  text: string
+  /** 正文（文本消息取 attach，自定义消息取扩展文本属性）；缺失与空串语义不同：公告仅在明确空正文时撤销 */
+  text?: string
   fromNick: string
   fromAvatar: string
   from: string
@@ -838,8 +840,8 @@ interface StaticIpcInvokeMap {
   pocketSubmitFanpaiQuestion: InvokeSpec<[input: PocketFanpaiQuestion], PocketFanpaiResult>
   /** 当前账号能否发言 / 能否翻牌；fresh=true 跳过 30s 缓存 */
   pocketGetSpeakPermission: InvokeSpec<[fresh?: boolean, fanpai?: boolean], PocketSpeakPermission>
-  /** 取直播的聊天室 id（需登录，无 token 的详情接口拿不到）；未登录返回空串，过期 reject */
-  pocketGetChatroomId: InvokeSpec<[liveId: string], string>
+  /** 取直播的聊天室 id 与公告（需登录，无 token 的详情接口拿不到）；未登录返回 null，过期 reject */
+  pocketGetLiveRoom: InvokeSpec<[liveId: string], { chatroomId: string, announcement?: string } | null>
   /**
    * 拉直播结束复盘（live/result，需登录）：总观看 / 本场时长 / 礼物流水 / 榜单前三，
    * 原样回传上游 content（字段是字符串数字，宽松解析归渲染层 live-result.ts）；

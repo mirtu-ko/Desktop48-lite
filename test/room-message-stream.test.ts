@@ -25,6 +25,7 @@ function msg(id: string, msgTime: number, text = id): PocketRoomMessageView {
     isMember: false,
     msgTime,
     quote: null,
+    giftImage: '',
     imageUrl: '',
     imageWidth: 0,
     imageHeight: 0,

@@ -15,10 +15,10 @@
  */
 import type { MemberTreeGroupPayload } from '@preload/ipc-contract'
 import EventBus from '@renderer/services/event-bus'
-import { ref } from 'vue'
+import { shallowRef } from 'vue'
 
 /** 成员树（团体 → 队伍 → 成员）：唯一数据源，成员页与回放页读的是同一份 */
-const memberTree = ref<MemberTreeGroupPayload[]>([])
+const memberTree = shallowRef<MemberTreeGroupPayload[]>([])
 
 /**
  * 缓存的是**请求 Promise** 而不是结果数组，两点都是必需的：

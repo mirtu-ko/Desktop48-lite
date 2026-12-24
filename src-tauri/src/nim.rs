@@ -613,11 +613,13 @@ fn describe_properties(body: &[u8]) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     /// `text` / `custom`（与 Electron `PocketRawChatMessage.type` 同值）
+    #[serde(rename = "type")]
     pub kind: String,
     pub uuid: String,
     pub msg_type: i64,
     /// 0 = 文本，非 0 = 自定义扩展（JSON 在 custom）
-    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     pub attach: String,
     pub custom: String,
     pub from_nick: String,
@@ -633,6 +635,7 @@ pub fn normalize_message(body: &[u8]) -> Result<ChatMessage, String> {
     let msg_type = text(properties.get(&2)).parse::<i64>().unwrap_or(-1);
     let is_text = msg_type == 0;
     let attach = text(properties.get(&3));
+    let body_key = if is_text { 3 } else { 13 };
     let time = text(properties.get(&20))
         .parse::<i64>()
         .unwrap_or_else(|_| {
@@ -645,11 +648,7 @@ pub fn normalize_message(body: &[u8]) -> Result<ChatMessage, String> {
         kind: if is_text { "text" } else { "custom" }.to_string(),
         uuid: text(properties.get(&1)),
         msg_type,
-        text: if is_text {
-            attach.clone()
-        } else {
-            text(properties.get(&13))
-        },
+        text: properties.get(&body_key).map(|value| text(Some(value))),
         attach,
         custom: text(properties.get(&4)),
         from_nick: text(properties.get(&7)),
@@ -990,7 +989,7 @@ mod tests {
         let frame = session.read_frame().await.expect("接收消息");
         assert_eq!((frame.service_id, frame.command_id), (13, 7));
         let message = normalize_message(&frame.body).expect("解析消息");
-        assert_eq!(message.text, "上播了");
+        assert_eq!(message.text.as_deref(), Some("上播了"));
         assert!(message.needs_ack);
 
         let ack = encode_properties(&[(1, message.uuid.clone()), (2, "4321".to_string())]);
@@ -1044,9 +1043,21 @@ mod tests {
         ]);
         let message = normalize_message(&body).unwrap();
         assert_eq!(message.kind, "text");
-        assert_eq!(message.text, "你好");
+        assert_eq!(message.text.as_deref(), Some("你好"));
         assert_eq!(message.msg_type, 0);
         assert!(message.needs_ack);
         assert_eq!(message.from, "123");
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(json["type"], "text");
+        assert_eq!(json["text"], "你好");
+    }
+
+    #[test]
+    fn message_omits_missing_text_instead_of_empty_string() {
+        let missing = encode_properties(&[(1, "uuid-3".to_string()), (2, "1".to_string())]);
+        let message = normalize_message(&missing).unwrap();
+        assert_eq!(message.text, None);
+        let json = serde_json::to_value(&message).unwrap();
+        assert!(json.get("text").is_none());
     }
 }

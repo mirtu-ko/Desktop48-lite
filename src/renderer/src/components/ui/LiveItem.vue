@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import type { LiveListItemView } from '@renderer/services/api-types'
 import { StarFilled, UserFilled, VideoCameraFilled } from '@element-plus/icons-vue'
+import CoverImage from '@renderer/components/ui/CoverImage.vue'
 import { formatRelativeDate } from '@renderer/utils/relative-date'
 import Tools from '@renderer/utils/tools'
 import { formatViewNum } from '@renderer/utils/view-num'
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 
 const props = defineProps<{
   item: LiveListItemView
@@ -26,12 +27,6 @@ const dateText = computed(() =>
     : props.item.date,
 )
 
-/** 封面地址：只有加载失败过才追加 version 重试 */
-const coverFailed = ref(false)
-const coverSrc = computed(() =>
-  Tools.retryImageUrl(props.item.cover?.[0] ?? '', coverFailed.value ? Number(props.imageVersion) || 0 : 0),
-)
-
 // 直播类型角标：直播 / 录屏 / 电台
 const liveBadge = computed(() => {
   if (props.item.liveType === 1) {
@@ -46,25 +41,19 @@ const liveBadge = computed(() => {
 <template>
   <div class="live-card lift-card clickable" :class="{ 'live-card--followed': followed }">
     <div class="cover-container">
-      <el-image
-        :key="coverSrc"
+      <CoverImage
         class="cover"
-        :src="coverSrc"
-        fit="cover"
-        lazy
-        @error="coverFailed = true"
+        :src="item.cover?.[0] ?? ''"
+        :alt="item.title || item.userInfo.nickname"
+        :version="imageVersion"
+        loading="lazy"
       >
-        <template #placeholder>
-          <div class="media-ph" />
-        </template>
-        <template #error>
-          <div class="media-ph">
-            <el-icon :size="28">
-              <VideoCameraFilled />
-            </el-icon>
-          </div>
-        </template>
-      </el-image>
+        <div class="media-ph">
+          <el-icon :size="28">
+            <VideoCameraFilled />
+          </el-icon>
+        </div>
+      </CoverImage>
       <span class="live-badge" :class="`live-badge--${liveBadge.type}`">{{ liveBadge.text }}</span>
       <!-- 在线人数：列表接口 onlineUserNum 快照，零额外请求；回放条目无此字段自动不显示 -->
       <span
@@ -164,8 +153,11 @@ const liveBadge = computed(() => {
       position: absolute;
       top: 0;
       left: 0;
+      display: block;
       width: 100%;
       height: 100%;
+      object-fit: cover;
+      background: var(--el-fill-color-light);
       transition: transform 0.3s ease;
     }
   }

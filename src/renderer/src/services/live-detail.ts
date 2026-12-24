@@ -56,6 +56,8 @@ export interface LiveDetailView {
    * 口袋互动消息弹幕的会话锚点；缺失/公演恒 undefined。
    */
   chatroomId?: string
+  /** 直播间公告（仅 user 源，取详情接口返回并去首尾空白） */
+  announcement?: string
   /** 房主 userId（仅 user 源）：禁言/拉黑通知门控比对管理员操作者用 */
   ownerUserId?: string
 }
@@ -102,6 +104,7 @@ function fromUserLive(
     realName: raw.user.userName,
     userAvatar: Tools.sourceUrl(raw.user.userAvatar),
     onlineNum: raw.onlineNum,
+    announcement: typeof raw.announcement === 'string' ? raw.announcement.trim() : undefined,
     liveType: raw.liveType,
     carouselImages: (raw.carousels?.carousels || []).map(url => Tools.sourceUrl(url)),
     carouselTime: normalizeCarouselTime(raw.carousels?.carouselTime),
