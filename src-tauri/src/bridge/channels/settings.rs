@@ -92,6 +92,28 @@ pub(crate) async fn dispatch(
             Ok(Value::String(joined.to_string_lossy().to_string()))
         }
         "getAppVersion" => Ok(Value::String(env!("CARGO_PKG_VERSION").to_string())),
+        // 仅开发模式：复制当前口袋48账号 Token 到剪贴板（生产构建该分支与通道都不注册）
+        #[cfg(debug_assertions)]
+        "devCopyPocketToken" => {
+            let token = ctx.pocket.token().unwrap_or_default();
+            if token.is_empty() {
+                return Ok(json!({ "ok": false, "reason": "当前未登录口袋48账号" }));
+            }
+            let app = ctx.app_handle()?;
+            // 剪贴板不是主线程安全的（Linux 主线程读写会死锁），与图片写剪贴板同走阻塞线程池
+            let written = tokio::task::spawn_blocking(move || {
+                use tauri_plugin_clipboard_manager::ClipboardExt;
+                app.clipboard()
+                    .write_text(token)
+                    .map_err(|err| err.to_string())
+            })
+            .await
+            .unwrap_or_else(|err| Err(err.to_string()));
+            Ok(match written {
+                Ok(()) => json!({ "ok": true }),
+                Err(err) => json!({ "ok": false, "reason": format!("复制 Token 失败: {err}") }),
+            })
+        }
         "createLiveStream" => {
             let rtmp_url: String = arg(args, 0)?;
             let live_id: String = arg(args, 1)?;

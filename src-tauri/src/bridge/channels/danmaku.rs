@@ -3,7 +3,7 @@
 //! 事件经 `pocketDanmakuBatch` 只推给订阅了该聊天室的窗口。
 //! 事件与参数口径与 `src/bridge.ts` 的通道表一致；`mod.rs` 的 `dispatch_from` 只做权限收敛与转调。
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::super::{BridgeContext, arg, emit_to_window_label, to_value};
 
@@ -17,7 +17,7 @@ pub(crate) async fn dispatch(
         // false = 未登录 / 凭据失效 / 参数无效；事件经 pocketDanmakuBatch 推给订阅窗口
         "pocketDanmakuStart" => {
             let chatroom_id: String = arg(args, 0)?;
-            let _live_id: String = arg(args, 1)?;
+            let live_id: String = arg(args, 1)?;
             let subscriber = caller
                 .map(|window| window.label().to_string())
                 .unwrap_or_else(|| "main".to_string());
@@ -41,7 +41,10 @@ pub(crate) async fn dispatch(
             let app = ctx.app_handle().ok();
             let target = subscriber.clone();
             let started = ctx.danmaku.start(
-                &chatroom_id,
+                crate::danmaku::ChatroomSlot {
+                    chatroom_id: &chatroom_id,
+                    live_id: &live_id,
+                },
                 &subscriber,
                 credentials,
                 &profile,
@@ -99,6 +102,28 @@ pub(crate) async fn dispatch(
                 .unwrap_or_else(|| "main".to_string());
             ctx.danmaku.stop(&chatroom_id, &subscriber);
             Ok(Value::Null)
+        }
+
+        // 仅开发模式：设置 → 开发 → 模拟推送。
+        // 会话与订阅窗口由 Rust 跨窗口持有（lite 的直播播放器在独立浮窗里），
+        // 因此列表与注入都走 Rust：注入经既有 pocketDanmakuBatch 事件下发到订阅窗口。
+        #[cfg(debug_assertions)]
+        "devListPocketChatrooms" => to_value(&ctx.danmaku.list_sessions()),
+        #[cfg(debug_assertions)]
+        "devInjectPocketRaw" => {
+            let raw: Value = arg(args, 0)?;
+            if !raw.is_object() {
+                return Ok(json!({ "ok": false, "message": "报文必须是 JSON 对象" }));
+            }
+            let chatroom_id: Option<String> = arg(args, 1).unwrap_or(None);
+            match ctx.danmaku.inject_raw(raw, chatroom_id.as_deref()) {
+                Ok(target) => Ok(json!({
+                    "ok": true,
+                    "chatroomId": target,
+                    "message": format!("已注入到聊天室 {target}"),
+                })),
+                Err(message) => Ok(json!({ "ok": false, "message": message })),
+            }
         }
 
         // 房间相册批量下载：目录只在 Rust 侧弹一次，随后逐张请求并写盘。

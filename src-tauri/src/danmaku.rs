@@ -7,10 +7,11 @@
 //! 档位切换必须经「登出 → 重新登录」，所以登录态变更时应调 `reset` 断开旧会话。
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -27,6 +28,14 @@ pub fn nim_identity(_profile: &str) -> (u32, &'static str) {
     (92012, "com.pocket.snh48.activity")
 }
 
+/// 事件批次里的单条消息：真实推送是云信 `ChatMessage`，开发模拟可注入任意原始 JSON 形状。
+#[derive(Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum DanmakuItem {
+    Message(crate::nim::ChatMessage),
+    Raw(Value),
+}
+
 /// 事件批次（与 `ipc-contract.d.ts` 的 `PocketDanmakuBatch` 同形）。
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -38,7 +47,23 @@ pub struct PocketDanmakuBatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub items: Option<Vec<crate::nim::ChatMessage>>,
+    pub items: Option<Vec<DanmakuItem>>,
+}
+
+/// 开发调试：聊天室会话快照（供设置 → 开发分组的模拟推送选择目标会话）。
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketDanmakuSessionInfo {
+    pub chatroom_id: String,
+    pub live_id: String,
+    pub status: String,
+    pub subscribers: usize,
+}
+
+/// 聊天室会话定位：聊天室 ID + 直播 ID。
+pub struct ChatroomSlot<'a> {
+    pub chatroom_id: &'a str,
+    pub live_id: &'a str,
 }
 
 /// 订阅窗口的投递闭包：多窗口共享连接、各自独立 fan-out。
@@ -53,6 +78,10 @@ struct Session {
     relay: JoinHandle<()>,
     /// 初连失败即置 false，避免后续窗口复用已终结会话
     alive: std::sync::Arc<AtomicBool>,
+    /// 直播 ID（开发调试会话列表展示用）
+    live_id: String,
+    /// 最近一次连接状态（由事件中继维护，开发调试会话列表展示用）
+    status: Arc<Mutex<&'static str>>,
 }
 
 impl Session {
@@ -100,7 +129,7 @@ impl DanmakuSessions {
     /// `Err` = 参数无效，属于调用方的 bug。
     pub fn start<F>(
         &self,
-        chatroom_id: &str,
+        room: ChatroomSlot<'_>,
         subscriber: &str,
         credentials: Option<(String, String)>,
         profile: &str,
@@ -110,7 +139,7 @@ impl DanmakuSessions {
     where
         F: Fn(PocketDanmakuBatch) + Send + Sync + 'static,
     {
-        let room_key = chatroom_id.trim().to_string();
+        let room_key = room.chatroom_id.trim().to_string();
         if room_key.is_empty()
             || room_key.len() > 32
             || !room_key.chars().all(|ch| ch.is_ascii_digit())
@@ -118,6 +147,7 @@ impl DanmakuSessions {
             return Err(format!("无效的聊天室 ID: {room_key}"));
         }
 
+        let live_id = room.live_id.trim().to_string();
         let deliver: std::sync::Arc<Deliver> = std::sync::Arc::new(deliver);
 
         // 已有存活会话则复用并追加 pump；已终结则作废重建。
@@ -163,15 +193,17 @@ impl DanmakuSessions {
 
         let alive = std::sync::Arc::new(AtomicBool::new(true));
         let alive_for_connect = alive.clone();
+        let status = Arc::new(Mutex::new("connecting"));
+        let status_in_relay = status.clone();
         let (batches, _) = tokio::sync::broadcast::channel(128);
         let batches_in_relay = batches.clone();
         let room_for_relay = room_key.clone();
         let relay = tokio::spawn(async move {
             // 弹幕高频到达：150ms 攒一批再下发，避免每条消息一次 IPC / 一次重渲染。
-            let mut pending: Vec<crate::nim::ChatMessage> = Vec::new();
+            let mut pending: Vec<DanmakuItem> = Vec::new();
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(150));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let flush = |pending: &mut Vec<crate::nim::ChatMessage>| {
+            let flush = |pending: &mut Vec<DanmakuItem>| {
                 if pending.is_empty() {
                     return;
                 }
@@ -192,13 +224,16 @@ impl DanmakuSessions {
                         };
                         match event {
                             ChatroomEvent::Message { message } => {
-                                pending.push(message);
+                                pending.push(DanmakuItem::Message(message));
                                 if pending.len() >= 200 {
                                     flush(&mut pending);
                                 }
                             }
                             ChatroomEvent::Connected => {
                                 flush(&mut pending);
+                                *status_in_relay
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = "connected";
                                 let _ = batches_in_relay.send(PocketDanmakuBatch {
                                     chatroom_id: room_for_relay.clone(),
                                     kind: "status",
@@ -209,6 +244,9 @@ impl DanmakuSessions {
                             }
                             ChatroomEvent::Reconnecting { attempt } => {
                                 flush(&mut pending);
+                                *status_in_relay
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = "reconnecting";
                                 let _ = batches_in_relay.send(PocketDanmakuBatch {
                                     chatroom_id: room_for_relay.clone(),
                                     kind: "status",
@@ -219,6 +257,9 @@ impl DanmakuSessions {
                             }
                             ChatroomEvent::Disconnected { message } => {
                                 flush(&mut pending);
+                                *status_in_relay
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = "disconnected";
                                 let _ = batches_in_relay.send(PocketDanmakuBatch {
                                     chatroom_id: room_for_relay.clone(),
                                     kind: "status",
@@ -264,16 +305,22 @@ impl DanmakuSessions {
                 client: client.clone(),
                 relay,
                 alive: alive.clone(),
+                live_id,
+                status: status.clone(),
             };
             session.attach(subscriber, deliver);
             guard.insert(room_key.clone(), session);
         }
 
         // 初连失败不自动重连（断线重连在客户端内部）；渲染层重开浮窗会再起新会话
+        let status_for_connect = status.clone();
         tokio::spawn(async move {
             if let Err(err) = client.connect().await {
                 // 标死，防止后续窗口复用
                 alive_for_connect.store(false, Ordering::Relaxed);
+                *status_for_connect
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = "disconnected";
                 log_line(&format!(
                     "[pocket-danmaku] 聊天室 {room_key} 连接失败: {err}"
                 ));
@@ -364,6 +411,57 @@ impl DanmakuSessions {
     pub fn active_rooms(&self) -> Vec<String> {
         self.lock().keys().cloned().collect()
     }
+
+    /// 开发调试：列出当前在册的聊天室会话（跨窗口，供设置 → 开发分组使用）。
+    pub fn list_sessions(&self) -> Vec<PocketDanmakuSessionInfo> {
+        let guard = self.lock();
+        guard
+            .iter()
+            .map(|(room_key, session)| PocketDanmakuSessionInfo {
+                chatroom_id: room_key.clone(),
+                live_id: session.live_id.clone(),
+                status: session
+                    .status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .to_string(),
+                subscribers: session.pumps.len(),
+            })
+            .collect()
+    }
+
+    /// 开发调试：向指定（或首个在册）会话广播一条伪造原始报文，经既有 `pocketDanmakuBatch`
+    /// 事件通道下发到订阅窗口，走与真实推送相同的归一 + fan-out。返回目标聊天室 ID。
+    pub fn inject_raw(&self, raw: Value, chatroom_id: Option<&str>) -> Result<String, String> {
+        let requested = chatroom_id.map(str::trim).filter(|id| !id.is_empty());
+        let guard = self.lock();
+        let (room_key, session) = match requested {
+            Some(room) => guard
+                .get_key_value(room)
+                .ok_or_else(|| format!("聊天室 {room} 没有在册会话，请先进入该直播间"))?,
+            None => guard
+                .iter()
+                .find(|(_, session)| !session.pumps.is_empty())
+                .ok_or_else(|| {
+                    "当前没有在册的口袋聊天室会话，请先进入带口袋互动消息的直播间".to_string()
+                })?,
+        };
+        if session.pumps.is_empty() {
+            return Err(format!("聊天室 {room_key} 当前没有订阅窗口"));
+        }
+        let batch = PocketDanmakuBatch {
+            chatroom_id: room_key.clone(),
+            kind: "messages",
+            status: None,
+            message: None,
+            items: Some(vec![DanmakuItem::Raw(raw)]),
+        };
+        session
+            .batches
+            .send(batch)
+            .map_err(|_| format!("注入未送达：聊天室 {room_key} 可能已失效"))?;
+        Ok(room_key.clone())
+    }
 }
 
 #[cfg(test)]
@@ -386,7 +484,17 @@ mod tests {
     fn invalid_room_id_is_rejected() {
         let sessions = DanmakuSessions::new();
         let err = sessions
-            .start("abc", "main", None, "pocket48", "dev", |_| {})
+            .start(
+                ChatroomSlot {
+                    chatroom_id: "abc",
+                    live_id: "live-1",
+                },
+                "main",
+                None,
+                "pocket48",
+                "dev",
+                |_| {},
+            )
             .unwrap_err();
         assert!(err.contains("无效的聊天室 ID"));
         assert!(sessions.active_rooms().is_empty());
@@ -396,9 +504,83 @@ mod tests {
     fn missing_credentials_reports_false_without_session() {
         let sessions = DanmakuSessions::new();
         let ok = sessions
-            .start("12345", "main", None, "pocket48", "dev", |_| {})
+            .start(
+                ChatroomSlot {
+                    chatroom_id: "12345",
+                    live_id: "live-1",
+                },
+                "main",
+                None,
+                "pocket48",
+                "dev",
+                |_| {},
+            )
             .unwrap();
         assert!(!ok, "未登录应返回 false 且不建会话");
         assert!(sessions.active_rooms().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dev_debug_lists_and_injects_raw_into_active_session() {
+        let sessions = DanmakuSessions::new();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let client = Arc::new(NimChatroomClient::new(
+            ChatroomOptions {
+                app_key: IM_APP_KEY.to_string(),
+                account: "1".to_string(),
+                token: "t".to_string(),
+                room_id: "12345".to_string(),
+                device_id: "dev".to_string(),
+                sdk_version: 92012,
+                package_name: "com.pocket.snh48.activity".to_string(),
+            },
+            events_tx,
+        ));
+        let (batches, mut rx) = tokio::sync::broadcast::channel(8);
+        let relay = tokio::spawn(async {});
+        {
+            let mut guard = sessions.lock();
+            guard.insert(
+                "12345".to_string(),
+                Session {
+                    pumps: HashMap::from([("live:1".to_string(), tokio::spawn(async {}))]),
+                    batches,
+                    client: client.clone(),
+                    relay,
+                    alive: Arc::new(AtomicBool::new(true)),
+                    live_id: "live-1".to_string(),
+                    status: Arc::new(Mutex::new("connected")),
+                },
+            );
+        }
+
+        let listed = sessions.list_sessions();
+        assert_eq!(
+            listed,
+            vec![PocketDanmakuSessionInfo {
+                chatroom_id: "12345".to_string(),
+                live_id: "live-1".to_string(),
+                status: "connected".to_string(),
+                subscribers: 1,
+            }]
+        );
+
+        let raw = serde_json::json!({
+            "type": "custom",
+            "custom": { "messageType": "CLOSELIVE" },
+        });
+        assert_eq!(sessions.inject_raw(raw.clone(), None).unwrap(), "12345");
+        let batch = rx.try_recv().unwrap();
+        assert_eq!(batch.chatroom_id, "12345");
+        assert_eq!(batch.kind, "messages");
+        let items = serde_json::to_value(batch.items.unwrap()).unwrap();
+        assert_eq!(items, serde_json::json!([raw]));
+
+        let err = sessions
+            .inject_raw(serde_json::json!({}), Some("999"))
+            .unwrap_err();
+        assert!(err.contains("没有在册会话"));
+        assert_eq!(sessions.list_sessions().len(), 1);
+        sessions.reset();
     }
 }

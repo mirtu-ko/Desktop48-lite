@@ -773,6 +773,12 @@ interface StaticIpcInvokeMap {
   allowSleep: InvokeSpec<[id: number], void>
   /** 当前应用版本号（如 "0.1.9"），设置页展示用 */
   getAppVersion: InvokeSpec<[], string>
+  /** 仅开发模式：把当前口袋48账号 Token 复制到剪贴板（生产构建不注册该通道） */
+  devCopyPocketToken: InvokeSpec<[], { ok: boolean, reason?: string }>
+  /** 仅开发模式：列出当前在册口袋聊天室会话（跨窗口，由 Rust 会话表维护） */
+  devListPocketChatrooms: InvokeSpec<[], Array<{ chatroomId: string, liveId: string, status: PocketDanmakuStatus, subscribers: number }>>
+  /** 仅开发模式：向指定（或首个在册）聊天室注入伪造原始报文，经 pocketDanmakuBatch 下发到订阅窗口 */
+  devInjectPocketRaw: InvokeSpec<[raw: Record<string, unknown>, chatroomId?: string], { ok: boolean, message: string, chatroomId?: string }>
   // 自动更新（updaterGetState / updaterCheck / updaterDownload / updaterInstall）已整块移除：
   // 设置页只保留一个跳 GitHub Releases 的静态入口，跳转走通用的 openExternal 通道。
 

@@ -12,7 +12,9 @@ import EventBus from '@renderer/services/event-bus'
 import { installPocketUnread, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
 import { useAppShortcuts } from '@renderer/composables/use-app-shortcuts'
 import { useNativeTitle } from '@renderer/composables/use-native-title'
+import { copyDevPocketToken } from '@renderer/utils/dev-token'
 import { scrollPageToTop } from '@renderer/utils/page-scroll'
+import { useEventListener } from '@vueuse/core'
 import { computed, KeepAlive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -22,6 +24,18 @@ const router = useRouter()
 
 // 浏览器原生 title 在无边框窗口里常不弹，全局改用静止 1 秒后的轻量浮层
 useNativeTitle()
+
+// 开发模式：⌘/Ctrl+Shift+T 复制当前账号 Token（与设置 → 开发的调试按钮共用同一能力）
+if (import.meta.env.DEV) {
+  useEventListener(window, 'keydown', (event) => {
+    if (event.repeat || event.altKey || !event.shiftKey || !(event.metaKey || event.ctrlKey))
+      return
+    if (event.key.toLowerCase() !== 't')
+      return
+    event.preventDefault()
+    void copyDevPocketToken()
+  })
+}
 
 // 房间未读：Rust 60s 轮询检测，本 store 只做镜像；Dock「房间」项据此显示角标
 const { totalUnread } = usePocketUnreadStore()

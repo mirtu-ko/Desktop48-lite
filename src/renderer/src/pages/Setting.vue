@@ -11,7 +11,7 @@ import { useBlockedMembersStore } from '@renderer/stores/member-flags'
 import { refreshPocketAccounts, refreshPocketAuthState } from '@renderer/stores/pocket-auth'
 import { countBucket, trackEvent } from '@renderer/utils/umami'
 import { ElMessage } from 'element-plus'
-import { onMounted, ref } from 'vue'
+import { defineAsyncComponent, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import SettingAbout from '../components/setting/SettingAbout.vue'
 import SettingAccount from '../components/setting/SettingAccount.vue'
@@ -22,13 +22,14 @@ import { usePocketAccount } from '../composables/use-pocket-account'
 import { usePocketCheckIn } from '../composables/use-pocket-checkin'
 
 /**
- * 设置页外壳：左侧分组导航 + 滚动联动，内容按 5 个分组拆成组件。
+ * 设置页外壳：左侧分组导航 + 滚动联动，内容按分组拆成组件。
  *
  * 拆分口径（组件 → 数据来源）：
  * - SettingAccount  账号：use-pocket-account（登录态 / 登录 / 验证）
  * - SettingMedia    播放与文件：use-app-config、stores/float-topmost
  * - SettingContent  内容与可见性：stores/member-flags
  * - SettingApp      应用：版本、网络诊断
+ * - SettingDev      开发：仅开发模式挂载的调试能力统一入口
  * - SettingAbout    关于：data/setting-links 的静态清单
  *
  * 页面只持有「跨分组共享」的东西：分组标题（导航滚动锚点必须由页面自己渲染）、
@@ -136,11 +137,17 @@ onMounted(async () => {
  * 分组定义：id 对应内容区各组件的 `[data-setting-group]`，
  * label 需与组标题文案保持一致（标题由各组件渲染，这里只做导航）。
  */
+const isDev = import.meta.env.DEV
+/** 仅开发模式加载开发分组：生产构建静态分支被剔除，SettingDev 不进入产物 */
+const SettingDev = isDev
+  ? defineAsyncComponent(() => import('../components/setting/SettingDev.vue'))
+  : null
 const settingGroups = [
   { id: 'account', label: '账号' },
   { id: 'media', label: '播放与文件' },
   { id: 'content', label: '内容与可见性' },
   { id: 'app', label: '应用' },
+  ...(isDev ? [{ id: 'dev', label: '开发' }] : []),
   { id: 'about', label: '关于' },
 ]
 
@@ -257,6 +264,7 @@ function scrollToGroup(id: string) {
           @go-members="goMembers"
         />
         <SettingApp />
+        <component :is="SettingDev" v-if="SettingDev" />
         <SettingAbout />
       </div>
     </div>

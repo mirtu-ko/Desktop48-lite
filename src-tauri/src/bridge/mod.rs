@@ -34,6 +34,13 @@ pub const CHANNELS: &[&str] = &[
     "bilibiliImageDataUrl",
     "netDiagnose",
     "getAppInfo",
+    // 仅开发模式：复制当前账号 Token、聊天室模拟推送（生产构建不注册）
+    #[cfg(debug_assertions)]
+    "devCopyPocketToken",
+    #[cfg(debug_assertions)]
+    "devListPocketChatrooms",
+    #[cfg(debug_assertions)]
+    "devInjectPocketRaw",
     // database.json 只读（成员 / 名单 / 配置 / 成员树）
     "hasMembers",
     "getAllMembers",
@@ -761,6 +768,11 @@ impl BridgeContext {
             }
             // 媒体目录选择
             "selectDirectory" => channels::media::dispatch(self, channel, args, caller).await,
+            // 仅开发模式：跨窗口聊天室列表 / 模拟推送（生产构建整段不编译）
+            #[cfg(debug_assertions)]
+            "devListPocketChatrooms" | "devInjectPocketRaw" => {
+                channels::danmaku::dispatch(self, channel, args, caller).await
+            }
             // 口袋直播弹幕
             "pocketDanmakuStart"
             | "pocketDanmakuSend"
@@ -843,6 +855,9 @@ impl BridgeContext {
             | "createBilibiliLiveStream" => {
                 channels::player::dispatch(self, channel, args, caller).await
             }
+            // 仅开发模式：复制当前账号 Token（生产构建整段不编译）
+            #[cfg(debug_assertions)]
+            "devCopyPocketToken" => channels::settings::dispatch(self, channel, args, caller).await,
             // 设置页 / 账号 / 窗口壳
             "pathJoin"
             | "getAppVersion"
@@ -1091,6 +1106,30 @@ mod tests {
         assert_eq!(value["clientProfile"], json!("pocket48"));
         assert_eq!(value["mobileMasked"], json!(""));
         assert!(ctx.dispatch("pocketLogout", &[]).await.is_ok());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dev_channels_are_debug_only_and_main_window_only() {
+        for channel in [
+            "devCopyPocketToken",
+            "devListPocketChatrooms",
+            "devInjectPocketRaw",
+        ] {
+            assert!(CHANNELS.contains(&channel), "开发通道未注册: {channel}");
+            assert!(channel_allowed_for_window("main", channel));
+            assert!(!channel_allowed_for_window("live:63", channel));
+            assert!(!channel_allowed_for_window("playback:63", channel));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn dev_token_copy_reports_logged_out_without_touching_clipboard() {
+        let ctx = context();
+        let result = ctx.dispatch("devCopyPocketToken", &[]).await.unwrap();
+        assert_eq!(result["ok"], json!(false));
+        assert!(result["reason"].as_str().unwrap_or("").contains("未登录"));
     }
 
     #[tokio::test]

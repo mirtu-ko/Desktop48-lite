@@ -161,6 +161,17 @@ pub fn run() {
                 context.device_id(),
                 bridge::CHANNELS.join(", ")
             ));
+            #[cfg(debug_assertions)]
+            {
+                let shortcut = if cfg!(target_os = "macos") {
+                    "⌘⇧T"
+                } else {
+                    "Ctrl+Shift+T"
+                };
+                app_log::log_line(&format!(
+                    "[dev] 复制当前口袋48 Token：设置 → 开发 → 复制调试 Token，或 {shortcut}"
+                ));
+            }
             app.manage(context);
 
             // 先按**已落盘**的未读快照刷一次：未读状态是持久化的（`pocket48-unread/<accountId>.json`），
