@@ -8,6 +8,7 @@ import { DEFAULT_POCKET_CLIENT_PROFILE } from '@common/pocket-client-profile'
 import {
   loginByPassword,
   loginByPastedToken,
+  loginBySigua,
   loginBySmsCode,
   logoutPocket,
   notifyLoginSuccess,
@@ -30,7 +31,7 @@ import { computed, getCurrentInstance, onBeforeUnmount, onScopeDispose, reactive
 
 /**
  * 口袋48账号卡：登录态展示、已保存多账号切换 / 游客 / 移除、大号小号切换、
- * 登录弹窗（短信 / Token 两条链路）、退出、登录有效性校验、签到触发。
+ * 登录弹窗（短信 / 密码 / 丝瓜 / Token 四条链路）、退出、登录有效性校验、签到触发。
  *
  * 登录与凭证存储在主进程（stores/pocket-auth.ts 接线）；这里只管表单与流程编排。
  * 签到按钮的防连点与文案在 use-pocket-checkin.ts。
@@ -246,7 +247,7 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
   // ===== 登录弹窗 =====
 
   const loginDialogVisible = ref(false)
-  const loginTab = ref<'sms' | 'password' | 'token'>('sms')
+  const loginTab = ref<'sms' | 'password' | 'sigua' | 'token'>('sms')
 
   /** 登录身份固定单档口袋48，不提供切换 UI */
   const LOGIN_PROFILE = DEFAULT_POCKET_CLIENT_PROFILE
@@ -275,6 +276,10 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
   const passwordForm = reactive({
     mobile: '',
     password: '',
+    loggingIn: false,
+  })
+  /** 丝瓜账号登录：没有表单，点按钮打开官方 OAuth 窗口 */
+  const siguaForm = reactive({
     loggingIn: false,
   })
   /** token 粘贴登录表单状态 */
@@ -311,7 +316,7 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
   function openLoginDialog() {
     smsForm.code = ''
     smsForm.captcha = null
-    // 重开一律回到短信页：@opened 只自动聚焦短信页手机号，停在密码/Token 页聚焦会落空
+    // 重开一律回到短信页：@opened 只自动聚焦短信页手机号，停在密码/丝瓜/Token 页聚焦会落空
     loginTab.value = 'sms'
     tokenForm.token = ''
     passwordForm.password = ''
@@ -467,6 +472,32 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
     }
   }
 
+  async function submitSiguaLogin() {
+    if (siguaForm.loggingIn)
+      return
+    siguaForm.loggingIn = true
+    debugLog('pocket-auth', '打开丝瓜账号登录窗口')
+    try {
+      const state = await loginBySigua()
+      trackEvent('pocket:login', { method: 'sigua', profile: LOGIN_PROFILE, result: 'ok' })
+      await afterLogin(state)
+    }
+    catch (error) {
+      const message = pocketAuthErrorMessage(error)
+      // 用户主动关窗是取消，不是故障：用 info 提示，也不计入登录失败率
+      if (message.includes('已取消')) {
+        ElMessage.info(message)
+        return
+      }
+      trackEvent('pocket:login', { method: 'sigua', profile: LOGIN_PROFILE, result: 'fail' })
+      debugLog('pocket-auth', '丝瓜账号登录失败：', error)
+      ElMessage.error(message)
+    }
+    finally {
+      siguaForm.loggingIn = false
+    }
+  }
+
   async function submitTokenLogin() {
     if (tokenForm.loggingIn)
       return
@@ -595,6 +626,7 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
     smsForm,
     passwordForm,
     tokenForm,
+    siguaForm,
     smsSendable,
     smsLoginable,
     passwordLoginable,
@@ -604,6 +636,7 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
     sendCode,
     submitSmsLogin,
     submitPasswordLogin,
+    submitSiguaLogin,
     submitTokenLogin,
     confirmLogout,
     // 验证

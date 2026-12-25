@@ -53,6 +53,10 @@ fn after_active_account_changed(
         || previous.state.saved_at != next.saved_at
         || previous.state.logged_in != next.logged_in;
     if changed {
+        // 账号切换 / 登出后关掉旧身份的网页分享窗，避免页面里残留上一个账号的 token
+        if let Ok(app) = ctx.app_handle() {
+            crate::share_window::close_share_window(&app);
+        }
         // 同一条目内大/小号原地切换（userId 变、accountId 不变）沿用同一未读文件会把旧身份水位带过去，
         // 必须清未读但保留频道缓存；同账号重登（userId 不变）则保留未读。
         let identity_changed =
@@ -143,6 +147,15 @@ pub(crate) async fn dispatch(
             ctx.refresh_unread_after_login();
             to_value(&next)
         }
+        "pocketLoginBySigua" => {
+            let app = ctx.app_handle()?;
+            let code = crate::sigua_login::login(&app).await?;
+            let previous = capture_auth(ctx);
+            let state = ctx.pocket.login_by_sigua_code(&code, None).await?;
+            let next = after_active_account_changed(ctx, previous, state);
+            ctx.refresh_unread_after_login();
+            to_value(&next)
+        }
         "pocketLoginByToken" => {
             let token: String = arg(args, 0)?;
             let mobile: Option<String> = arg(args, 1)?;
@@ -152,6 +165,25 @@ pub(crate) async fn dispatch(
             let next = after_active_account_changed(ctx, previous, state);
             ctx.refresh_unread_after_login();
             to_value(&next)
+        }
+        // 网页分享：受信任口袋 H5 走应用内 dsbridge 分享窗，其他外链交系统浏览器
+        "openShareWeb" => {
+            let url: String = arg(args, 0)?;
+            let url = url.trim();
+            if crate::share_window::is_pocket_share_web_url(url) {
+                let app = ctx.app_handle()?;
+                let auth = ctx.pocket.auth_state();
+                let token = ctx.pocket.token().unwrap_or_default();
+                let payload = crate::share_window::build_pocket_share_bridge_payload(
+                    &auth,
+                    &token,
+                    &ctx.device_id,
+                );
+                crate::share_window::open_share_web(&app, url, &payload)?;
+            } else if crate::share_window::is_http_web_url(url) {
+                crate::share_window::open_in_browser(url);
+            }
+            Ok(Value::Null)
         }
         // 主号 / 小号：列表读 user/info/reload 的 bigSmallInfo，切换由服务端换发 token。
         "pocketGetLinkedAccounts" => to_value(&ctx.pocket.linked_accounts().await?),

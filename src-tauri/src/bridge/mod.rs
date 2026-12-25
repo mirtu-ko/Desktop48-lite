@@ -57,6 +57,7 @@ pub const CHANNELS: &[&str] = &[
     // 系统集成：打开本地路径 / 外链 / 图片剪贴板 / 保存图片 / B 站房间信息
     "openPath",
     "openExternal",
+    "openShareWeb",
     "copyImageToClipboard",
     "saveImageFile",
     // 下载 / 录制任务（内置 HLS / RTMP；事件走 downloadTask* / recordTask* 广播）
@@ -97,6 +98,7 @@ pub const CHANNELS: &[&str] = &[
     "pocketSendSms",
     "pocketLoginByCode",
     "pocketLoginByPassword",
+    "pocketLoginBySigua",
     "pocketLoginByToken",
     "pocketGetAuthState",
     "pocketListAccounts",
@@ -451,6 +453,9 @@ impl BridgeContext {
 
     /// 账号凭证失效（可能发生在任意请求里）：当前未读挂载卸下、长连接重置并广播账号列表。
     pub fn handle_auth_expired(&self) {
+        if let Some(app) = self.app.get() {
+            crate::share_window::close_share_window(app);
+        }
         self.room_cache.clear_account_cache();
         self.room_qchat.reset();
         self.danmaku.reset();
@@ -846,8 +851,10 @@ impl BridgeContext {
             | "preventSleep"
             | "allowSleep"
             | "pocketSendSms"
+            | "openShareWeb"
             | "pocketLoginByCode"
             | "pocketLoginByPassword"
+            | "pocketLoginBySigua"
             | "pocketLoginByToken"
             | "pocketGetAuthState"
             | "pocketListAccounts"
@@ -1116,6 +1123,7 @@ mod tests {
             "allowSleep",
             "openPath",
             "openExternal",
+            "openShareWeb",
             "copyImageToClipboard",
             "saveImageFile",
             "bilibiliRoomInfos",
@@ -1142,6 +1150,7 @@ mod tests {
             "pocketGetRoomServerIcons",
             "pocketLoginByCode",
             "pocketLoginByPassword",
+            "pocketLoginBySigua",
             "pocketLoginByToken",
             "pocketLogout",
             "pocketVerifyLogin",
@@ -1218,7 +1227,9 @@ mod tests {
             "pocketSendSms",
             "pocketLoginByCode",
             "pocketLoginByPassword",
+            "pocketLoginBySigua",
             "pocketLoginByToken",
+            "openShareWeb",
             "pocketListAccounts",
             "pocketSwitchAccount",
             "pocketSwitchToGuest",

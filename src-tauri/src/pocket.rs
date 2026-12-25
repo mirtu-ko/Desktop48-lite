@@ -1391,6 +1391,35 @@ impl PocketAccount {
         self.finalize_login(mobile, &token, "86", profile).await
     }
 
+    /// 丝瓜账号登录：code 由 OAuth 登录窗（`sigua_login`）捕获。
+    ///
+    /// 官方 App 用同一个 `app_login` 端点，`loginType=SG`，code 放在 `loginSG.sgCode`；
+    /// 丝瓜账号本身没有手机号，落盘时 mobile 留空、area 仍记 `86`。
+    pub async fn login_by_sigua_code(
+        &self,
+        code: &str,
+        profile: Option<String>,
+    ) -> Result<PocketAuthState, String> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Err("丝瓜授权 code 为空，请重试".to_string());
+        }
+        let profile = identity::resolve_client_profile(profile.as_deref());
+        let body = sigua_login_body(code);
+        let envelope = self.post(SMS_LOGIN_URL, &body, None, profile, &[]).await?;
+        let token = envelope
+            .content
+            .as_ref()
+            .and_then(|content| content.get("token"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !envelope.is_ok() || token.is_empty() {
+            return Err(envelope.message_or("丝瓜账号登录失败"));
+        }
+        self.finalize_login("", &token, "86", profile).await
+    }
+
     pub async fn send_sms(
         &self,
         mobile: &str,
@@ -2502,6 +2531,16 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 丝瓜账号登录请求体：与官方 App 的 SG / loginSG.sgCode 口径一致。
+fn sigua_login_body(code: &str) -> Value {
+    json!({
+        "loginType": "SG",
+        "loginSG": { "sgCode": code },
+        "intelligenceToken": "",
+        "deviceToken": "",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2875,6 +2914,32 @@ mod tests {
         assert_eq!(loose_number_text(&json!(null)), "");
         assert_eq!(loose_number_text(&json!({})), "");
         assert_eq!(loose_number_text(&json!([])), "");
+    }
+
+    #[test]
+    fn sigua_login_body_uses_sg_flow() {
+        assert_eq!(
+            sigua_login_body("oauth-code-123"),
+            json!({
+                "loginType": "SG",
+                "loginSG": { "sgCode": "oauth-code-123" },
+                "intelligenceToken": "",
+                "deviceToken": "",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn sigua_login_rejects_empty_code_without_network() {
+        let dir = temp_dir("sigua-empty");
+        let pocket = account(&dir, Box::new(MemoryVault::default()));
+        let err = match pocket.login_by_sigua_code("   ", None).await {
+            Ok(_) => panic!("空 code 应被本地拦截"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "丝瓜授权 code 为空，请重试");
+        assert!(!pocket.auth_state().logged_in);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

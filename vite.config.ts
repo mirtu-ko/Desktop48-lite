@@ -45,7 +45,20 @@ export default defineConfig({
       ],
     },
     watch: {
-      ignored: ['**/src-tauri/**'],
+      // 只监听前端源码：Rust 构建产物（target / apps / src-tauri）和打包产物
+      // 动辄上万个文件，交给 chokidar 全量 crawl 会让 dev server 启动后的头几秒
+      // 卡在文件监听上，首屏模块请求排队到 8~10 秒才返回。
+      ignored: [
+        '**/src-tauri/**',
+        '**/target/**',
+        '**/apps/**',
+        '**/dist/**',
+        '**/.tools/**',
+        '**/.workbuddy/**',
+        '**/.github/**',
+        '**/docs/**',
+        '**/test/**',
+      ],
     },
   },
 })

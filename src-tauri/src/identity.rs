@@ -140,6 +140,11 @@ fn app_info_json_for(device_id: &str) -> String {
     .to_string()
 }
 
+/// appInfo 的对象形态（网页分享 dsbridge 的 snhAppInfo 载荷使用）。
+pub fn app_info_value(device_id: &str) -> serde_json::Value {
+    serde_json::from_str(&app_info_json_for(device_id)).unwrap_or_else(|_| serde_json::json!({}))
+}
+
 /// `pa` 的 MD5 密钥，对应 APK 里 `klbrsk` 响应头下发的 `postKey`。
 ///
 /// 旧版 wasm 把它存成 `-ejrw9u345h32u@#&%^#G`：首字符 `-` 只用于去掉 UUID

@@ -37,6 +37,8 @@ pub mod room_album;
 pub mod room_qchat;
 pub mod room_send;
 pub mod rtmp;
+pub mod share_window;
+pub mod sigua_login;
 pub mod tasks;
 #[cfg(test)]
 pub(crate) mod test_temp;
@@ -320,6 +322,7 @@ pub fn run() {
             context.danmaku().cleanup();
             context.room_qchat().cleanup();
             context.bilibili_danmaku().cleanup();
+            crate::share_window::close_share_window(handle);
             // 名单类写入是 300ms 防抖的：退出前必须补最后一笔。
             if let Err(err) = context.db().with(|db| db.flush()) {
                 eprintln!("[database] 退出前落盘失败: {err}");

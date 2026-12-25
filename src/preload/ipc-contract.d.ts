@@ -727,6 +727,8 @@ interface StaticIpcInvokeMap {
   getConfig: InvokeSpec<[key: ConfigKey], string>
   setConfig: InvokeSpec<[key: ConfigKey, value: string], void>
   openPath: InvokeSpec<[filePath: string], void>
+  /** 打开网页分享：h5.48.cn 走带 dsbridge 注入的应用内分享窗（带当前账号 token），其他外链交系统浏览器 */
+  openShareWeb: InvokeSpec<[url: string], void>
   selectDirectory: InvokeSpec<[], string | null>
   pathJoin: InvokeSpec<[...paths: string[]], string>
   /** PNG data URL 写入系统剪贴板（对端：main/ipc/register-system-ipc.ts） */
@@ -782,6 +784,8 @@ interface StaticIpcInvokeMap {
   pocketLoginByCode: InvokeSpec<[mobile: string, code: string, area?: string, clientProfile?: PocketClientProfileId], PocketAuthState>
   /** 密码登录（仅大陆 11 位手机号）：主进程按官方 AES 加密后提交；失败以 reject 报错 */
   pocketLoginByPassword: InvokeSpec<[mobile: string, password: string], PocketAuthState>
+  /** 丝瓜账号登录：打开官方 OAuth 窗口拿 code，再换口袋 token；用户关闭窗口会 reject */
+  pocketLoginBySigua: InvokeSpec<[], PocketAuthState>
   /** 粘贴 token 登录：主进程校验有效后落盘；无效以 reject 报错 */
   pocketLoginByToken: InvokeSpec<[token: string, mobile?: string, clientProfile?: PocketClientProfileId], PocketAuthState>
   /** 当前登录态（读本地凭证，不做网络校验） */

@@ -2052,11 +2052,13 @@ function openMessageMenu(event: MouseEvent, message: PocketRoomMessageView) {
   openMenu(event, { kind: 'message', message })
 }
 
-/** 网页分享卡：交给系统浏览器打开（window.open 由 mainAPI 拦截转交 openExternal） */
+/** 网页分享卡：h5.48.cn 由 Rust 开带 dsbridge 注入的应用内分享窗，其他外链交系统浏览器 */
 function openSharedWeb(message: PocketRoomMessageView) {
   if (!message.shareUrl)
     return
-  window.open(message.shareUrl, '_blank', 'noopener')
+  void window.mainAPI.openShareWeb(message.shareUrl).catch((error: unknown) => {
+    ElMessage.error(error instanceof Error ? error.message : '打开网页失败')
+  })
 }
 
 // ===== 左列房间条目的右键菜单 =====
