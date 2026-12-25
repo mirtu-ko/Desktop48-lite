@@ -121,6 +121,12 @@ pub fn wire_maximize_events(window: tauri::WebviewWindow) {
                 window_geometry::refit_main_window(&window);
             }
         }
+        // 窗口销毁后渲染层无法再发 leave：按窗口 label 退掉它遗留的房间 QChat 订阅
+        tauri::WindowEvent::Destroyed => {
+            if let Some(state) = handle.try_state::<BridgeContext>() {
+                state.room_qchat().leave_window(&label);
+            }
+        }
         _ => {}
     });
 }
@@ -262,6 +268,8 @@ pub fn run() {
                 // 钥匙串早已在 `BridgeContext::new` 里读完：用户此刻已经点过「同意 / 拒绝」，
                 // 现在才让窗口上屏，第一屏就是定好尺寸、定好位置的应用本身。
                 // （tauri.conf.json 里 `visible: false` 建窗就是为这一步）
+                // 显式再刷一次 WebView 底色，和 index.html 启动壳同色：WebView 首帧尚未绘制时也不闪白。
+                let _ = window.set_background_color(Some(tauri::window::Color(244, 241, 251, 255)));
                 if let Err(err) = window.show() {
                     app_log::log_line(&format!("[boot] 主窗显示失败: {err}"));
                 }

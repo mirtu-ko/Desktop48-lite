@@ -339,6 +339,12 @@ impl BridgeContext {
         );
         // 未读按账号分文件：启动时挂载当前激活账号（旧版单文件会在这里迁入）。
         let active_account = pocket.active_account_id();
+        let pocket = Arc::new(pocket);
+        let room_qchat = crate::room_qchat::RoomQChatSessions::new();
+        {
+            let pocket = pocket.clone();
+            room_qchat.set_auth_expired_handler(Arc::new(move || pocket.expire()));
+        }
         let unread = crate::unread::UnreadStore::load(data_dir);
         unread.set_active_account(
             (!active_account.is_empty()).then_some(active_account),
@@ -359,7 +365,7 @@ impl BridgeContext {
             db: Arc::new(crate::db_slot::DatabaseSlot::empty()),
             media,
             sleep: SleepBlocker::new(),
-            pocket: Arc::new(pocket),
+            pocket,
             bilibili: bilibili::BilibiliRoomCache::new(),
             // B 站出口单独一份策略：它的 CDN 跳转不在 48 系白名单里（见 `net::new_bilibili_client`）
             bilibili_http: net::new_bilibili_client()?,
@@ -367,7 +373,7 @@ impl BridgeContext {
             floats: crate::float_window::FloatWindows::new(),
             danmaku: crate::danmaku::DanmakuSessions::new(),
             room_cache: crate::room::RoomCache::load(data_dir),
-            room_qchat: crate::room_qchat::RoomQChatSessions::new(),
+            room_qchat,
             unread,
             danmaku_sessions: crate::bilibili_danmaku::DanmakuSessions::new(),
             // 下载任务的 HLS 请求与服务端请求共用同一道出口闸门

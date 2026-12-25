@@ -3,8 +3,11 @@ import {
   isPlaceholderText,
   liveShareTitle,
   normalizePocketRoomMessage,
+  normalizePocketRoomPreview,
+  normalizePocketRoomQChatMessage,
   pocketRoomCopyTargets,
   resolvePocketRoomQuoteTone,
+  webShareTitle,
   type PocketRoomMessageView,
 } from '@renderer/utils/pocket-room-message'
 
@@ -46,6 +49,9 @@ function view(overrides: Partial<PocketRoomMessageView>): PocketRoomMessageView 
     liveStartTime: 0,
     liveCover: '',
     liveIsPlayback: false,
+    shareCover: '',
+    shareDesc: '',
+    shareUrl: '',
     ...overrides,
   }
 }
@@ -225,6 +231,53 @@ describe('normalizePocketRoomMessage', () => {
     expect(normalizePocketRoomMessage(raw)!.liveIsPlayback).toBe(true)
   })
 
+  it('SHARE_WEB 展示 [分享] 标题并提取封面/摘要/http(s) 链接（真实年度报告报文）', () => {
+    const raw = {
+      msgType: 'SHARE_WEB',
+      bodys: JSON.stringify({
+        messageType: 'SHARE_WEB',
+        shareInfo: {
+          shareTitle: '杨心渝的年度星光报告',
+          shareDesc: '营业劳模',
+          sharePic: '/backstage/2026/1215/e9el0wz3zlf37r56r7yuzo7.png',
+          jumpType: 'APP_WEB',
+          jumpPath: 'https://h5.48.cn/2026apppage/christmas/report_star.html?starId=103679171',
+        },
+      }),
+      extInfo: '{}',
+    }
+    const message = normalizePocketRoomMessage(raw)!
+    expect(message.kind).toBe('share')
+    expect(message.text).toBe('[分享] 杨心渝的年度星光报告')
+    expect(webShareTitle(message.text)).toBe('杨心渝的年度星光报告')
+    expect(message.shareCover).toBe('https://source.48.cn/backstage/2026/1215/e9el0wz3zlf37r56r7yuzo7.png')
+    expect(message.shareDesc).toBe('营业劳模')
+    expect(message.shareUrl).toBe('https://h5.48.cn/2026apppage/christmas/report_star.html?starId=103679171')
+    expect(normalizePocketRoomPreview(raw.bodys)).toBe('[分享] 杨心渝的年度星光报告')
+  })
+
+  it('SHARE_WEB 缺字段降级只读：无标题兜底 [分享]，非 http(s) 链接不落入 shareUrl', () => {
+    const bare = normalizePocketRoomMessage({
+      msgType: 'SHARE_WEB',
+      bodys: JSON.stringify({ messageType: 'SHARE_WEB', shareInfo: {} }),
+      extInfo: '{}',
+    })!
+    expect(bare.kind).toBe('share')
+    expect(bare.text).toBe('[分享]')
+    expect(bare.shareCover).toBe('')
+    expect(bare.shareDesc).toBe('')
+    expect(bare.shareUrl).toBe('')
+
+    for (const unsafeUrl of ['file:///etc/passwd', 'javascript:alert(1)', 'data:text/html,<h1>x</h1>']) {
+      const unsafe = normalizePocketRoomMessage({
+        msgType: 'SHARE_WEB',
+        bodys: JSON.stringify({ shareInfo: { shareTitle: '不安全', jumpPath: unsafeUrl } }),
+        extInfo: '{}',
+      })!
+      expect(unsafe.shareUrl).toBe('')
+    }
+  })
+
   it('礼物图片取自 giftInfo.picPath（相对路径补 source.48.cn），兼容 giftPic / 嵌套 gift 与完整 URL', () => {
     const make = (bodys: Record<string, unknown>) => ({
       msgType: 'GIFT_TEXT',
@@ -279,6 +332,7 @@ describe('normalizePocketRoomMessage', () => {
 describe('占位文案与复制目标', () => {
   it('占位文案与空串都算「没有正文」', () => {
     expect(isPlaceholderText('[图片消息]')).toBe(true)
+    expect(isPlaceholderText('[分享]')).toBe(true)
     expect(isPlaceholderText('')).toBe(true)
     expect(isPlaceholderText('真的说的话')).toBe(false)
   })
@@ -300,6 +354,24 @@ describe('占位文案与复制目标', () => {
     expect(pocketRoomCopyTargets(view({ kind: 'live', text: '[直播分享] 开播了' }))).toEqual([])
   })
 
+  it('网页分享卡：可复制目标链接，标题只是归一层拼的展示文案不进清单', () => {
+    const message = normalizePocketRoomMessage({
+      msgType: 'SHARE_WEB',
+      bodys: JSON.stringify({ shareInfo: { shareTitle: '年度报告', jumpPath: 'https://h5.48.cn/report' } }),
+      extInfo: '{}',
+    })!
+    expect(message.kind).toBe('share')
+    expect(pocketRoomCopyTargets(message)).toEqual([{ key: 'link', text: 'https://h5.48.cn/report' }])
+
+    // 缺链接的只读分享卡没有可复制内容
+    const bare = normalizePocketRoomMessage({
+      msgType: 'SHARE_WEB',
+      bodys: JSON.stringify({ shareInfo: { shareTitle: '没有链接' } }),
+      extInfo: '{}',
+    })!
+    expect(pocketRoomCopyTargets(bare)).toEqual([])
+  })
+
   it('正文在前、媒体直链在后', () => {
     expect(
       pocketRoomCopyTargets(view({ kind: 'reply', text: '是的', imageUrl: 'https://s/a.jpg', audioUrl: 'https://v/a.mp4' })),
@@ -315,6 +387,45 @@ describe('liveShareTitle', () => {
   it('剥掉归一层加的前缀并去空白', () => {
     expect(liveShareTitle('[直播分享]   今晚八点开播 ')).toBe('今晚八点开播')
     expect(liveShareTitle('没有前缀')).toBe('没有前缀')
+  })
+})
+
+describe('webShareTitle', () => {
+  it('剥掉 [分享] 前缀并去空白；无标题返回空串', () => {
+    expect(webShareTitle('[分享]   年度报告 ')).toBe('年度报告')
+    expect(webShareTitle('[分享]')).toBe('')
+    expect(webShareTitle('没有前缀')).toBe('没有前缀')
+  })
+})
+
+describe('pocket-room-message / QChat 网页分享', () => {
+  it('线路类型 100 = 自定义消息：SHARE_WEB 走同一套分享卡归一', () => {
+    const message = normalizePocketRoomQChatMessage({
+      serverId: 's1',
+      channelId: 'c1',
+      fromAccount: '103679171',
+      fromClientType: 0,
+      fromNick: '小粒lll',
+      time: 1795351274,
+      type: 100,
+      body: '',
+      attachment: JSON.stringify({
+        messageType: 'SHARE_WEB',
+        shareInfo: {
+          shareTitle: '杨心渝的年度星光报告',
+          shareDesc: '营业劳模',
+          sharePic: '/backstage/2026/1215/e9el0wz3zlf37r56r7yuzo7.png',
+          jumpPath: 'https://h5.48.cn/2026apppage/christmas/report_star.html?starId=103679171',
+        },
+      }),
+      ext: '{}',
+      msgIdClient: 'a1b2c3',
+      msgIdServer: '7505138435',
+    })!
+    expect(message.kind).toBe('share')
+    expect(message.text).toBe('[分享] 杨心渝的年度星光报告')
+    expect(message.shareUrl).toContain('report_star.html')
+    expect(message.msgTime).toBe(1795351274000)
   })
 })
 

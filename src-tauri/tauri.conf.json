@@ -20,6 +20,7 @@
         "resizable": true,
         "fullscreen": false,
         "theme": "Light",
+        "backgroundColor": "#f4f1fb",
         "visible": false,
         "decorations": true,
         "titleBarStyle": "Overlay",

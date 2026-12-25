@@ -13,10 +13,11 @@
 import type { MessageFontSize } from '@common/app-config'
 import type { PocketRoom } from '@renderer/composables/use-pocket-rooms'
 import type { PocketRoomCopyKey, PocketRoomMessageKind, PocketRoomMessageView, PocketRoomQuoteTone } from '@renderer/utils/pocket-room-message'
+import type { MessageImageMeta } from '@renderer/utils/room-message-layout'
 import type { InputInstance } from 'element-plus'
 import type { Component, ComponentPublicInstance } from 'vue'
 import { MESSAGE_FONT_TIERS } from '@common/app-config'
-import { ArrowRight, Calendar, ChatDotRound, Check, Close, Delete, DocumentCopy, Lock, Microphone, Picture, Refresh, StarFilled, VideoCamera } from '@element-plus/icons-vue'
+import { ArrowRight, Calendar, ChatDotRound, Check, Close, Delete, DocumentCopy, Link, Lock, Microphone, Picture, Refresh, StarFilled, VideoCamera } from '@element-plus/icons-vue'
 import LiveGiftPanel from '@renderer/components/player/LiveGiftPanel.vue'
 import RoomAlbum from '@renderer/components/rooms/RoomAlbum.vue'
 import RoomDateDialog from '@renderer/components/rooms/RoomDateDialog.vue'
@@ -24,12 +25,12 @@ import RoomEssenceDialog from '@renderer/components/rooms/RoomEssenceDialog.vue'
 import FanpaiComposer from '@renderer/components/rooms/FanpaiComposer.vue'
 import RoomChannelCard from '@renderer/components/rooms/RoomChannelCard.vue'
 import RoomMessageMenu from '@renderer/components/rooms/RoomMessageMenu.vue'
+import RoomListItem from '@renderer/components/rooms/RoomListItem.vue'
+import RoomMessageRow from '@renderer/components/rooms/RoomMessageRow.vue'
 import RoomProfileCard from '@renderer/components/rooms/RoomProfileCard.vue'
 
 import RoomsSectionSwitch from '@renderer/components/rooms/RoomsSectionSwitch.vue'
-import RoomVoiceBar from '@renderer/components/rooms/RoomVoiceBar.vue'
 import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
-import PreviewImage from '@renderer/components/ui/PreviewImage.vue'
 import { hasUnreadPocketMessages, refreshUnreadPocketMessages } from '@renderer/composables/use-pocket-messages'
 import { usePocketRooms } from '@renderer/composables/use-pocket-rooms'
 import { useUnreadSeenGuard } from '@renderer/composables/use-unread-seen'
@@ -46,12 +47,12 @@ import { copyText } from '@renderer/utils/clipboard'
 import { debugLog } from '@renderer/utils/debug'
 import { startPerfSampler } from '@renderer/utils/perf-sampler'
 import { pocketAvatarUrl } from '@renderer/utils/pocket-avatar'
-import { isPlaceholderText, liveShareTitle, pocketRoomCopyTargets, resolvePocketRoomQuoteTone } from '@renderer/utils/pocket-room-message'
+import { pocketRoomCopyTargets, resolvePocketRoomQuoteTone } from '@renderer/utils/pocket-room-message'
 import { arrivalIdsAfter } from '@renderer/utils/room-arrivals'
 import { resolveDateChannel, resolveRoomArchiveStart } from '@renderer/utils/room-date-jump'
 import { shouldTrackRoomEnter } from '@renderer/utils/room-enter-tracker'
-import { computeMessageDividers, EMPTY_IMAGE_LIST_STATE, formatClockTime, formatShortTime, syncMessageImageList } from '@renderer/utils/room-message-layout'
-import { unreadShownText, unreadBadgeText as unreadText } from '@renderer/utils/room-unread'
+import { computeMessageDividers, EMPTY_IMAGE_LIST_STATE, syncMessageImageList } from '@renderer/utils/room-message-layout'
+import { unreadBadgeLabel, unreadBadgeText as unreadText, unreadShownText } from '@renderer/utils/room-unread'
 import Tools from '@renderer/utils/tools'
 import { trackEvent } from '@renderer/utils/umami'
 import { useDebounceFn, useDocumentVisibility, useEventListener, useIntersectionObserver, useResizeObserver } from '@vueuse/core'
@@ -211,10 +212,30 @@ function onToggleRoomPin(userId: number, from: 'menu' | 'header') {
   const starName = rooms.value.find(room => room.userId === userId)?.nickname || ''
   trackEvent('room:pin', { action, from, starName })
 }
-const displayRooms = computed(() => rooms.value.map(room => ({
-  ...room,
-  pinned: isRoomPinned(room.userId),
-})))
+const displayRooms = computed(() => rooms.value.map((room) => {
+  // preview / previewTime 不能在这里读值：选中房间收到新消息时 mergeMessages 会原地写 preview，
+  // 一旦本 computed 读了它们，每来一条消息整列 displayRooms 都会失效、所有左列条目全部重渲染。
+  // 留成 getter：RoomListItem 在自己的渲染 effect 里读 room.preview，只更新真正变了的那个条目；
+  // 其余字段逐个显式列出（不能 `...room`，展开同样会读一遍 preview）。
+  return {
+    userId: room.userId,
+    nickname: room.nickname,
+    avatar: room.avatar,
+    teamName: room.teamName,
+    teamColor: room.teamColor,
+    serverId: room.serverId,
+    channelId: room.channelId,
+    live: room.live,
+    followSource: room.followSource,
+    temporary: room.temporary,
+    get preview() { return room.preview },
+    get previewTime() { return room.previewTime },
+    pinned: isRoomPinned(room.userId),
+    unreadText: roomUnreadText(room.userId),
+    hint: roomItemHint(room),
+    closed: isRoomClosedOf(room.userId),
+  }
+}))
 /** 头部置顶按钮的当前态：入口与左列标记共用同一份名单 */
 const selectedRoomPinned = computed(() => !!selectedRoom.value && isRoomPinned(selectedRoom.value.userId))
 
@@ -315,7 +336,7 @@ const essenceBarTitle = computed(() => {
 
 /** 左列房间未读角标文案：v-if 与插值共用同一出口，计数语义与封顶规则见 utils/room-unread */
 function roomUnreadText(userId: number): string {
-  return unreadText(unreadCountOf(userId))
+  return unreadBadgeLabel(unreadCountOf(userId))
 }
 
 /** 是否在口袋账号侧有关注（pocket / both 都算；本地独有的不算） */
@@ -1400,10 +1421,6 @@ const quoteToneByMessageId = computed(() => {
   return tones
 })
 
-function quoteToneOf(message: PocketRoomMessageView): PocketRoomQuoteTone {
-  return quoteToneByMessageId.value.get(message.id) ?? 'fan'
-}
-
 // ===== 长文折叠：成员小作文超过 10 行先收起来 =====
 /** 折叠行数：注入 CSS 变量 --collapse-lines，由 .msg-text.is-clamped 按行高换算成 max-height */
 const COLLAPSE_LINES = 10
@@ -1436,6 +1453,7 @@ const measuredTextIds = new Set<string>()
 function isPlainTextBubble(message: PocketRoomMessageView): boolean {
   return message.kind !== 'system'
     && message.kind !== 'live'
+    && message.kind !== 'share'
     && !(message.kind === 'flip' && message.quote)
     && !message.imageUrl
     && !message.audioUrl
@@ -1555,22 +1573,36 @@ function pickMessageFont(value: MessageFontSize) {
 // ===== 新消息到达高亮（只贴底时）=====
 /** 时长同时注入 CSS 变量：动画与类移除同一节拍，不会闪到一半被掐 */
 const ARRIVE_FLASH_MS = 1200
-/** 待高亮的消息 id */
-const arrivingIds = ref<Set<string>>(new Set())
+/**
+ * 待高亮的消息 id：响应式 Set 整体作为 prop 下放给行组件，由行内 computed 按 id 订阅。
+ * 页面模板不读集合内容 —— 新消息 / 到时清除都不再触发整页重渲染（满窗 800 行时省掉每次消息 2 次全量 vnode 构建）。
+ */
+const arrivingIds = reactive(new Set<string>())
 let arrivingTimer: ReturnType<typeof setTimeout> | undefined
 
+/** 逐个删而不是 Set.clear()：clear 会触发集合里全部 key 的依赖，逐条 delete 只唤醒对应到达行 */
+function clearArrivals() {
+  for (const id of [...arrivingIds])
+    arrivingIds.delete(id)
+}
+
 function flashArrivals(ids: string[]) {
-  const next = new Set(arrivingIds.value)
   for (const id of ids)
-    next.add(id)
-  arrivingIds.value = next
+    arrivingIds.add(id)
   if (arrivingTimer)
     clearTimeout(arrivingTimer)
   arrivingTimer = setTimeout(() => {
-    arrivingIds.value = new Set()
+    clearArrivals()
     arrivingTimer = undefined
   }, ARRIVE_FLASH_MS)
 }
+
+onUnmounted(() => {
+  if (arrivingTimer) {
+    clearTimeout(arrivingTimer)
+    arrivingTimer = undefined
+  }
+})
 
 /**
  * 上一条消息 id：新到判定见 utils/room-arrivals。换消息范围是整批替换，
@@ -1912,6 +1944,7 @@ const COPY_ITEMS: Record<PocketRoomCopyKey, { label: string, icon: Component }> 
   image: { label: '复制图片链接', icon: Picture },
   audio: { label: '复制语音链接', icon: Microphone },
   video: { label: '复制视频链接', icon: VideoCamera },
+  link: { label: '复制链接', icon: Link },
 }
 
 /** 右键菜单项：danger 只影响配色（删除是破坏性操作，与普通动作分开） */
@@ -1950,24 +1983,6 @@ const menuItems = computed<RoomMenuItem[]>(() => {
     ? messageMenuItems(current.target.message)
     : roomMenuItems(current.target.room)
 })
-
-/** hover 复制按钮的文案；空串 = 这条没有可复制内容，按钮不渲染（如系统通知、投票） */
-/**
- * 每行的复制提示文案：模板里要读 3 次（v-if / title / aria-label），
- * 而 pocketRoomCopyTargets 每次都会新建一个数组，逐次调用在 800 行列表上就是 2400 次分配。
- * 消息对象归一化后不再修改（删除 / 合并都是整数组替换），所以按对象身份做 WeakMap 缓存恒不过期，
- * 也不需要失效逻辑（对象被换掉即自动回收）。
- */
-const copyHintCache = new WeakMap<PocketRoomMessageView, string>()
-function copyHint(message: PocketRoomMessageView): string {
-  const cached = copyHintCache.get(message)
-  if (cached !== undefined)
-    return cached
-  const first = pocketRoomCopyTargets(message)[0]
-  const label = first ? COPY_ITEMS[first.key].label : ''
-  copyHintCache.set(message, label)
-  return label
-}
 
 /** 复制并如实反馈：剪贴板被拒时静默会让人以为按钮坏了 */
 async function runCopy(key: PocketRoomCopyKey, message: PocketRoomMessageView) {
@@ -2035,6 +2050,13 @@ function onMenuPick(key: string) {
 /** 消息右键：模板已 .prevent，这里只走一次入口 */
 function openMessageMenu(event: MouseEvent, message: PocketRoomMessageView) {
   openMenu(event, { kind: 'message', message })
+}
+
+/** 网页分享卡：交给系统浏览器打开（window.open 由 mainAPI 拦截转交 openExternal） */
+function openSharedWeb(message: PocketRoomMessageView) {
+  if (!message.shareUrl)
+    return
+  window.open(message.shareUrl, '_blank', 'noopener')
 }
 
 // ===== 左列房间条目的右键菜单 =====
@@ -2116,7 +2138,7 @@ function resetCardState() {
   measuredTextIds.clear()
   longTextIds.value = new Set()
   expandedTextIds.value = new Set()
-  arrivingIds.value = new Set()
+  clearArrivals()
   if (arrivingTimer) {
     clearTimeout(arrivingTimer)
     arrivingTimer = undefined
@@ -2127,37 +2149,6 @@ function resetCardState() {
 // ===== 引用块 =====
 // 引用块只读展示「谁 + 说了什么」摘要：回复类是被回复者 + 被引用内容，翻牌是被翻提问
 // （昵称位固定「提问」）。不做点击跳转——被引用消息往往不在当前列表，跳转价值有限。
-
-/**
- * 视频尺寸占位：服务端 bodys 带真实 w/h（实测竖屏 w=1080/h=1920）。
- * 横屏沿用 280px 宽上限、按真实比例出高；竖屏高度封顶 360px（小窗再按视口收缩）、
- * 宽度按比例收——两维都显式算出，不赌 aspect-ratio 对 block 尺寸的解析。
- * 无尺寸（视频翻牌等）返回 undefined，回退 .msg-video 默认 16:9 占位。
- */
-function videoBoxStyle(message: PocketRoomMessageView) {
-  if (!message.videoWidth || !message.videoHeight)
-    return undefined
-  if (message.videoWidth >= message.videoHeight)
-    return { aspectRatio: `${message.videoWidth} / ${message.videoHeight}`, width: 'min(280px, 100%)' }
-  const height = 'min(360px, 50vh)'
-  return { height, width: `calc(${height} * ${(message.videoWidth / message.videoHeight).toFixed(4)})` }
-}
-
-/** 消息时刻（HH:mm:ss）：原生 Date + Map 缓存，避免重渲染时反复 dayjs 解析 */
-const timeTextCache = new Map<number, string>()
-function messageTime(msgTime: number) {
-  if (!msgTime)
-    return ''
-  const hit = timeTextCache.get(msgTime)
-  if (hit !== undefined)
-    return hit
-  const text = formatClockTime(msgTime)
-  // 逐条消息的 msgTime 近乎唯一，缓存只用于「重渲染同一批行」，不必无界保留
-  if (timeTextCache.size > 2_000)
-    timeTextCache.clear()
-  timeTextCache.set(msgTime, text)
-  return text
-}
 
 /**
  * 当前已加载消息的图片预览快照：图片序列没变（如纯文字消息到达）时复用旧对象引用，
@@ -2174,6 +2165,9 @@ watch(messages, (list) => {
 const messageImageUrls = computed(() => messageImageState.value.urls)
 const messageImageMetas = computed(() => messageImageState.value.metas)
 const messageImageIndex = computed(() => messageImageState.value.indexMap)
+/** 非图片行传给 RoomMessageRow 的稳定空引用：图片列表更新时纯文字行不跟着重渲染 */
+const EMPTY_PREVIEW_LIST: string[] = []
+const EMPTY_PREVIEW_METAS: MessageImageMeta[] = []
 
 /** 加载失败的礼物图片：退回纯文案，不再显示破图 */
 const failedGiftImages = ref<Set<string>>(new Set())
@@ -2181,11 +2175,6 @@ function markGiftImageFailed(src: string) {
   if (!src || failedGiftImages.value.has(src))
     return
   failedGiftImages.value = new Set(failedGiftImages.value).add(src)
-}
-
-/** 短时刻（MM-DD HH:mm）：直播分享卡的时刻行 */
-function shortTime(ts: number | string) {
-  return formatShortTime(ts)
 }
 
 /**
@@ -2238,34 +2227,6 @@ const compactSet = computed(() => {
   }
   return set
 })
-
-/** 聚合消息左侧 hover 展示的精简时刻（HH:mm）：直接切片复用 messageTime 缓存 */
-function compactTime(msgTime: number) {
-  return msgTime ? messageTime(msgTime).slice(0, 5) : ''
-}
-
-/**
- * 直播分享卡角标（类型语义对齐 LiveItem）：回放 > 录屏 > 电台 > 直播。
- * 在播与否优先于 liveType：分享消息本身不带可靠回放标记（yaya_msg 同款），
- * 以当前直播列表判定——liveId 不在播即回放；列表未拉到（null）时按 liveType 兜底展示。
- */
-function liveCardBadge(message: PocketRoomMessageView) {
-  if (message.liveIsPlayback || isSharedLiveOnAir(message.liveId) === false)
-    return { text: '回放', type: 'playback' }
-  if (message.liveType === 1)
-    return message.liveMode === 1 ? { text: '录屏', type: 'screen' } : { text: '直播', type: 'live' }
-  if (message.liveType === 2)
-    return { text: '电台', type: 'radio' }
-  return { text: '直播', type: 'live' }
-}
-
-/** 分享卡 hover：点击打开的是独立播放窗，直播与回放走不同窗口 */
-function liveCardHint(message: PocketRoomMessageView): string {
-  if (!message.liveId)
-    return '这条分享没有可播放的直播或回放'
-  const playback = message.liveIsPlayback || isSharedLiveOnAir(message.liveId) !== true
-  return playback ? '在独立播放窗观看回放' : '在独立播放窗进入直播'
-}
 
 /** 加载中文案：底部状态行与中部空态共用一份 */
 const LOADING_TEXT = '正在加载房间消息…'
@@ -2348,7 +2309,7 @@ onMounted(() => {
                 size="small"
                 circle
                 :loading="loading || liveRefreshing"
-                @click="load()"
+                @click="load(true)"
               >
                 <el-icon v-if="!loading && !liveRefreshing">
                   <Refresh />
@@ -2373,89 +2334,17 @@ onMounted(() => {
         </div>
 
         <div v-else-if="rooms.length" class="room-list detail-scroll">
-          <!-- 关闭钮是条目的兄弟节点而非子节点：条目本体是 <button>，嵌套交互元素会破坏语义 -->
-          <div
+          <RoomListItem
             v-for="room in displayRooms"
             :key="room.userId"
-            class="room-wrap"
-            :class="{ 'is-temp': room.temporary }"
+            :room="room"
+            :active="selectedRoom?.userId === room.userId"
+            :paused="!pageVisible"
+            @select="enterRoom(room.userId)"
             @dblclick="onRoomWrapDblClick(room, $event)"
             @contextmenu="onRoomContextMenu(room, $event)"
-          >
-            <button
-              type="button"
-              class="room-item"
-              :class="{ 'is-active': selectedRoom?.userId === room.userId, 'is-live': !!room.live }"
-              :title="roomItemHint(room)"
-              @click="enterRoom(room.userId)"
-            >
-              <span class="room-avatar">
-                <img v-if="room.avatar" :src="room.avatar" :alt="room.nickname" referrerpolicy="no-referrer">
-                <span v-else class="room-avatar-fallback">{{ room.nickname.slice(0, 1) }}</span>
-                <span v-if="room.live" class="room-live-badge" aria-label="直播中" />
-                <span v-if="room.live" class="room-eq" aria-hidden="true">
-                  <i />
-                  <i />
-                  <i />
-                </span>
-                <!-- 未读数字角标（主进程未读检测 → stores/pocket-unread 镜像）：右上角保持未读红点 -->
-                <span
-                  v-if="unreadCountOf(room.userId)"
-                  class="unread-badge room-unread"
-                >{{ roomUnreadText(room.userId) }}</span>
-              </span>
-              <span class="room-meta">
-                <span class="room-name-row">
-                  <span class="room-name ellipsis">{{ room.nickname }}</span>
-                  <!-- 置顶标记紧跟名字：名字不撑满整行（见 .room-name），标记才贴得住，
-                       名字起始位置也不因置顶而变 -->
-                  <el-tooltip
-                    v-if="room.pinned"
-                    content="已置顶（右键可取消）"
-                    placement="top"
-                  >
-                    <MediaIcon class="room-pin-ico" name="pushpinFilled" :size="13" />
-                  </el-tooltip>
-                  <!-- 仅靠本机关注留着的房间：账号关注会并进本机名单（both），不会挂这个标记 -->
-                  <span
-                    v-if="room.followSource === 'local'"
-                    class="room-local-tag"
-                    title="本地关注（仅本机，直播 / 回放优先展示）"
-                  >本地</span>
-                  <!-- 临时房间：本次会话临时打开的，不属于关注房间 -->
-                  <span v-if="room.temporary" class="room-temp-tag">临时</span>
-                  <span v-if="isRoomClosedOf(room.userId)" class="room-closed-tag">已关闭</span>
-                </span>
-
-                <span v-if="room.preview" class="room-preview ellipsis">{{ room.preview }}</span>
-              </span>
-              <!-- 右缘：队伍徽标 -->
-              <span
-                v-if="room.teamName"
-                class="room-side-tags"
-              >
-                <span
-                  v-if="room.teamName"
-                  class="room-team"
-                  :style="Tools.colorVarStyle('--tb-color', room.teamColor)"
-                >{{ Tools.shortTeamName(room.teamName) }}</span>
-              </span>
-            </button>
-
-            <!-- 关闭临时房间（悬浮显示；正看着时常驻，否则鼠标移开就找不到出口） -->
-            <button
-              v-if="room.temporary"
-              type="button"
-              class="room-temp-close"
-              :aria-label="`关闭「${room.nickname}」的临时房间`"
-              title="关闭临时房间"
-              @click="closeTempRoom"
-            >
-              <el-icon :size="12">
-                <Close />
-              </el-icon>
-            </button>
-          </div>
+            @close-temp="closeTempRoom"
+          />
           <!-- 筛选说明：未开通 / 已关闭的房间不进列表，但条数要可见 -->
           <p v-if="hiddenRoomCount" class="room-list-hidden">
             已隐藏 {{ hiddenRoomCount }} 个未开通 / 已关闭房间
@@ -2665,7 +2554,7 @@ onMounted(() => {
               </div>
 
               <div
-                v-if="messages.length"
+                v-if="messages.length && !smallLocked"
                 ref="listRef"
                 class="msg-scroll detail-scroll"
                 :style="{ '--arrive-flash': `${ARRIVE_FLASH_MS}ms`, '--collapse-lines': COLLAPSE_LINES }"
@@ -2678,266 +2567,33 @@ onMounted(() => {
                   </span>
                   <span v-else-if="historyExhausted" class="msg-more-text">没有更早的消息了</span>
                 </div>
-                <!-- 聊天气泡卡片：时间分隔 + 头像 + 昵称行 + 气泡；系统通知居中弱化 -->
-                <div
+                <!-- 聊天气泡卡片：拆成独立行组件，列表平移 / 裁剪时未变化行按 props 浅比较跳过重渲染 -->
+                <RoomMessageRow
                   v-for="(message, index) in messages"
                   :key="message.id"
-                  v-memo="[
-                    message,
-                    dividerMap.get(index),
-                    unreadAnchor && unreadIndex === index ? unreadDividerText : '',
-                    compactSet.has(index),
-                    selectedUserId,
-                    arrivingIds.has(message.id),
-                    longTextIds.has(message.id),
-                    expandedTextIds.has(message.id),
-                    message.imageUrl ? messageImageUrls : null,
-                    message.imageUrl ? messageImageIndex.get(message.id) : null,
-                    message.kind === 'live' ? isSharedLiveOnAir(message.liveId) : null,
-                    message.giftImage ? failedGiftImages.has(message.giftImage) : false,
-                  ]"
-                  class="msg-item"
-                >
-                  <!-- 时间分隔：跨天显示日期，同一天内断档超过 5 分钟显示时刻（见 dividerMap） -->
-                  <div v-if="dividerMap.get(index)" class="msg-date-pill">
-                    {{ dividerMap.get(index) }}
-                  </div>
-                  <!-- 未读分割线：水位之后的第一条；日期分隔在前，重合时叠成两层。水位沉出窗口（补页触顶）时钉在窗口顶、文案降级 -->
-                  <div
-                    v-if="unreadAnchor && unreadIndex === index"
-                    :ref="setUnreadAnchorEl"
-                    class="msg-unread-pill"
-                  >
-                    {{ unreadDividerText }}
-                  </div>
-                  <div
-                    class="msg-row"
-                    :class="[`msg-row--${message.kind}`, { 'is-compact': compactSet.has(index), 'msg-row--member': message.isMember, 'msg-row--member-visitor': message.isMember && !isRoomOwner(message), 'msg-row--member-reply': message.isMember && message.quote && message.kind !== 'flip', 'is-arriving': arrivingIds.has(message.id) }]"
-                    @contextmenu.prevent="openMessageMenu($event, message)"
-                  >
-                    <template v-if="message.kind === 'system'">
-                      <div class="msg-system-pill">
-                        {{ message.text }}
-                      </div>
-                    </template>
-                    <template v-else>
-                      <!-- 同人连续消息：隐藏重复头像，左侧占位处 hover 显示精简时刻 -->
-                      <span v-if="compactSet.has(index)" class="msg-avatar-spacer">
-                        <span class="msg-compact-time" :title="messageTime(message.msgTime)">{{ compactTime(message.msgTime) }}</span>
-                      </span>
-                      <el-image
-                        v-else-if="message.avatar"
-                        class="msg-avatar"
-                        :src="pocketAvatarUrl(message.avatar)"
-                        :alt="message.nick"
-                        :preview-src-list="[pocketAvatarUrl(message.avatar)]"
-                        preview-teleported
-                        hide-on-click-modal
-                        fit="cover"
-                        referrerpolicy="no-referrer"
-                      />
-                      <span v-else class="msg-avatar msg-avatar--fallback">{{ message.nick.slice(0, 1) }}</span>
-                      <div class="msg-main">
-                        <div v-if="!compactSet.has(index)" class="msg-meta">
-                          <span class="msg-nick ellipsis">{{ message.nick || '用户' }}</span>
-                          <span v-if="message.isMember" class="msg-member-tag">{{ isRoomOwner(message) ? '房主' : '成员' }}</span>
-                          <!-- 等级徽章：房主标签与等级互斥展示，语义对齐弹幕气泡的 Lv 徽章 -->
-                          <span v-else-if="message.level > 0" class="msg-level">Lv{{ message.level }}</span>
-                          <span class="msg-time">{{ messageTime(message.msgTime) }}</span>
-                          <!-- hover 复制：压在时间戳上（绝对定位不占位），键盘可达；右键菜单是完整入口 -->
-                          <button
-                            v-if="copyHint(message)"
-                            type="button"
-                            class="msg-copy"
-                            :title="copyHint(message)"
-                            :aria-label="`${copyHint(message)}：${message.nick || '用户'}的消息`"
-                            @click="copyPrimary(message)"
-                          >
-                            <el-icon :size="12">
-                              <DocumentCopy />
-                            </el-icon>
-                          </button>
-                        </div>
-
-                        <!-- 引用块：被回复消息的摘要（昵称 + 内容），只读展示。
-                             翻牌不走这里——翻牌不是回复某条消息，而是一张问答卡（见 .msg-flip） -->
-                        <div
-                          v-if="message.quote && message.kind !== 'flip'"
-                          class="msg-quote"
-                          :class="`msg-quote--${quoteToneOf(message)}`"
-                        >
-                          <span class="msg-quote-nick">{{ message.quote.nick }}</span>
-                          <span class="msg-quote-text">{{ message.quote.text || '引用了一条消息' }}</span>
-                        </div>
-
-                        <!-- 翻牌卡：上「回答」下「提问」，中间一条分隔线。
-                             翻牌不引用某条消息，而是成员对粉丝提问的公开回答，所以不复用引用块：
-                             回答是主内容（文字 / 语音条 / 视频），提问是被翻原文，完整展开不截断 -->
-                        <div
-                          v-if="message.kind === 'flip' && message.quote"
-                          class="msg-flip"
-                        >
-                          <div class="msg-flip-answer">
-                            <RoomVoiceBar v-if="message.audioUrl" :src="message.audioUrl" />
-                            <video
-                              v-else-if="message.videoUrl"
-                              class="msg-video"
-                              :style="videoBoxStyle(message)"
-                              :src="message.videoUrl"
-                              :poster="message.videoPoster || undefined"
-                              controls
-                              preload="metadata"
-                              @loadedmetadata="onMediaLoad"
-                            />
-                            <p v-else class="msg-flip-answer-text">
-                              {{ message.text }}
-                            </p>
-                          </div>
-                          <div class="msg-flip-ask">
-                            <span class="msg-flip-ask-tag">{{ message.quote.nick }}</span>
-                            <p class="msg-flip-ask-text">
-                              {{ message.quote.text }}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div
-                          v-else
-                          class="msg-bubble"
-                          :class="{
-                            'msg-bubble--media': message.imageUrl || message.audioUrl || message.videoUrl,
-                            'msg-bubble--live': message.kind === 'live',
-                            'msg-bubble--gift': message.kind === 'gift',
-                          }"
-                        >
-                          <!-- 图片：PreviewImage（el-image 全屏预览 + 下载工具条，按原始尺寸占位；
-                               预览范围 = 当前已加载消息的图片列表，可与相册一样左右切换） -->
-
-                          <PreviewImage
-                            v-if="message.imageUrl"
-                            class="msg-image"
-                            :src="message.imageUrl"
-                            :image-width="message.imageWidth"
-                            :image-height="message.imageHeight"
-                            :preview-list="messageImageUrls"
-                            :initial-index="messageImageIndex.get(message.id) ?? 0"
-                            :name-metas="messageImageMetas"
-                            lazy
-                            @load="onMediaLoad"
-                            @error="onMediaLoad"
-                          />
-                          <template v-else-if="message.audioUrl">
-                            <RoomVoiceBar :src="message.audioUrl" />
-                            <!-- 语音条本身就是内容，类型占位文案不再补一行；回复消息的真实正文（非占位）仍要展示 -->
-                            <p v-if="!isPlaceholderText(message.text)" class="msg-media-text">
-                              {{ message.text }}
-                            </p>
-                          </template>
-
-                          <video
-                            v-else-if="message.videoUrl"
-                            class="msg-video"
-                            :style="videoBoxStyle(message)"
-                            :src="message.videoUrl"
-                            :poster="message.videoPoster || undefined"
-                            controls
-                            preload="metadata"
-                            @loadedmetadata="onMediaLoad"
-                          />
-
-                          <!-- 直播/回放分享卡：竖排小卡（与 LiveItem 同构）——16:9 封面 + 类型角标叠封面 +
-                         标题 + 开播时间与动作提示，可点开独立播放窗（liveId 缺失时只读）。
-                         回放卡由 liveIsPlayback 区分（角标 + 动作文案），点击走回放播放窗 -->
-                          <button
-                            v-else-if="message.kind === 'live'"
-                            type="button"
-                            class="msg-live"
-                            :class="{ 'is-clickable': !!message.liveId }"
-                            :disabled="!message.liveId"
-                            :title="liveCardHint(message)"
-                            :aria-label="`${liveCardBadge(message).text}：${liveShareTitle(message.text) || '快来看看吧'}`"
-                            @click="openSharedLive(message)"
-                          >
-                            <span class="msg-live-cover">
-                              <el-image
-                                v-if="message.liveCover"
-                                class="msg-live-cover-img"
-                                :src="message.liveCover"
-                                fit="cover"
-                                lazy
-                              >
-                                <template #error>
-                                  <span class="msg-live-cover-ph">
-                                    <el-icon :size="22">
-                                      <VideoCamera />
-                                    </el-icon>
-                                  </span>
-                                </template>
-                              </el-image>
-                              <span v-else class="msg-live-cover-ph">
-                                <el-icon :size="22">
-                                  <VideoCamera />
-                                </el-icon>
-                              </span>
-                              <!-- 封面蒙层与播放入口：强化分享卡的视频语义，同时保持角标在最上层 -->
-                              <span class="msg-live-cover-mask" aria-hidden="true">
-                                <span class="msg-live-play">
-                                  <el-icon :size="24">
-                                    <VideoCamera />
-                                  </el-icon>
-                                </span>
-                              </span>
-                              <span
-                                class="msg-live-badge"
-                                :class="`msg-live-badge--${liveCardBadge(message).type}`"
-                              >{{ liveCardBadge(message).text }}</span>
-                            </span>
-                            <span class="msg-live-text">
-                              <span class="msg-live-title">{{ liveShareTitle(message.text) || '快来看看吧' }}</span>
-                              <span class="msg-live-meta">
-                                <span v-if="message.liveStartTime">{{ shortTime(message.liveStartTime) }}</span>
-                                <span v-if="message.liveId" class="msg-live-action">
-                                  {{ liveCardBadge(message).type === 'playback' ? '观看回放' : '进入直播' }}
-                                  <el-icon :size="12">
-                                    <ArrowRight />
-                                  </el-icon>
-                                </span>
-                              </span>
-                            </span>
-                          </button>
-                          <template v-else>
-                            <!-- 礼物图片：协议在 giftInfo.picPath 等字段里，随文案并排展示；取不到图或加载失败只留文案 -->
-                            <img
-                              v-if="message.kind === 'gift' && message.giftImage && !failedGiftImages.has(message.giftImage)"
-                              class="msg-gift-image"
-                              :src="message.giftImage"
-                              alt=""
-                              loading="lazy"
-                              referrerpolicy="no-referrer"
-                              @error="markGiftImageFailed(message.giftImage)"
-                            >
-                            <!-- 正文：超长的先收起（由 measureLongText 量出高度登记），末行渐隐提示还有内容 -->
-                            <div
-                              class="msg-text"
-                              :class="{ 'is-clamped': isLongTextClamped(message.id) }"
-                              :data-msg-id="message.id"
-                            >
-                              {{ message.text }}
-                            </div>
-                            <button
-                              v-if="longTextIds.has(message.id)"
-                              type="button"
-                              class="msg-text-toggle"
-                              @click="toggleLongText(message.id)"
-                            >
-                              {{ isLongTextClamped(message.id) ? '展开全文' : '收起' }}
-                            </button>
-                          </template>
-                        </div>
-                      </div>
-                    </template>
-                  </div>
-                </div>
+                  :message="message"
+                  :divider="dividerMap.get(index) ?? ''"
+                  :unread-text="unreadAnchor && unreadIndex === index ? unreadDividerText : ''"
+                  :compact="compactSet.has(index)"
+                  :arriving-ids="arrivingIds"
+                  :is-owner="isRoomOwner(message)"
+                  :quote-tone="quoteToneByMessageId.get(message.id) ?? 'fan'"
+                  :long-text="longTextIds.has(message.id)"
+                  :clamped="isLongTextClamped(message.id)"
+                  :preview-list="message.imageUrl ? messageImageUrls : EMPTY_PREVIEW_LIST"
+                  :preview-index="message.imageUrl ? (messageImageIndex.get(message.id) ?? 0) : 0"
+                  :preview-metas="message.imageUrl ? messageImageMetas : EMPTY_PREVIEW_METAS"
+                  :live-on-air="message.kind === 'live' ? isSharedLiveOnAir(message.liveId) : null"
+                  :gift-failed="message.giftImage ? failedGiftImages.has(message.giftImage) : false"
+                  :set-anchor="setUnreadAnchorEl"
+                  @menu="openMessageMenu"
+                  @copy="copyPrimary"
+                  @toggle-long="toggleLongText"
+                  @media-load="onMediaLoad"
+                  @gift-error="markGiftImageFailed"
+                  @open-live="openSharedLive"
+                  @open-share="openSharedWeb"
+                />
               </div>
 
               <!-- 小房间暗号锁定层：不展示消息内容，仅在暗号校验通过后进房 -->
@@ -3458,289 +3114,18 @@ onMounted(() => {
   padding: 0 8px 12px;
 }
 
-/* 条目外层：关闭钮的定位基准（关闭钮不能嵌在 <button> 条目里） */
-.room-wrap {
-  position: relative;
-
-  /* 临时条目右侧留出关闭钮的位置，昵称与预览不会压到按钮底下 */
-  &.is-temp .room-meta {
-    padding-right: 18px;
-  }
-}
-
-/* 关闭临时房间：压在条目右上，悬浮显示、正看着时常驻。
- * 用 visibility 而非只靠 opacity：不可见时同时屏蔽命中，不留点得到的隐形按钮 */
-.room-temp-close {
-  position: absolute;
-  top: 7px;
-  right: 6px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: none;
-  border-radius: 50%;
-  color: var(--el-text-color-secondary);
-  background: var(--el-bg-color);
-  box-shadow: var(--shadow-sm);
-  cursor: pointer;
-  opacity: 0;
-  visibility: hidden;
-  transition:
-    opacity 0.18s ease,
-    visibility 0s linear 0.18s,
-    color 0.15s ease,
-    background-color 0.15s ease;
-
-  .room-wrap:hover &,
-  .room-wrap:focus-within &,
-  .room-item.is-active ~ & {
-    opacity: 1;
-    visibility: visible;
-    transition-delay: 0s;
-  }
-
-  &:hover {
-    color: #fff;
-    background: var(--el-color-danger);
-  }
-}
-
-.room-item {
-  display: flex;
-  align-items: center;
-  gap: fluid(8px, 10px);
-  width: 100%;
-  padding: fluid(7px, 9px) 8px;
-  border: none;
-  border-radius: 12px;
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-  transition: background 0.18s ease;
-
-  &:hover {
-    background: var(--el-fill-color-light);
-  }
-
-  &.is-active {
-    background: color-mix(in srgb, var(--color-rooms) 14%, transparent);
-
-    .room-name {
-      color: var(--color-rooms);
-      font-weight: 600;
-    }
-  }
-}
-
-.room-avatar {
-  position: relative;
-  flex: none;
-  width: fluid(36px, 42px);
-  height: fluid(36px, 42px);
-
-  img {
-    width: 100%;
-    height: 100%;
-    border-radius: 50%;
-    object-fit: cover;
-    background: var(--el-fill-color-light);
-  }
-}
-
-.room-avatar-fallback {
-  @extend %brand-avatar;
-
-  width: 100%;
-  height: 100%;
-  font-size: 16px;
-}
-
-/* 开播状态：清晰直播描边环 + 下沿微韵律光柱 */
-.room-live-badge {
-  position: absolute;
-  inset: -3.5px;
-  border-radius: 50%;
-  border: 2px solid var(--color-lives);
-  pointer-events: none;
-}
-
-.room-item.is-live .room-avatar::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  background: linear-gradient(
-    to bottom,
-    transparent 52%,
-    color-mix(in srgb, var(--color-lives) 32%, transparent) 82%,
-    color-mix(in srgb, var(--color-lives) 68%, transparent) 100%
-  );
-  pointer-events: none;
-}
-
-.room-eq {
-  position: absolute;
-  bottom: 3px;
-  left: 50%;
-  display: flex;
-  align-items: flex-end;
-  gap: 3px;
-  height: 12px;
-  transform: translateX(-50%);
-  pointer-events: none;
-  z-index: 1;
-
-  i {
-    display: block;
-    width: 2.5px;
-    height: 12px;
-    border-radius: 2px;
-    background: linear-gradient(to top, rgba(255, 255, 255, 0.96) 0%, rgba(255, 255, 255, 0) 100%);
-    transform-origin: bottom;
-    animation: room-eq-bounce 1.15s ease-in-out infinite;
-
-    &:nth-child(1) {
-      animation-duration: 1.02s;
-      animation-delay: -0.14s;
-    }
-
-    &:nth-child(2) {
-      animation-duration: 1.32s;
-      animation-delay: -0.64s;
-    }
-
-    &:nth-child(3) {
-      animation-duration: 1.16s;
-      animation-delay: -0.38s;
-    }
-  }
-}
-
-@keyframes room-eq-bounce {
-  0%,
-  100% {
-    transform: scaleY(0.32);
-  }
-
-  50% {
-    transform: scaleY(1);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .room-eq i {
-    animation: none;
-  }
-}
-
-.rooms-page.is-paused {
-  .room-eq i {
-    animation-play-state: paused;
-  }
-}
-
-/* 未读数字角标：贴在头像右上角，外观走全局 .unread-badge，这里只给落点与外描边 */
-.room-unread {
-  position: absolute;
-  top: -5px;
-  right: -5px;
-  box-shadow: 0 0 0 2px var(--el-bg-color);
-}
-
-.room-meta {
-  flex: 1;
-  min-width: 0;
-}
-
-.room-name-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-/* 名字不撑满整行：置顶图钉要贴得住名字，撑满会把标记推到行尾。
- * 过长时照常收缩截断（min-width: 0 + ellipsis），不挤掉右侧标记 */
-.room-name {
-  flex: 0 1 auto;
-  min-width: 0;
-  font-size: 13px;
-  color: var(--el-text-color-primary);
-}
-
-/* 名字行里的状态标签仍靠右：名字不再撑满后，靠 auto 外边距占住这段空隙 */
-.room-name-row .room-temp-tag,
-.room-name-row .room-closed-tag {
-  margin-left: auto;
-}
-
-/* 置顶标记：图钉（实心壳，手写 SVG 见 MediaIcon），紧跟名字。
- * 13px 是下限——11px 时针脚缩到不足一个物理像素，糊成小圆点 */
-.room-pin-ico {
-  flex: none;
-  color: var(--color-rooms);
-}
-
+/* 右栏头部仍需复用的状态标签（左列条目样式在 RoomListItem.vue） */
 .room-team {
   @extend %soft-tag;
 
   --tag-color: var(--tb-color, var(--brand-primary));
-
-  /* 队伍色只做淡底不加描边：它是身份标识，不像下面两个是状态提示 */
   box-shadow: none;
 }
 
-/* 「本地」关注标记：只在仅本地关注的房间出现，用中性色与「临时 / 已关闭」同规格 */
-.room-local-tag {
-  @extend %soft-tag;
-
-  --tag-color: var(--el-text-color-secondary);
-}
-
-/* 「临时」标记（左列条目与右栏头部共用）：换房间主题青 + 描边，
- * 一眼与「关注房间」区分开——它不会在下次进页面时还在 */
 .room-temp-tag {
   @extend %soft-tag;
 
   --tag-color: var(--color-rooms);
-}
-
-/* 「已关闭」标记：与临时标签同规格，用中性色表达不可用，不抢直播 / 未读的强调 */
-.room-closed-tag {
-  @extend %soft-tag;
-
-  --tag-color: var(--el-text-color-secondary);
-}
-
-/* 条目右缘小标签列：队伍徽标。
- * 固定列宽：队伍徽标宽窄不一时仍对齐成列（过长的队名截断省略） */
-.room-side-tags {
-  display: flex;
-  flex: none;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  width: 38px;
-  margin-left: 6px;
-}
-
-.room-side-tags .room-team {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 左列预览：频道最新一条消息（批量接口一次拉全，选中房间轮询到时本地即时补） */
-.room-preview {
-  display: block;
-  margin-top: 2px;
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--el-text-color-placeholder);
 }
 
 .side-empty,
@@ -4360,9 +3745,6 @@ onMounted(() => {
     padding-inline: 10px;
   }
 
-  .room-item {
-    padding-inline: 6px;
-  }
 
   /* 聊天列比设置页 / 列表页更挤：右栏资料卡与相册已收起，左列还要保住条目宽度 */
   .rooms-main {
@@ -4408,724 +3790,6 @@ onMounted(() => {
   gap: 4px;
   font-size: var(--msg-font-sm);
   color: var(--el-text-color-placeholder);
-}
-
-/* ===== 聊天气泡卡片 ===== */
-.msg-row {
-  position: relative;
-  display: flex;
-  align-items: flex-start;
-  gap: fluid(8px, 10px);
-  padding: fluid(4px, 5px) 2px;
-  border-radius: var(--radius-sm);
-}
-
-.msg-avatar {
-  flex: none;
-  width: fluid(30px, 34px);
-  height: fluid(30px, 34px);
-  margin-top: 2px;
-  border-radius: 50%;
-  object-fit: cover;
-  background: var(--el-fill-color-light);
-}
-
-.msg-avatar.el-image {
-  cursor: zoom-in;
-}
-
-.msg-avatar--fallback {
-  @extend %brand-avatar;
-
-  font-size: 14px;
-}
-
-.msg-main {
-  flex: 1;
-  min-width: 0;
-}
-
-.msg-meta {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  margin-bottom: 3px;
-}
-
-.msg-nick {
-  flex: none;
-  max-width: 50%;
-  font-size: var(--msg-font-sm);
-  font-weight: 600;
-  color: var(--brand-primary);
-}
-
-/* 作者名色调按消息类型区分（与浮窗气泡层同语义）：礼物 → 金；系统（禁言/关闭通知）→ 弱化 */
-.msg-row--gift .msg-nick {
-  color: var(--msg-gift-ink);
-}
-
-.msg-row--system .msg-nick {
-  color: var(--el-text-color-secondary);
-  font-weight: 500;
-}
-
-/* 房主徽标：实心房间色，与普通用户拉开层级（房间留言的主人就是 xox 本人） */
-.msg-member-tag {
-  @extend %mini-pill;
-
-  line-height: 15px;
-  color: #fff;
-  /* 随行取色：房主房间青、串门成员成员蓝（见 .msg-row--member-visitor） */
-  background: var(--msg-accent, var(--color-rooms));
-}
-
-.msg-time {
-  flex: none;
-  margin-left: auto;
-  font-size: var(--msg-font-2xs);
-  font-variant-numeric: tabular-nums;
-  color: var(--el-text-color-placeholder);
-}
-
-/* 聚合消息的左侧头像占位：保持气泡左对齐，hover 时淡入精简时刻 */
-.msg-avatar-spacer {
-  display: flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: fluid(30px, 34px);
-  padding-top: 7px;
-}
-
-.msg-compact-time {
-  font-size: var(--msg-font-2xs);
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-  color: var(--el-text-color-placeholder);
-  opacity: 0;
-  user-select: none;
-  transition: opacity 0.14s ease;
-}
-
-.msg-row:hover .msg-compact-time,
-.msg-row:focus-within .msg-compact-time {
-  opacity: 1;
-}
-
-/* 同人连续消息：保留呼吸间距，同时比换人时的组间留白更紧凑 */
-.msg-row.is-compact {
-  padding-top: 4px;
-  padding-bottom: 4px;
-}
-
-/* hover 复制按钮：绝对定位压在时间戳上，不占位（否则每行的时刻都会向左缩一格）；
- * 自身有底色与描边，盖住时刻仍看得清。默认不可点，避免点到隐形按钮 */
-.msg-copy {
-  position: absolute;
-  top: 50%;
-  right: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 18px;
-  padding: 0;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: var(--radius-xs);
-  color: var(--el-text-color-secondary);
-  background: var(--el-bg-color);
-  cursor: pointer;
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(-50%);
-  transition:
-    opacity 0.15s ease,
-    color 0.15s ease,
-    border-color 0.15s ease;
-
-  &:hover {
-    color: var(--brand-primary);
-    border-color: color-mix(in srgb, var(--brand-primary) 40%, var(--el-border-color-lighter));
-  }
-}
-
-.msg-row:hover .msg-copy,
-.msg-copy:focus-visible {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/* 按钮正好铺在时刻那一格上：显示时把时刻让开（保留占位），
- * 否则会从按钮边上露出半截时间戳，看着像渲染坏了 */
-.msg-row:hover .msg-time,
-.msg-row:focus-within .msg-time {
-  visibility: hidden;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .msg-copy {
-    transition: none;
-  }
-}
-
-.msg-bubble {
-  display: inline-block;
-  /* 封顶 760：超宽屏上聊天区能有 1900px，长消息整行横跨整屏无法阅读；
-   * 常规窗口下聊天区不足 760，这里不生效 */
-  max-width: min(760px, 100%);
-  padding: 7px 12px;
-  border-radius: var(--radius-xs) var(--msg-radius) var(--msg-radius) var(--msg-radius);
-  font-size: var(--msg-font);
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
-  /* 普通用户正文整梯下移一档，把「正文色」那一格让给成员回复类（见 --msg-reply-ink） */
-  color: color-mix(in srgb, var(--el-text-color-regular) 88%, var(--el-text-color-secondary));
-  background: var(--el-fill-color-light);
-}
-
-.msg-row--gift .msg-bubble {
-  color: var(--msg-gift-ink);
-  background: color-mix(in srgb, var(--el-color-warning) 14%, transparent);
-}
-
-/* 礼物消息：图片与名称/数量并排，图片小图标化，避免撑高气泡。
- * 必须 inline-flex（不是 flex）：flex 是块级容器会把气泡拉成通栏 */
-.msg-bubble--gift {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  max-width: min(100%, 420px);
-}
-
-.msg-gift-image {
-  flex: none;
-  width: 40px;
-  height: 40px;
-  object-fit: contain;
-}
-
-/* 成员（xox）消息整卡提亮：房间页的主角是成员发言，与普通用户气泡拉开层级。
- * 规则放在礼物之后——成员发的礼物/翻牌同样按成员卡呈现（不再染金），
- * 系统通知走居中 pill，不经过这套样式 */
-.msg-row--member {
-  /* 成员身份色：房主走房间青，串门成员在下面覆写为树莓 */
-  --msg-accent: var(--color-rooms);
-
-  .msg-nick {
-    color: var(--msg-accent);
-  }
-
-  /* 成员（xox）普通文字消息：相比普通用户气泡再微提一层，正文用主色、底色与描边更实。
-   * 回复/引用类消息看 .msg-row--member-reply，不套这份强化 */
-  .msg-bubble:not(.msg-bubble--media) {
-    color: var(--el-text-color-primary);
-    background: color-mix(in srgb, var(--msg-accent) 14%, transparent);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--msg-accent) 40%, transparent);
-  }
-}
-
-/* 串门成员（roleId>1 但不是本房间房主）：身份色换成树莓，房间青留给房主本人。
- * 树莓与青接近互补，冷暖分层比蓝/青更稳；撞直播玫红是刻意的，亮度对齐房主青
- * （白底 2.54:1，房主 2.49:1），不抢视觉也不比房主更重。
- * 只改取色变量——昵称 / 气泡底色与描边 / 「成员」徽标同步换色 */
-.msg-row--member-visitor {
-  --msg-accent: var(--color-member-guest);
-}
-
-/* 成员回复/引用类消息：顺着别人话题回的次要消息，比成员原创、也比普通用户发言弱一档
- * （中间色 + 更淡底 + 去掉描边）。字色不再用纯次级灰——那档只有约 3:1，读不清 */
-.msg-row--member-reply {
-  .msg-nick {
-    color: var(--msg-reply-ink);
-  }
-
-  .msg-bubble:not(.msg-bubble--media) {
-    color: var(--msg-reply-ink);
-    background: var(--el-fill-color-lighter);
-    box-shadow: none;
-  }
-}
-
-/* ===== 长文折叠：成员小作文超过 10 行先收起来 ===== */
-/* 收起态用 max-height 截断（而非 line-clamp）：scrollHeight 仍报完整内容高度，
- * measureLongText 才能反复量出「超长」而不来回抖动。行数由页面按 COLLAPSE_LINES 注入 */
-.msg-text.is-clamped {
-  max-height: calc(1.6em * var(--collapse-lines, 10));
-  overflow: hidden;
-  /* 末行渐隐，提示下面还有内容 */
-  mask-image: linear-gradient(180deg, #000 74%, transparent);
-}
-
-.msg-text-toggle {
-  display: block;
-  padding: 2px 0 0;
-  border: none;
-  font-family: inherit;
-  font-size: var(--msg-font-sm);
-  line-height: 1.5;
-  /* 房间青在浅底上太浅，压深才够读（与礼物金同一套处理） */
-  color: color-mix(in srgb, var(--color-rooms) 60%, #000);
-  background: none;
-  cursor: pointer;
-
-  &:hover {
-    text-decoration: underline;
-  }
-}
-
-/* ===== 引用块：被回复消息的摘要（昵称 + 内容），只读展示 =====
-   颜色编码「被回复的是谁」：房主青 / 串门成员树莓 / 礼物金 / 粉丝品牌紫。
-   竖线与昵称共用一套 accent/ink，延续消息行已有的身份色语义（.msg-row--member 等） */
-.msg-quote {
-  --msg-quote-accent: var(--color-rooms);
-  --msg-quote-ink: var(--msg-reply-ink);
-
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  width: fit-content;
-  max-width: 100%;
-  margin-bottom: 4px;
-  padding: 3px 10px;
-  /* 左侧竖线是引用块的视觉锚点（聊天软件通用语），颜色随被回复方身份 */
-  border-left: 2px solid color-mix(in srgb, var(--msg-quote-accent) 55%, transparent);
-  border-radius: var(--radius-xs) var(--msg-radius-sm) var(--msg-radius-sm) var(--radius-xs);
-  font-size: var(--msg-font-sm);
-  line-height: 1.5;
-  text-align: left;
-  color: var(--el-text-color-secondary);
-  background: var(--el-fill-color-lighter);
-
-  .msg-quote-nick {
-    flex: none;
-    max-width: 40%;
-    overflow: hidden;
-    font-weight: 600;
-    color: var(--msg-quote-ink);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .msg-quote-text {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-}
-
-/* 引用块按被回复方身份取色：与消息行身份色同源，避免「成员」在不同区域两套颜色。
-   ink 混黑保证小字号在浅底上过 AA；粉丝昵称本就是品牌紫，保持原色即可。 */
-.msg-quote--host {
-  --msg-quote-accent: var(--color-rooms);
-  --msg-quote-ink: color-mix(in srgb, var(--color-rooms) 55%, #000);
-}
-
-.msg-quote--member {
-  --msg-quote-accent: var(--color-member-guest);
-  --msg-quote-ink: color-mix(in srgb, var(--color-member-guest) 55%, #000);
-}
-
-.msg-quote--gift {
-  --msg-quote-accent: var(--el-color-warning);
-  --msg-quote-ink: var(--msg-gift-ink);
-}
-
-.msg-quote--fan {
-  --msg-quote-accent: var(--brand-primary);
-  --msg-quote-ink: var(--brand-primary);
-}
-
-/* ===== 翻牌卡：成员回答（上）+ 粉丝提问（下），中间一条分隔线 =====
-   翻牌不是回复某条消息，而是成员对粉丝提问的公开回答，所以不复用引用块：
-   自带卡片外壳，回答在上（主内容）、被翻提问在下（完整展开）。 */
-.msg-flip {
-  display: flex;
-  flex-direction: column;
-  width: fit-content;
-  max-width: 100%;
-  overflow: hidden;
-  /* 收角一侧与头像同向，其余三面取气泡大档——与同层级的消息气泡对齐 */
-  border-radius: var(--radius-xs) var(--msg-radius) var(--msg-radius) var(--msg-radius);
-  font-size: var(--msg-font);
-  line-height: 1.6;
-  text-align: left;
-  background: var(--el-fill-color-lighter);
-  /* 描边用 inset 阴影而非 border：配合 overflow 裁圆角不会在四角留缺口 */
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-rooms) 24%, transparent);
-}
-
-/* 上半：成员的回答（文字 / 语音条 / 视频），整宽展示 */
-.msg-flip-answer {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  min-width: 0;
-  padding: 8px 12px;
-  color: var(--el-text-color-primary);
-
-  /* 卡片宽度由内容决定（fit-content），媒体块按百分比铺满时不能再向外撑 */
-  video {
-    max-width: 100%;
-    /* 与卡片同心：外角取同心内角，否则画面圆角会贴着卡片圆角"各转各的" */
-    border-radius: var(--msg-radius-inner);
-  }
-}
-
-.msg-flip-answer-text {
-  margin: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-/* 下半：被翻的粉丝提问。原样完整展示，不截断；底衬压一档读起来是「背景信息」 */
-.msg-flip-ask {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 8px 12px;
-  /* 分隔线同样走 inset 阴影：border 会在卡片圆角处被裁出缺口。
-   * 颜色取「房间色混进主题描边」，和卡片外圈、提问药丸同一套强调色，明暗主题都稳 */
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--color-rooms) 30%, var(--el-border-color-lighter));
-  color: var(--el-text-color-secondary);
-  background: var(--el-fill-color-light);
-}
-
-.msg-flip-ask-tag {
-  @extend %mini-pill;
-
-  /* 提问可能占多行，标签始终贴在首行 */
-  margin-top: 3px;
-  line-height: 15px;
-  color: var(--color-rooms);
-  background: color-mix(in srgb, var(--color-rooms) 14%, transparent);
-}
-
-.msg-flip-ask-text {
-  min-width: 0;
-  margin: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-/* ===== 直播/回放分享卡：竖排小卡（LiveItem 同构）——16:9 封面 + 角标叠封面 + 标题 + 时间/动作 ===== */
-.msg-bubble--live {
-  padding: 4px;
-  background: var(--el-fill-color-light);
-}
-
-.msg-live {
-  display: flex;
-  flex-direction: column;
-  width: 272px;
-  min-width: 0;
-  padding: 0;
-  border: none;
-  font: inherit;
-  text-align: left;
-  color: inherit;
-  background: none;
-  /* 与气泡内壁同心：外角取同心内角，收角一侧与气泡收角对齐 */
-  border-radius: var(--radius-xs) var(--msg-radius-inner) var(--msg-radius-inner) var(--msg-radius-inner);
-
-  &.is-clickable {
-    cursor: pointer;
-
-    &:hover {
-      .msg-live-cover-img {
-        transform: scale(1.04);
-      }
-
-      .msg-live-action {
-        color: var(--color-lives);
-      }
-
-      .msg-live-play {
-        transform: translateY(-1px) scale(1.06);
-        background: color-mix(in srgb, var(--color-lives) 86%, #000);
-        box-shadow: 0 8px 24px color-mix(in srgb, var(--color-lives) 42%, transparent);
-      }
-    }
-  }
-}
-
-.msg-live-cover {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 3 / 4;
-  overflow: hidden;
-  /* 与卡片同角（卡片 padding 为 0，内角不再递减），左上咬合气泡收角 */
-  border-radius: var(--radius-xs) var(--msg-radius-inner) var(--msg-radius-inner) var(--msg-radius-inner);
-  background: var(--el-fill-color);
-}
-
-.msg-live-cover-img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  transition: transform 0.3s ease;
-}
-
-/* 直播封面蒙层：底部稍深，保证中央播放入口与页面底色之间总有足够对比 */
-.msg-live-cover-mask {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-  background: linear-gradient(180deg, rgba(0, 0, 0, 18%), rgba(0, 0, 0, 46%));
-}
-
-.msg-live-play {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 46px;
-  height: 46px;
-  border: 1px solid rgba(255, 255, 255, 50%);
-  border-radius: 50%;
-  color: #fff;
-  background: rgba(0, 0, 0, 42%);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 28%);
-  backdrop-filter: blur(8px);
-  transition:
-    transform 0.2s ease,
-    background-color 0.2s ease,
-    box-shadow 0.2s ease;
-}
-
-/* 封面兜底：解析不到封面或加载失败时回退类型图标 */
-.msg-live-cover-ph {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  height: 100%;
-  color: #fff;
-  background: var(--color-lives);
-}
-
-/* 类型角标叠封面左上角（LiveItem 同位）；配色对齐 LiveItem（直播玫红 / 电台绿 / 录屏琥珀），回放中性灰 */
-.msg-live-badge {
-  position: absolute;
-  top: 6px;
-  left: 6px;
-  z-index: 2;
-  padding: 1px 7px;
-  border-radius: var(--msg-radius-sm);
-  font-size: var(--msg-font-xs);
-  font-weight: 600;
-  line-height: 17px;
-  color: #fff;
-
-  &.msg-live-badge--live {
-    background: var(--color-lives);
-  }
-
-  &.msg-live-badge--radio {
-    background: var(--color-downloads);
-  }
-
-  &.msg-live-badge--screen {
-    background: var(--color-shows);
-  }
-
-  &.msg-live-badge--playback {
-    background: var(--el-color-info);
-  }
-}
-
-.msg-live-text {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  width: 100%;
-  min-width: 0;
-  padding: 10px 6px 5px;
-}
-
-.msg-live-title {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-  font-size: var(--msg-font);
-  line-height: 1.5;
-  word-break: break-word;
-  color: var(--el-text-color-primary);
-}
-
-.msg-live-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: var(--msg-font-xs);
-  line-height: 1.4;
-  font-variant-numeric: tabular-nums;
-  color: var(--el-text-color-placeholder);
-}
-
-/* 动作提示：可点时才渲染，文案按回放/直播区分（观看回放 / 进入直播） */
-.msg-live-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  margin-left: auto;
-  color: var(--el-text-color-secondary);
-  transition: color 0.18s ease;
-}
-
-/* 媒体气泡：去掉外层聊天底框，媒体贴边展示（自带圆角/底色） */
-.msg-bubble--media {
-  padding: 0;
-  background: none;
-}
-
-.msg-image {
-  display: block;
-  /* 宽高由组件按原图算定（见 PreviewImage 的 boxStyle）；这两行只兜窄窗与超限 */
-  max-width: min(240px, 100%);
-  max-height: 280px;
-  border-radius: var(--msg-radius);
-  /* 加载前/透明图的底色，避免空白一块再突然出图 */
-  background: var(--el-fill-color-light);
-  cursor: zoom-in;
-}
-
-.msg-video {
-  display: block;
-  /* 默认 16:9 预留兜底；bodys 带真实 w/h 时 videoBoxStyle 覆盖为真实比例
-     （竖屏高度封顶）——加载前后高度都不变，滚动不抖动 */
-  width: min(280px, 100%);
-  aspect-ratio: 16 / 9;
-  border-radius: var(--msg-radius);
-  background: #000;
-}
-
-/* 语音条附带的正文（语音回复的回复语等） */
-
-.msg-media-text {
-  margin: 6px 0 0;
-  font-size: var(--msg-font);
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
-  color: var(--el-text-color-regular);
-}
-
-/* 系统通知（禁言 / 关闭房间聊天）：居中弱化小药丸，不占头像位 */
-.msg-row--system {
-  justify-content: center;
-  padding: 4px 0;
-}
-
-.msg-system-pill {
-  padding: 3px 10px;
-  border-radius: var(--radius-xs);
-  font-size: var(--msg-font-xs);
-  color: var(--el-text-color-placeholder);
-  background: var(--el-fill-color-lighter);
-}
-
-/* 日期分隔线 */
-.msg-date-pill {
-  width: fit-content;
-  padding: 2px 10px;
-  margin: fluid(8px, 10px) auto fluid(3px, 4px);
-  border-radius: var(--radius-xs);
-  font-size: var(--msg-font-xs);
-  color: var(--el-text-color-placeholder);
-}
-
-/* 未读分割线：两侧细线夹一行品牌色文案（flex 撑满行宽，线自动延伸）。
- * 比日期药丸更强——它回答的是「从哪里开始是新消息」，是进房后第一眼要找的东西 */
-.msg-unread-pill {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: fluid(10px, 14px) 0 fluid(5px, 6px);
-  font-size: var(--msg-font-xs);
-  line-height: 1;
-  color: var(--brand-primary, var(--el-color-primary));
-
-  &::before,
-  &::after {
-    content: '';
-    flex: 1;
-    height: 1px;
-    background: rgba(var(--brand-rgb), 0.28);
-  }
-}
-
-/* 等级徽章：金色语义对齐弹幕气泡的 Lv；房主标签与等级互斥，不并存 */
-.msg-level {
-  @extend %mini-pill;
-
-  padding: 0 6px;
-  line-height: 16px;
-  font-variant-numeric: tabular-nums;
-  color: var(--el-color-warning);
-  background: var(--el-color-warning-light-9);
-  box-shadow: inset 0 0 0 1px var(--el-color-warning-light-5);
-}
-
-/* ===== 新消息到达：一次性高亮（只贴底时挂上）=====
- * 底色渐隐 + 左侧细条，一眼看出「刚进来这几条」；上翻浏览时不挂，交给浮标计数。
- * prefers-reduced-motion 下动画关掉、退化为静态细条 —— 不用动效也仍有位置提示 */
-.msg-row.is-arriving {
-  animation: msg-arrive-flash var(--arrive-flash) ease-out both;
-}
-
-.msg-row.is-arriving::before {
-  content: '';
-  position: absolute;
-  top: 6px;
-  bottom: 6px;
-  left: -7px;
-  width: 2px;
-  border-radius: var(--radius-pill);
-  background: var(--color-rooms);
-  animation: msg-arrive-bar var(--arrive-flash) ease-out both;
-}
-
-@keyframes msg-arrive-flash {
-  from {
-    background-color: color-mix(in srgb, var(--color-rooms) 13%, transparent);
-  }
-
-  to {
-    background-color: transparent;
-  }
-}
-
-@keyframes msg-arrive-bar {
-  0% {
-    opacity: 0;
-    transform: scaleY(0.4);
-  }
-
-  22% {
-    opacity: 1;
-    transform: none;
-  }
-
-  100% {
-    opacity: 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .msg-row.is-arriving,
-  .msg-row.is-arriving::before {
-    animation: none;
-  }
 }
 
 /* 上翻历史时收到新消息的浮标：悬在聊天区右下角 */

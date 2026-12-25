@@ -631,6 +631,7 @@ pub fn open(
                 // 播放窗关闭不触发渲染层退订：连带退掉它订阅的弹幕会话
                 state.danmaku().stop_window(&label_for_events);
                 state.bilibili_danmaku().stop_window(&label_for_events);
+                // 房间 QChat 退订由公共 wire_maximize_events 的 Destroyed 兜底（幂等，不重复调用）
                 // 防休眠租约按窗口归属：播放中关窗 / 重载后，渲染层记不住那个 id
                 let released = state.sleep().release_window(&label_for_events);
                 if released > 0 {

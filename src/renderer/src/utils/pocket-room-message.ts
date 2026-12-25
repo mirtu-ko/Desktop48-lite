@@ -27,6 +27,7 @@ export type PocketRoomMessageKind
     | 'reply'
     | 'flip'
     | 'live'
+    | 'share'
     | 'gift'
     | 'vote'
     | 'system'
@@ -112,6 +113,13 @@ export interface PocketRoomMessageView {
   liveCover: string
   /** true = 指向录播/回放，点击走回放播放窗；false = 实时直播 */
   liveIsPlayback: boolean
+
+  /** 网页分享卡（SHARE_WEB）封面直链；空串 = 无封面，卡片回退链接图标 */
+  shareCover: string
+  /** 网页分享卡摘要（shareDesc）；空串 = 无摘要 */
+  shareDesc: string
+  /** 网页分享卡目标链接（仅 http/https）；空串 = 不可打开 */
+  shareUrl: string
 }
 
 /**
@@ -120,6 +128,11 @@ export interface PocketRoomMessageView {
  */
 export function liveShareTitle(text: string): string {
   return text.replace(/^\[直播分享\]\s*/, '').trim()
+}
+
+/** 网页分享正文 → 纯标题：剥掉归一层加的 [分享] 前缀，空标题由卡片兜底 */
+export function webShareTitle(text: string): string {
+  return text.replace(/^\[分享\]\s*/, '').trim()
 }
 
 /**
@@ -134,6 +147,7 @@ const PLACEHOLDER_TEXTS = new Set([
   '[语音回复消息]',
   '[翻牌回复]',
   '[直播分享]',
+  '[分享]',
   '[礼物]',
   '[投票]',
   '[禁言通知]',
@@ -147,7 +161,7 @@ export function isPlaceholderText(text: string): boolean {
   return !text || PLACEHOLDER_TEXTS.has(text)
 }
 
-export type PocketRoomCopyKey = 'text' | 'image' | 'audio' | 'video'
+export type PocketRoomCopyKey = 'text' | 'image' | 'audio' | 'video' | 'link'
 
 /**
  * 一条消息可复制的内容清单：正文优先，媒体直链在后；空数组 = 无可复制内容（系统通知、投票）。
@@ -157,8 +171,11 @@ export type PocketRoomCopyKey = 'text' | 'image' | 'audio' | 'video'
  */
 export function pocketRoomCopyTargets(message: PocketRoomMessageView): Array<{ key: PocketRoomCopyKey, text: string }> {
   const targets: Array<{ key: PocketRoomCopyKey, text: string }> = []
-  if (message.kind !== 'gift' && message.kind !== 'live' && !isPlaceholderText(message.text))
+  if (message.kind !== 'gift' && message.kind !== 'live' && message.kind !== 'share' && !isPlaceholderText(message.text))
     targets.push({ key: 'text', text: message.text })
+  // 网页分享卡没有用户正文，可复制的是卡片目标链接（标题/摘要只是展示文案）
+  if (message.kind === 'share' && message.shareUrl)
+    targets.push({ key: 'link', text: message.shareUrl })
   if (message.imageUrl)
     targets.push({ key: 'image', text: message.imageUrl })
   if (message.audioUrl)
@@ -377,6 +394,11 @@ function messageText(msgType: string, msg: Record<string, unknown>, body: Record
       const title = str(info.shareTitle) || str(info.liveTitle) || str(info.title)
       return title ? `[直播分享] ${title}` : '[直播分享]'
     }
+    case 'SHARE_WEB': {
+      const info = parseJson(body?.shareInfo) || body || {}
+      const title = replacePocketEmoji(str(info.shareTitle) || str(info.title))
+      return title ? `[分享] ${title}` : '[分享]'
+    }
     case 'PRESENT_NORMAL':
     case 'PRESENT_TEXT':
     case 'GIFT_TEXT':
@@ -554,6 +576,19 @@ export function normalizePocketRoomMessage(raw: unknown): PocketRoomMessageView 
   let liveStartTime = 0
   let liveCover = ''
   let liveIsPlayback = false
+
+  let shareCover = ''
+  let shareDesc = ''
+  let shareUrl = ''
+  if (msgType === 'SHARE_WEB') {
+    const info = parseJson(body?.shareInfo) || body || {}
+    shareCover = mediaUrl(firstStr(info, ['sharePic', 'cover', 'pic', 'imgUrl', 'image']), 'source')
+    shareDesc = replacePocketEmoji(str(info.shareDesc) || str(info.desc) || str(info.description))
+    const rawUrl = firstStr(info, ['jumpPath', 'url', 'link'])
+    // 只有 http/https 才进卡片链接：外链由系统浏览器打开，不能让 file:// / 自定义协议透传
+    shareUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : ''
+  }
+
   if (msgType === 'LIVEPUSH' || msgType === 'OPEN_LIVE' || msgType === 'SHARE_LIVE'
     || msgType === 'SHARE_PLAYBACK' || msgType === 'PLAYBACK_SHARE') {
     const info = parseJson(body?.shareInfo) || parseJson(body?.livePushInfo) || body
@@ -598,6 +633,9 @@ export function normalizePocketRoomMessage(raw: unknown): PocketRoomMessageView 
     liveStartTime,
     liveCover,
     liveIsPlayback,
+    shareCover,
+    shareDesc,
+    shareUrl,
   }
 }
 
@@ -668,6 +706,8 @@ function messageKind(msgType: string): PocketRoomMessageKind {
     case 'SHARE_PLAYBACK':
     case 'PLAYBACK_SHARE':
       return 'live'
+    case 'SHARE_WEB':
+      return 'share'
     case 'PRESENT_NORMAL':
     case 'PRESENT_TEXT':
     case 'GIFT_TEXT':

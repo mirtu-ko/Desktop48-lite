@@ -12,9 +12,9 @@
 //! 终端类型（属性 3）恒为 AOS：两个官方 App 都是 Android 客户端，忠实模拟即报 AOS。
 //! 注意 2/2 是账号级登录，建连会顶掉同账号的其他在线设备，故房间页默认不连。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -40,9 +40,11 @@ const CMD_QCHAT_LOGIN: u8 = 2;
 const CMD_QCHAT_MESSAGE: u8 = 11;
 /// 发送消息：属性表报文（与 24/11 推送同构，只是方向相反）。
 const CMD_QCHAT_SEND: u8 = 10;
-/// 访客订阅走 25/9，正式成员订阅走 24/15
+/// 访客订阅走 25/9，访客进/退服务器走 25/10 / 25/11，正式成员订阅走 24/15
 const SERVICE_QCHAT_VISITOR: u8 = 25;
 const CMD_SUBSCRIBE_VISITOR: u8 = 9;
+const CMD_ENTER_SERVER_VISITOR: u8 = 10;
+const CMD_LEAVE_SERVER_VISITOR: u8 = 11;
 const CMD_SUBSCRIBE_MEMBER: u8 = 15;
 
 /// 单连接订阅频道数上限（参考实现同值）
@@ -65,6 +67,8 @@ pub struct QChatRawMessage {
     pub from_nick: String,
     pub time: i64,
     /// 0 = 文本，100 = 自定义（回复等，正文在 attachment）
+    /// 前端 `PocketRoomQChatMessage` 契约字段名是 `type`（不是 `msgType`），推送与发送回显必须同形
+    #[serde(rename = "type")]
     pub msg_type: i64,
     pub body: String,
     pub attachment: String,
@@ -222,6 +226,52 @@ pub fn build_subscription_body(
     Ok(body)
 }
 
+/// 25/10（enterAsVisitor）与 25/11（leaveAsVisitor）body（来自 Pocket48 7.1.44 `qchat/d/b/u` & `bw`）：
+/// 单张属性表 `{1: "[serverId]"}`（key 1 为数字 JSON 数组字符串）。
+pub fn build_visitor_server_body(server_id: &str) -> Result<Vec<u8>, String> {
+    let valid = !server_id.is_empty()
+        && server_id.len() <= 32
+        && server_id.chars().all(|ch| ch.is_ascii_digit());
+    if !valid {
+        return Err("缺少有效的云信服务器 ID".to_string());
+    }
+    Ok(encode_properties(&[(1, format!("[{server_id}]"))]))
+}
+
+/// 25/10 回包（`qchat/d/c/v`）：长度前缀 UTF-8 字符串，内容为 `failedIds` JSON 数组。
+/// 兼容裸 JSON（无长度前缀，或前缀解析不成立时直接按整包 JSON 解析）。
+pub fn decode_visitor_server_failures(body: &[u8]) -> Vec<String> {
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let mut payload = body;
+    if let Some((length, size)) = read_varint(body, 0)
+        && let Some(end) = size.checked_add(length as usize)
+        && end <= body.len()
+    {
+        let candidate = &body[size..end];
+        if let Ok(text) = std::str::from_utf8(candidate)
+            && text.trim_start().starts_with('[')
+        {
+            payload = candidate;
+        }
+    }
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_slice::<serde_json::Value>(payload)
+    else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            serde_json::Value::Number(num) => Some(num.to_string()),
+            serde_json::Value::String(text) if !text.trim().is_empty() => {
+                Some(text.trim().to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// 24/10 发送 body：与 24/11 推送同一张属性表（1 频道 / 9 类型 / 10 正文 / 11 附件 / 12 ext / 13 客户端 ID）。
 ///
 /// 100–105 恒为 1：这是口袋客户端自己带的几个「已读 / 回执」开关位，缺了会被服务端当老版本拒收。
@@ -303,6 +353,7 @@ pub fn normalize_message(body: &[u8]) -> Result<QChatRawMessage, String> {
 /// - 25/9（访客订阅，qchat/d/c/df）：varint failedCount + failedCount × 属性表 {1: serverId, 2: channelId}
 /// - 24/15（成员订阅，qchat/d/c/dg）：varint unreadCount + unreadCount × 未读属性表，
 ///   随后可选 varint failedCount + failedCount × 属性表 {1: serverId, 2: channelId}
+///
 /// 空回包 / 截断返回已解析到的失败项（解不出视为无失败）。
 pub fn read_subscribe_failures(body: &[u8], visitor: bool) -> Vec<String> {
     fn read_count(body: &[u8], offset: &mut usize) -> Option<usize> {
@@ -360,6 +411,103 @@ pub fn read_subscribe_failures(body: &[u8], visitor: bool) -> Vec<String> {
     };
     read_failed_entries(body, &mut offset, failed_count, &mut failed);
     failed
+}
+
+/// 校验 25/10 enterAsVisitor 回包：非 200 或失败清单包含目标 server 时返回错误码。
+fn visitor_server_entry_error_code(result_code: i16, body: &[u8], server_id: &str) -> Option<i16> {
+    if result_code != 200 {
+        return Some(result_code);
+    }
+    decode_visitor_server_failures(body)
+        .iter()
+        .any(|id| id == server_id)
+        .then_some(403)
+}
+
+/// 诊断用：格式化订阅回包（未读数 / 失败条目全部属性 / 前 64 字节 hex），便于排查 403 拒收原因。
+fn describe_subscribe_response(body: &[u8], visitor: bool) -> String {
+    fn format_props(properties: &BTreeMap<u32, Vec<u8>>) -> String {
+        let parts: Vec<String> = properties
+            .iter()
+            .map(|(key, value)| {
+                let text = String::from_utf8_lossy(value);
+                let clipped = if text.chars().count() > 32 {
+                    format!("{}…", text.chars().take(32).collect::<String>())
+                } else {
+                    text.to_string()
+                };
+                format!("{key}={clipped}")
+            })
+            .collect();
+        format!("{{{}}}", parts.join(", "))
+    }
+    fn format_hex_prefix(body: &[u8]) -> String {
+        const LIMIT: usize = 64;
+        let shown = body.len().min(LIMIT);
+        let mut out = String::with_capacity(shown * 2 + 1);
+        for byte in &body[..shown] {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        if body.len() > LIMIT {
+            out.push('…');
+        }
+        out
+    }
+
+    let mut offset = 0usize;
+    let mut unread_part = String::new();
+    if !visitor {
+        let Some((unread_count, size)) = read_varint(body, offset) else {
+            return format!(
+                "len={} parse=unread_missing hex={}",
+                body.len(),
+                format_hex_prefix(body)
+            );
+        };
+        offset += size;
+        unread_part = format!("unread={unread_count} ");
+        for _ in 0..unread_count.min(1000) {
+            let Some((_, next)) = decode_properties_at(body, offset) else {
+                return format!(
+                    "len={} {unread_part}parse=unread_truncated hex={}",
+                    body.len(),
+                    format_hex_prefix(body)
+                );
+            };
+            offset = next;
+        }
+        if offset >= body.len() {
+            return format!(
+                "len={} {unread_part}failed=[] hex={}",
+                body.len(),
+                format_hex_prefix(body)
+            );
+        }
+    }
+
+    let Some((failed_count, size)) = read_varint(body, offset) else {
+        return format!(
+            "len={} {unread_part}parse=failed_missing hex={}",
+            body.len(),
+            format_hex_prefix(body)
+        );
+    };
+    offset += size;
+    let mut entries = Vec::new();
+    for _ in 0..failed_count.min(1000) {
+        let Some((properties, next)) = decode_properties_at(body, offset) else {
+            entries.push("<truncated>".to_string());
+            break;
+        };
+        offset = next;
+        entries.push(format_props(&properties));
+    }
+    format!(
+        "len={} {unread_part}failed_count={failed_count} failed=[{}] hex={}",
+        body.len(),
+        entries.join("; "),
+        format_hex_prefix(body)
+    )
 }
 
 /// NIM LBS 取接入地址（`conf.jsp`，回包 `common.link[0]`，旧形态 `link[0]` 兼容）。
@@ -437,7 +585,17 @@ pub struct NimQChatClient {
     stopped: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     ever_connected: Arc<AtomicBool>,
-    subscriptions: Arc<tokio::sync::Mutex<BTreeMap<String, Subscription>>>,
+    /// 连接代际：connect / destroy / 会话断开都会推进，在途 establish 据此放弃并清理自己的会话
+    generation: AtomicU64,
+    reconnect_attempt: AtomicU32,
+    reconnect_running: Arc<AtomicBool>,
+    /// 串行化并发 connect（等价原版 connectPromise 共享同一轮建连结果）
+    connect_gate: tokio::sync::Mutex<()>,
+    subscriptions: Arc<std::sync::Mutex<BTreeMap<String, Subscription>>>,
+    /// 当前会话已通过 25/10 enterAsVisitor 进入的 server（上限 10，退订无剩余访客频道时发 25/11 释放）
+    visitor_servers: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// per-server 门闩：串行化访客 25/10/25/11 与订阅登记 / 退订，避免 check-then-act 与在途订阅互踢
+    visitor_gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     events: mpsc::UnboundedSender<QChatEvent>,
     nim_session: Arc<tokio::sync::Mutex<Option<Arc<CommonlinkSession>>>>,
     qchat_session: Arc<tokio::sync::Mutex<Option<Arc<CommonlinkSession>>>>,
@@ -455,7 +613,13 @@ impl NimQChatClient {
             stopped: Arc::new(AtomicBool::new(false)),
             connected: Arc::new(AtomicBool::new(false)),
             ever_connected: Arc::new(AtomicBool::new(false)),
-            subscriptions: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+            generation: AtomicU64::new(0),
+            reconnect_attempt: AtomicU32::new(0),
+            reconnect_running: Arc::new(AtomicBool::new(false)),
+            connect_gate: tokio::sync::Mutex::new(()),
+            subscriptions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            visitor_servers: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            visitor_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             events,
             nim_session: Arc::new(tokio::sync::Mutex::new(None)),
             qchat_session: Arc::new(tokio::sync::Mutex::new(None)),
@@ -464,6 +628,34 @@ impl NimQChatClient {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
+    }
+
+    fn subscriptions_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Subscription>> {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn visitor_servers_lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.visitor_servers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn visitor_server_gate(&self, server_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self
+            .visitor_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates
+            .entry(server_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn is_current_attempt(&self, generation: u64) -> bool {
+        !self.stopped.load(Ordering::Relaxed)
+            && self.generation.load(Ordering::SeqCst) == generation
     }
 
     fn emit(&self, event: QChatEvent) {
@@ -477,26 +669,114 @@ impl NimQChatClient {
     }
 
     /// 建立双会话并恢复订阅。
-    pub async fn connect(self: &Arc<Self>) -> Result<(), String> {
-        self.connect_detailed().await.map_err(|err| err.to_string())
+    pub async fn connect(self: &Arc<Self>) -> Result<(), SessionError> {
+        self.connect_detailed().await.map(|_| ())
     }
 
-    async fn connect_detailed(self: &Arc<Self>) -> Result<(), SessionError> {
+    /// 返回 true = 当前已连接 / 本轮成功；false = 本轮已过期（被更晚的 connect/destroy 取代）。
+    async fn connect_detailed(self: &Arc<Self>) -> Result<bool, SessionError> {
+        // 原版 connect(): 已连接且未 stopped 时直接成功，避免重复建连顶掉现有会话
+        if self.stopped.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if self.connected.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let _gate = self.connect_gate.lock().await;
+        if self.stopped.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if self.connected.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
         let options = &self.options;
         if options.app_key.is_empty() || options.account.is_empty() || options.token.is_empty() {
             return Err(protocol_error("缺少云信 AppKey、账号或令牌", 0));
         }
-        self.stopped.store(false, Ordering::Relaxed);
+        // 不在这里清 stopped：destroy() 是单向终止，迟到的 connect 不得复活已销毁会话
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.stopped.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         self.destroy_sessions().await;
 
-        let result = self.establish().await;
-        if result.is_err() {
-            self.destroy_sessions().await;
+        self.establish(generation).await
+    }
+
+    async fn abort_if_stale(
+        &self,
+        generation: u64,
+        nim: &mut Option<Arc<CommonlinkSession>>,
+        qchat: &mut Option<Arc<CommonlinkSession>>,
+    ) -> bool {
+        if self.is_current_attempt(generation) {
+            return false;
+        }
+        let nim = nim.take();
+        let qchat = qchat.take();
+        self.release_owned_sessions(nim.as_ref(), qchat.as_ref())
+            .await;
+        true
+    }
+
+    /// 只销毁本轮建连自己创建的会话，并仅在槽位仍指向它时清空（原版 releaseOwnedSessions）。
+    async fn release_owned_sessions(
+        &self,
+        nim: Option<&Arc<CommonlinkSession>>,
+        qchat: Option<&Arc<CommonlinkSession>>,
+    ) {
+        if let Some(session) = nim {
+            session.destroy();
+            let mut slot = self.nim_session.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, session))
+            {
+                *slot = None;
+            }
+        }
+        if let Some(session) = qchat {
+            session.destroy();
+            let mut slot = self.qchat_session.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, session))
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    async fn establish(self: &Arc<Self>, generation: u64) -> Result<bool, SessionError> {
+        let mut nim_owned: Option<Arc<CommonlinkSession>> = None;
+        let mut qchat_owned: Option<Arc<CommonlinkSession>> = None;
+        let result = self
+            .establish_steps(generation, &mut nim_owned, &mut qchat_owned)
+            .await;
+        if let Err(err) = result {
+            if self.is_current_attempt(generation) {
+                self.destroy_sessions().await;
+            } else {
+                self.release_owned_sessions(nim_owned.as_ref(), qchat_owned.as_ref())
+                    .await;
+            }
+            return Err(err);
         }
         result
     }
 
-    async fn establish(self: &Arc<Self>) -> Result<(), SessionError> {
+    async fn establish_steps(
+        self: &Arc<Self>,
+        generation: u64,
+        nim_owned: &mut Option<Arc<CommonlinkSession>>,
+        qchat_owned: &mut Option<Arc<CommonlinkSession>>,
+    ) -> Result<bool, SessionError> {
+        if self
+            .abort_if_stale(generation, nim_owned, qchat_owned)
+            .await
+        {
+            return Ok(false);
+        }
         let address = request_nim_address(
             &self.http,
             &self.options.app_key,
@@ -505,6 +785,12 @@ impl NimQChatClient {
         )
         .await
         .map_err(|msg| protocol_error(&msg, 0))?;
+        if self
+            .abort_if_stale(generation, nim_owned, qchat_owned)
+            .await
+        {
+            return Ok(false);
+        }
 
         let nim = Arc::new(
             CommonlinkSession::connect(&LoginSpec {
@@ -522,6 +808,13 @@ impl NimQChatClient {
             .await?,
         );
         *self.nim_session.lock().await = Some(nim.clone());
+        *nim_owned = Some(nim.clone());
+        if self
+            .abort_if_stale(generation, nim_owned, qchat_owned)
+            .await
+        {
+            return Ok(false);
+        }
 
         // NIM 会话上索取 QChat 接入地址，再建第二条连接
         let response = nim
@@ -532,12 +825,20 @@ impl NimQChatClient {
                 "获取 QChat 地址失败",
             )
             .await?;
+        if self
+            .abort_if_stale(generation, nim_owned, qchat_owned)
+            .await
+        {
+            return Ok(false);
+        }
         let addresses = decode_string_array(&response.body);
-        let Some(first) = addresses.first() else {
+        if addresses.is_empty() {
             return Err(protocol_error("云信没有返回 QChat 连接地址", 0));
-        };
-        let qchat_address =
-            crate::nim::parse_tcp_address(first).map_err(|msg| protocol_error(&msg, 0))?;
+        }
+        // 重连轮换 QChat 接入地址（与原版 qchatAddresses[reconnectAttempt % length] 一致）
+        let index = self.reconnect_attempt.load(Ordering::Relaxed) as usize % addresses.len();
+        let qchat_address = crate::nim::parse_tcp_address(&addresses[index])
+            .map_err(|msg| protocol_error(&msg, 0))?;
 
         let qchat = Arc::new(
             CommonlinkSession::connect(&LoginSpec {
@@ -555,22 +856,30 @@ impl NimQChatClient {
             .await?,
         );
         *self.qchat_session.lock().await = Some(qchat.clone());
-
-        // 建连期间若已调用 destroy()，立即清理并退出，避免残留连接。
-        if self.stopped.load(Ordering::Relaxed) {
-            self.destroy();
-            return Err(protocol_error("会话已销毁（退房或登出）", 0));
+        *qchat_owned = Some(qchat.clone());
+        if self
+            .abort_if_stale(generation, nim_owned, qchat_owned)
+            .await
+        {
+            return Ok(false);
         }
 
         // 置位必须在恢复订阅之前：subscribe_channel 以 connected 为守卫
         self.connected.store(true, Ordering::Relaxed);
         self.ever_connected.store(true, Ordering::Relaxed);
+        // 新建会话尚未 enterAsVisitor，清空旧会话记录
+        self.visitor_servers_lock().clear();
 
         // 重连后恢复订阅：按上次成功的身份优先恢复，被业务拒绝仍可回退另一种身份
-        let restoring: Vec<Subscription> =
-            self.subscriptions.lock().await.values().cloned().collect();
+        let restoring: Vec<Subscription> = self.subscriptions_lock().values().cloned().collect();
         let mut restored = 0usize;
         for subscription in &restoring {
+            if self
+                .abort_if_stale(generation, nim_owned, qchat_owned)
+                .await
+            {
+                return Ok(false);
+            }
             match self
                 .subscribe_channel(
                     &subscription.server_id,
@@ -583,15 +892,29 @@ impl NimQChatClient {
                 Err(err) => self.report(err),
             }
         }
+        if self
+            .abort_if_stale(generation, nim_owned, qchat_owned)
+            .await
+        {
+            return Ok(false);
+        }
+        // 原版：订阅恢复不全视为本轮失败（抛错后由 connect/重连兜底），不广播已连接
+        if restored < restoring.len() {
+            return Err(protocol_error(
+                &format!("QChat 订阅恢复失败（{restored}/{}）", restoring.len()),
+                0,
+            ));
+        }
+        self.reconnect_attempt.store(0, Ordering::Relaxed);
         log_line(&format!(
-            "[nim-qchat] 已连接：账号={} 订阅恢复={restored}/{}",
+            "[nim-qchat] QChat 已连接：账号={} 订阅恢复={restored}/{}",
             mask_account(&self.options.account),
             restoring.len()
         ));
         if self.connected.load(Ordering::Relaxed) {
             self.emit(QChatEvent::Connected);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// 订阅频道：默认优先正式成员订阅（24/15）；prefer_visitor=true 时优先访客订阅（25/9）。
@@ -606,25 +929,18 @@ impl NimQChatClient {
             return Err("房间连接已断开".to_string());
         }
         let key = channel_key(server_id, channel_id);
-        let known = self.subscriptions.lock().await;
-        if known.len() >= CHANNEL_SUBSCRIBE_LIMIT && !known.contains_key(&key) {
-            return Err("云信频道订阅数已达上限".to_string());
+        {
+            let known = self.subscriptions_lock();
+            if known.len() >= CHANNEL_SUBSCRIBE_LIMIT && !known.contains_key(&key) {
+                return Err("云信频道订阅数已达上限".to_string());
+            }
         }
-        drop(known);
 
         match self
-            .request_subscribe(server_id, channel_id, prefer_visitor)
+            .subscribe_with_identity(server_id, channel_id, prefer_visitor)
             .await
         {
             Ok(()) => {
-                self.subscriptions.lock().await.insert(
-                    key.clone(),
-                    Subscription {
-                        server_id: server_id.to_string(),
-                        channel_id: channel_id.to_string(),
-                        visitor: prefer_visitor,
-                    },
-                );
                 log_line(&format!(
                     "[nim-qchat] 订阅成功：{key}（{}）",
                     if prefer_visitor { "访客" } else { "成员" }
@@ -638,17 +954,9 @@ impl NimQChatClient {
                     if prefer_visitor { "访客" } else { "成员" },
                     if fallback_visitor { "访客" } else { "成员" }
                 ));
-                self.request_subscribe(server_id, channel_id, fallback_visitor)
+                self.subscribe_with_identity(server_id, channel_id, fallback_visitor)
                     .await
                     .map_err(|err| err.to_string())?;
-                self.subscriptions.lock().await.insert(
-                    key.clone(),
-                    Subscription {
-                        server_id: server_id.to_string(),
-                        channel_id: channel_id.to_string(),
-                        visitor: fallback_visitor,
-                    },
-                );
                 log_line(&format!(
                     "[nim-qchat] 订阅成功：{key}（{}）",
                     if fallback_visitor { "访客" } else { "成员" }
@@ -659,10 +967,61 @@ impl NimQChatClient {
         }
     }
 
-    /// 退订频道：失败不报错（连接断开时退订本无意义），仅从订阅表摘除。
+    /// 以指定身份完成请求并把订阅登记进表。访客路径全程持 per-server 门闩：
+    /// 25/10 → 25/9 → 登记（失败回滚 25/11）在跨 await 期间串行，避免同 server 并发订阅重复进入、
+    /// 一路失败把另一路仍在使用的访客资格退掉；退订拿同一把锁，也不会在订阅在途时提前 25/11。
+    async fn subscribe_with_identity(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        visitor: bool,
+    ) -> Result<(), SessionError> {
+        let key = channel_key(server_id, channel_id);
+        if visitor {
+            let gate = self.visitor_server_gate(server_id);
+            let _guard = gate.lock().await;
+            self.request_subscribe(server_id, channel_id, true).await?;
+            self.subscriptions_lock().insert(
+                key,
+                Subscription {
+                    server_id: server_id.to_string(),
+                    channel_id: channel_id.to_string(),
+                    visitor: true,
+                },
+            );
+            return Ok(());
+        }
+        self.request_subscribe(server_id, channel_id, false).await?;
+        self.subscriptions_lock().insert(
+            key,
+            Subscription {
+                server_id: server_id.to_string(),
+                channel_id: channel_id.to_string(),
+                visitor: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// 退订频道：失败不报错（连接断开时退订本无意义），仅从订阅表摘除；
+    /// 若该 server 下已无其他访客订阅，则顺带发 25/11 leaveAsVisitor 释放 10 个游客名额。
     pub async fn unsubscribe_channel(&self, server_id: &str, channel_id: &str) {
         let key = channel_key(server_id, channel_id);
-        let subscription = self.subscriptions.lock().await.remove(&key);
+        // 与访客订阅共用 per-server 门闩：等任何在途订阅先完成登记，再判断是否已无访客频道，
+        // 避免把另一路还在订阅途中的访客资格提前 25/11 退掉。
+        let gate = self.visitor_server_gate(server_id);
+        let _guard = gate.lock().await;
+        let (subscription, should_leave_server) = {
+            let mut subscriptions = self.subscriptions_lock();
+            let removed = subscriptions.remove(&key);
+            let leave_server = removed.as_ref().is_some_and(|sub| {
+                sub.visitor
+                    && !subscriptions
+                        .values()
+                        .any(|other| other.visitor && other.server_id == server_id)
+            });
+            (removed, leave_server)
+        };
         let Some(subscription) = subscription else {
             return;
         };
@@ -687,6 +1046,9 @@ impl NimQChatClient {
             .await
         {
             log_line(&format!("[nim-qchat] 退订失败（忽略）：{key} {err}"));
+        }
+        if should_leave_server {
+            self.leave_server_as_visitor(&session, server_id).await;
         }
     }
 
@@ -735,6 +1097,10 @@ impl NimQChatClient {
     pub fn destroy(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.connected.store(false, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.reconnect_attempt.store(0, Ordering::Relaxed);
+        self.subscriptions_lock().clear();
+        self.visitor_servers_lock().clear();
         // 关闭双 TCP 连接；锁忙时交异步任务收尾。
         let mut pending_nim = false;
         if let Ok(mut guard) = self.nim_session.try_lock() {
@@ -770,11 +1136,171 @@ impl NimQChatClient {
 
     async fn destroy_sessions(&self) {
         self.connected.store(false, Ordering::Relaxed);
+        self.visitor_servers_lock().clear();
         if let Some(session) = self.nim_session.lock().await.take() {
             session.destroy();
         }
         if let Some(session) = self.qchat_session.lock().await.take() {
             session.destroy();
+        }
+    }
+
+    /// 访客订阅前先进入 server（25/10，对照 Pocket48 7.1.44 `qchat/d/b/u` & `d/c/v`）。
+    /// 同连接同 server 只进一次；返回本次是否新进入（供 25/9 失败时回滚 25/11）。
+    async fn enter_server_as_visitor(
+        &self,
+        session: &Arc<CommonlinkSession>,
+        server_id: &str,
+    ) -> Result<bool, SessionError> {
+        if self.visitor_servers_lock().contains(server_id) {
+            return Ok(false);
+        }
+        let body = build_visitor_server_body(server_id).map_err(|err| SessionError {
+            message: err,
+            code: 0,
+            retryable: false,
+        })?;
+        let response = match session
+            .request_with_timeout(
+                SERVICE_QCHAT_VISITOR,
+                CMD_ENTER_SERVER_VISITOR,
+                body.clone(),
+                "访客进入服务器失败",
+                SUBSCRIBE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(err) if err.code == 0 => {
+                log_line(&format!(
+                    "[nim-qchat] 25/10 enterAsVisitor 超时，自动重试一次：server={server_id}"
+                ));
+                session
+                    .request_with_timeout(
+                        SERVICE_QCHAT_VISITOR,
+                        CMD_ENTER_SERVER_VISITOR,
+                        body,
+                        "访客进入服务器失败",
+                        SUBSCRIBE_TIMEOUT,
+                    )
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
+        // 非 200（如 302/403）或失败清单包含本 server 都算失败：不能把失败的 server 记进
+        // visitor_servers，否则后续订阅会跳过 25/10 而全部失败。
+        if let Some(code) =
+            visitor_server_entry_error_code(response.result_code, &response.body, server_id)
+        {
+            let failed = decode_visitor_server_failures(&response.body);
+            log_line(&format!(
+                "[nim-qchat] 25/10 enterAsVisitor 被拒：server={server_id} result={} failed={failed:?}",
+                response.result_code
+            ));
+            let (message, error_code) = if response.result_code != 200 {
+                ("访客进入服务器失败", code)
+            } else {
+                ("订阅房间频道被拒", code)
+            };
+            return Err(protocol_error(message, error_code));
+        }
+        self.visitor_servers_lock().insert(server_id.to_string());
+        Ok(true)
+    }
+
+    async fn leave_server_as_visitor(&self, session: &Arc<CommonlinkSession>, server_id: &str) {
+        if !self.visitor_servers_lock().remove(server_id) {
+            return;
+        }
+        let Ok(body) = build_visitor_server_body(server_id) else {
+            return;
+        };
+        match session
+            .request_with_timeout(
+                SERVICE_QCHAT_VISITOR,
+                CMD_LEAVE_SERVER_VISITOR,
+                body,
+                "访客离开服务器失败",
+                SUBSCRIBE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(response) => log_line(&format!(
+                "[nim-qchat] 25/11 leaveAsVisitor server={server_id} result={}",
+                response.result_code
+            )),
+            Err(err) => log_line(&format!(
+                "[nim-qchat] 25/11 leaveAsVisitor 失败（忽略）：server={server_id} {err}"
+            )),
+        }
+    }
+
+    async fn send_subscribe_once(
+        &self,
+        session: &Arc<CommonlinkSession>,
+        server_id: &str,
+        channel_id: &str,
+        visitor: bool,
+    ) -> Result<Frame, SessionError> {
+        let body =
+            build_subscription_body(server_id, channel_id, visitor, true).map_err(|err| {
+                SessionError {
+                    message: err,
+                    code: 0,
+                    retryable: false,
+                }
+            })?;
+        let (service, command) = if visitor {
+            (SERVICE_QCHAT_VISITOR, CMD_SUBSCRIBE_VISITOR)
+        } else {
+            (SERVICE_QCHAT, CMD_SUBSCRIBE_MEMBER)
+        };
+        match session
+            .request_with_timeout(
+                service,
+                command,
+                body.clone(),
+                "订阅房间频道失败",
+                SUBSCRIBE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(response) => Ok(response),
+            Err(err) if err.code == 0 => {
+                // 订阅请求超时（code 0）多为服务端漏回包：同一连接重发一次即可恢复，不当作订阅被拒
+                log_line(&format!(
+                    "[nim-qchat] 订阅请求超时，自动重试一次：{}（{}）",
+                    channel_key(server_id, channel_id),
+                    if visitor { "访客" } else { "成员" }
+                ));
+                session
+                    .request_with_timeout(
+                        service,
+                        command,
+                        body,
+                        "订阅房间频道失败",
+                        SUBSCRIBE_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|err| {
+                        log_line(&format!(
+                            "[nim-qchat] 订阅请求失败（重试后）：{}（{} {service}/{command}）code={} {err}",
+                            channel_key(server_id, channel_id),
+                            if visitor { "访客" } else { "成员" },
+                            err.code
+                        ));
+                        err
+                    })
+            }
+            Err(err) => {
+                log_line(&format!(
+                    "[nim-qchat] 订阅请求失败：{}（{} {service}/{command}）code={} {err}",
+                    channel_key(server_id, channel_id),
+                    if visitor { "访客" } else { "成员" },
+                    err.code
+                ));
+                Err(err)
+            }
         }
     }
 
@@ -792,53 +1318,47 @@ impl NimQChatClient {
                 retryable: true,
             });
         };
-        let body =
-            build_subscription_body(server_id, channel_id, visitor, true).map_err(|err| {
-                SessionError {
-                    message: err,
-                    code: 0,
-                    retryable: false,
-                }
-            })?;
+        // 对照 Pocket48 7.1.44 流程：访客订阅前先 25/10 enterAsVisitor（少一次必拒的 25/9 往返）；
+        // 若后续 25/9 失败且本次刚新进入该 server，立即 25/11 退出释放 10 个游客名额。
+        let entered_visitor = if visitor {
+            self.enter_server_as_visitor(&session, server_id).await?
+        } else {
+            false
+        };
         let (service, command) = if visitor {
             (SERVICE_QCHAT_VISITOR, CMD_SUBSCRIBE_VISITOR)
         } else {
             (SERVICE_QCHAT, CMD_SUBSCRIBE_MEMBER)
         };
-        let response = match session
-            .request_with_timeout(
-                service,
-                command,
-                body.clone(),
-                "订阅房间频道失败",
-                SUBSCRIBE_TIMEOUT,
-            )
-            .await
-        {
-            Ok(response) => response,
-            Err(err) if err.code == 0 => {
-                // 订阅请求超时（code 0）多为服务端漏回包：同一连接重发一次即可恢复，不当作订阅被拒
+        let result = self
+            .send_subscribe_once(&session, server_id, channel_id, visitor)
+            .await;
+        match result {
+            Ok(response) => {
+                if !read_subscribe_failures(&response.body, visitor)
+                    .contains(&channel_id.to_string())
+                {
+                    return Ok(());
+                }
                 log_line(&format!(
-                    "[nim-qchat] 订阅请求超时，自动重试一次：{}（{}）",
+                    "[nim-qchat] {}订阅被拒：{}（{service}/{command}）result={} {}",
+                    if visitor { "访客" } else { "成员" },
                     channel_key(server_id, channel_id),
-                    if visitor { "访客" } else { "成员" }
+                    response.result_code,
+                    describe_subscribe_response(&response.body, visitor)
                 ));
-                session
-                    .request_with_timeout(
-                        service,
-                        command,
-                        body,
-                        "订阅房间频道失败",
-                        SUBSCRIBE_TIMEOUT,
-                    )
-                    .await?
+                if entered_visitor {
+                    self.leave_server_as_visitor(&session, server_id).await;
+                }
+                Err(protocol_error("订阅房间频道被拒", 403))
             }
-            Err(err) => return Err(err),
-        };
-        if read_subscribe_failures(&response.body, visitor).contains(&channel_id.to_string()) {
-            return Err(protocol_error("订阅房间频道被拒", 403));
+            Err(err) => {
+                if entered_visitor {
+                    self.leave_server_as_visitor(&session, server_id).await;
+                }
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     /// 起一个转发任务：把 QChat 会话的推送帧转成事件（24/11）。
@@ -861,13 +1381,7 @@ impl NimQChatClient {
                     return;
                 }
                 if !session.is_alive() {
-                    client.connected.store(false, Ordering::Relaxed);
-                    if client.ever_connected.load(Ordering::Relaxed) {
-                        client.emit(QChatEvent::Disconnected {
-                            message: "连接已断开".to_string(),
-                        });
-                        client.schedule_reconnect();
-                    }
+                    client.handle_qchat_session_close(&session).await;
                     return;
                 }
                 match tokio::time::timeout(Duration::from_secs(5), qchat_rx.recv()).await {
@@ -890,51 +1404,92 @@ impl NimQChatClient {
                 }
             }
             // 会话断开：整体重连（QChat 地址要重新索取，无法单条续）
-            if client.stopped.load(Ordering::Relaxed) {
-                return;
-            }
-            client.connected.store(false, Ordering::Relaxed);
-            if client.ever_connected.load(Ordering::Relaxed) {
-                client.emit(QChatEvent::Disconnected {
-                    message: "连接已断开".to_string(),
-                });
-                client.schedule_reconnect();
-            }
+            client.handle_qchat_session_close(&session).await;
         });
     }
 
+    /// 对应原版 handleSessionClose：只认当前仍挂着的 qchat 会话，
+    /// 旧会话被连接替换后的关闭（stale close）不能再次触发断线与重连。
+    async fn handle_qchat_session_close(self: &Arc<Self>, session: &Arc<CommonlinkSession>) {
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        let is_current = {
+            let slot = self.qchat_session.lock().await;
+            slot.as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, session))
+        };
+        if !is_current {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.destroy_sessions().await;
+        if !self.ever_connected.load(Ordering::Relaxed) {
+            return;
+        }
+        self.emit(QChatEvent::Disconnected {
+            message: "连接已断开".to_string(),
+        });
+        self.schedule_reconnect();
+    }
+
     fn schedule_reconnect(self: &Arc<Self>) {
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        // 等价原版单个 reconnectTimer：同一时刻只保留一条重连循环
+        if self.reconnect_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.reconnect_running.store(false, Ordering::SeqCst);
             return;
         };
         let client = self.clone();
         runtime.spawn(async move {
-            let mut attempt = 0u32;
             loop {
                 if client.stopped.load(Ordering::Relaxed) {
+                    client.reconnect_running.store(false, Ordering::SeqCst);
                     return;
                 }
-                attempt += 1;
+                let attempt = client.reconnect_attempt.fetch_add(1, Ordering::Relaxed) + 1;
                 let delay =
                     Duration::from_millis(1000 * 2u64.pow(attempt.min(5))).min(RECONNECT_MAX_DELAY);
                 client.emit(QChatEvent::Reconnecting { attempt });
                 tokio::time::sleep(delay).await;
                 if client.stopped.load(Ordering::Relaxed) {
+                    client.reconnect_running.store(false, Ordering::SeqCst);
                     return;
                 }
                 match client.connect_detailed().await {
-                    Ok(()) => {
+                    Ok(true) => {
                         // 重连新建了 qchat_session，必须重新挂起推送泵，否则重连后假活。
                         if !client.stopped.load(Ordering::Relaxed) {
                             client.spawn_pump();
                         }
+                        client.reconnect_running.store(false, Ordering::SeqCst);
                         return;
                     }
+                    Ok(false) => {
+                        // 本轮被更晚的 connect 取代：若已连上，只需补挂推送泵
+                        if client.is_connected() {
+                            if !client.stopped.load(Ordering::Relaxed) {
+                                client.spawn_pump();
+                            }
+                            client.reconnect_running.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                    }
                     Err(err) => {
+                        if client.stopped.load(Ordering::Relaxed) {
+                            client.reconnect_running.store(false, Ordering::SeqCst);
+                            return;
+                        }
                         let message = err.to_string();
                         if is_fatal_auth_error(&message, err.code) {
                             client.destroy();
                             client.emit(QChatEvent::FatalAuthError { message });
+                            client.reconnect_running.store(false, Ordering::SeqCst);
                             return;
                         }
                         client.report(message);
@@ -1102,5 +1657,106 @@ mod tests {
         assert!(!is_subscribe_rejected(408));
         assert!(!is_subscribe_rejected(302));
         assert!(!is_subscribe_rejected(422));
+    }
+
+    #[test]
+    fn describe_subscribe_response_includes_failed_properties_and_hex() {
+        let mut body = encode_varint(1);
+        body.extend_from_slice(&encode_properties(&[
+            (1, "32953055".to_string()),
+            (2, "40866790".to_string()),
+            (3, "403".to_string()),
+        ]));
+        let text = describe_subscribe_response(&body, true);
+        assert!(text.contains("failed_count=1"));
+        assert!(text.contains("1=32953055"));
+        assert!(text.contains("2=40866790"));
+        assert!(text.contains("3=403"));
+        assert!(text.contains("hex="));
+
+        let mut member_body = encode_varint(0);
+        member_body.extend_from_slice(&body);
+        let member_text = describe_subscribe_response(&member_body, false);
+        assert!(member_text.contains("unread=0"));
+        assert!(member_text.contains("failed_count=1"));
+        assert!(member_text.contains("2=40866790"));
+    }
+
+    fn test_qchat_client() -> Arc<NimQChatClient> {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        Arc::new(NimQChatClient::new(
+            QChatOptions {
+                app_key: "key".to_string(),
+                account: "acc".to_string(),
+                token: "token".to_string(),
+                device_id: "dev".to_string(),
+                sdk_version: 92012,
+                package_name: "pocket48".to_string(),
+            },
+            reqwest::Client::new(),
+            tx,
+        ))
+    }
+
+    #[test]
+    fn visitor_server_entry_rejects_non_200_and_failed_ids() {
+        assert_eq!(visitor_server_entry_error_code(200, &[], "1001"), None);
+        assert_eq!(visitor_server_entry_error_code(200, b"[]", "1001"), None);
+        assert_eq!(visitor_server_entry_error_code(302, b"", "1001"), Some(302));
+        assert_eq!(
+            visitor_server_entry_error_code(403, b"forbidden", "1001"),
+            Some(403)
+        );
+        let failed = br#"["1001"]"#;
+        let mut body = encode_varint(failed.len() as u32);
+        body.extend_from_slice(failed);
+        assert_eq!(
+            visitor_server_entry_error_code(200, &body, "1001"),
+            Some(403)
+        );
+        assert_eq!(visitor_server_entry_error_code(200, &body, "2002"), None);
+    }
+
+    #[tokio::test]
+    async fn destroyed_client_does_not_revive_on_late_connect() {
+        let client = test_qchat_client();
+        client.destroy();
+        assert!(!client.connect_detailed().await.unwrap());
+        assert!(client.stopped.load(Ordering::Relaxed));
+        assert!(!client.is_connected());
+    }
+
+    #[test]
+    fn visitor_server_gate_is_shared_per_server() {
+        let client = test_qchat_client();
+        let first = client.visitor_server_gate("1001");
+        let same = client.visitor_server_gate("1001");
+        let other = client.visitor_server_gate("1002");
+        assert!(Arc::ptr_eq(&first, &same));
+        assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    #[test]
+    fn visitor_server_body_and_failures_match_sdk_format() {
+        let body = build_visitor_server_body("32953055").unwrap();
+        let props = decode_properties(&body).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(props.get(&1).unwrap()),
+            "[32953055]"
+        );
+        assert!(build_visitor_server_body("abc").is_err());
+
+        let failed_json = b"[32953055,\"5948569\"]";
+        let mut resp = encode_varint(failed_json.len() as u32);
+        resp.extend_from_slice(failed_json);
+        assert_eq!(
+            decode_visitor_server_failures(&resp),
+            vec!["32953055", "5948569"]
+        );
+
+        let mut empty_json = encode_varint(2);
+        empty_json.extend_from_slice(b"[]");
+        assert!(decode_visitor_server_failures(&empty_json).is_empty());
+        assert!(decode_visitor_server_failures(&[]).is_empty());
     }
 }

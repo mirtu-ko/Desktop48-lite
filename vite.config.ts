@@ -32,6 +32,18 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    // 开发态预转换首屏依赖链：Tauri 等端口就绪后还要编译/启动 Rust 侧，
+    // 这段窗口里先把入口与首页模块暖好，减少 WebView 首次打开后的白屏等待。
+    warmup: {
+      clientFiles: [
+        'src/main.ts',
+        'src/mainAPI.ts',
+        'src/bootstrap.ts',
+        'src/router.ts',
+        'src/App.vue',
+        'src/renderer/src/pages/Lives.vue',
+      ],
+    },
     watch: {
       ignored: ['**/src-tauri/**'],
     },

@@ -1,7 +1,7 @@
 /**
  * lite 差异（跟版合并时必读）：
- * - 无房间列表快照：saveSnapshotRooms / hydrateRoomsFromSnapshot 整块已删，首帧直接等首灌结果；
- *   列表复用靠 listSignature + listNeedsReload，上游这段（含 followSignature）必须保留。
+ * - 房间列表快照：上一轮成功首灌的列表落 localStorage，冷启动首帧先水合、随后由权威结果整体覆盖；
+ *   列表复用仍靠 listSignature + listNeedsReload，上游这段（含 followSignature）必须保留。
  * - 门禁判据在 Rust：上游 TS 的 classifyChannelGate 由 room.rs 实现，渲染层只经
  *   pocketGetRoomGate 取定性结果；改门禁口径要改 Rust，别在这里补一份 TS 版。
  * - 发送 / 删除保留：sendMessage（24/10 + ACK 回显）与 deleteOwnMessage（HTTP 删除）已接主进程。
@@ -42,6 +42,7 @@ import type { PocketRoomBatch, PocketRoomChannel, PocketRoomGate, PocketRoomLast
 import type { LiveListItem } from '@renderer/services/api-types'
 import type { PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
 import type { RoomClosureVerdict } from '@renderer/utils/room-closure'
+import type { RoomSnapshotRow } from '@renderer/utils/room-list-snapshot'
 import { mergeFollowedIds, OFFICIAL_POCKET_USER_ID } from '@common/pocket-rooms'
 import EventBus from '@renderer/services/event-bus'
 import { resolveMemberRoomChannel } from '@renderer/services/room-channel'
@@ -56,11 +57,13 @@ import { debugLog, perfLog } from '@renderer/utils/debug'
 import { pocketAvatarUrl } from '@renderer/utils/pocket-avatar'
 import { isPlaceholderText, liveShareTitle, normalizePocketRoomMessage, normalizePocketRoomPreview, normalizePocketRoomQChatMessage } from '@renderer/utils/pocket-room-message'
 import { pickClosureHints, resolveRoomClosure } from '@renderer/utils/room-closure'
+import { parseRoomListSnapshot, ROOM_LIST_SNAPSHOT_KEY, serializeRoomListSnapshot } from '@renderer/utils/room-list-snapshot'
 import { MESSAGE_POLL_MS, shouldSkipMessagePoll } from '@renderer/utils/room-message-poll'
 import { advanceRoomHistoryState, mergeRoomMessageStream, resetHistoryStateAfterTrim, resolveMessageQueryCursor } from '@renderer/utils/room-message-stream'
 import { isRoomServerIconCacheFresh, parseRoomServerIconCache, ROOM_SERVER_ICON_CACHE_KEY, serializeRoomServerIconCache } from '@renderer/utils/room-server-icon-cache'
 import { isRoomClosed } from '@renderer/utils/room-status'
 import { isSmallRoomUnlocked, markSmallRoomUnlocked } from '@renderer/utils/small-room-unlock'
+import { readStoredRaw, writeStoredRaw } from '@renderer/utils/storage'
 import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
 import { computed, getCurrentInstance, nextTick, onActivated, onDeactivated, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
@@ -683,8 +686,10 @@ export function usePocketRooms() {
   }
 
   // 共享 store 更新后同步到当前房间列表；页面不再自己持有直播轮询定时器。
+  // liveIdSet 为 null = 直播列表还没成功加载过：此刻 liveByUserId 是空的（不等于「都没开播」），
+  // 据此重排会把在播条目压到下面、等真数据回来再抬回去——载入后这次 watch 会再触发一次
   watch(liveByUserId, (liveMap) => {
-    if (!rooms.value.length)
+    if (!rooms.value.length || liveIdSet.value === null)
       return
     for (const room of rooms.value)
       room.live = liveMap.get(room.userId) ?? null
@@ -739,6 +744,7 @@ export function usePocketRooms() {
       return
     rooms.value = next
     sortedUnreadIds = collectUnreadIds(next)
+    saveSnapshotRooms()
     // 正看着的成员被屏蔽：右侧消息流一并收起
     if (selectedUserId.value !== null && !next.some(room => room.userId === selectedUserId.value)) {
       selectedUserId.value = null
@@ -759,6 +765,7 @@ export function usePocketRooms() {
     if (loading.value || !rooms.value.length)
       return
     const localIds = new Set(followedMembers.value.map(entry => Number(entry.userId)))
+    let changed = false
     for (const room of rooms.value) {
       if (room.temporary)
         continue
@@ -768,11 +775,16 @@ export function usePocketRooms() {
         = inPocket && inLocal ? 'both' : inPocket ? 'pocket' : inLocal ? 'local' : undefined
       if (source === room.followSource)
         continue
-      if (source)
+      if (source) {
         room.followSource = source
-      else
+        changed = true
+      }
+      else {
         dropRoom(room.userId)
+      }
     }
+    if (changed)
+      saveSnapshotRooms()
   })
 
   /** lastMsgList → channelId → 消息 */
@@ -881,6 +893,52 @@ export function usePocketRooms() {
     return resolved
   }
 
+  /** 读快照：环境没有 localStorage（纯 Node 测试）、换号、存量脏的一律按空表 */
+  function readSnapshotRows(): RoomSnapshotRow[] {
+    return parseRoomListSnapshot(readStoredRaw(ROOM_LIST_SNAPSHOT_KEY), pocketAccountKey(pocketAuthState.value))
+  }
+
+  /** 快照唯一写入口：首灌拿到权威结果 / 列表变化后调；临时房间不属于关注名单，不落盘 */
+  function saveSnapshotRooms(): void {
+    const ownerId = pocketAccountKey(pocketAuthState.value)
+    if (!ownerId || !pocketAuthState.value.loggedIn)
+      return
+    writeStoredRaw(
+      ROOM_LIST_SNAPSHOT_KEY,
+      serializeRoomListSnapshot(ownerId, rooms.value.filter(room => !room.temporary)),
+    )
+  }
+
+  function clearSnapshotRooms(): void {
+    try {
+      globalThis.localStorage?.removeItem(ROOM_LIST_SNAPSHOT_KEY)
+    }
+    catch {
+      // 清不掉也不影响本次会话：水合还要过 ownerId 校验
+    }
+  }
+
+  /**
+   * 首帧水合：把上一轮的列表直接摆上来，随后首灌用权威结果整体覆盖。
+   *
+   * 顺序照抄快照、不重排：快照本身就是上次的排序结论，而此刻直播与未读都还没回来
+   * （live 全体为 null），按当前判据重排反而会把在播条目压到下面。
+   * 屏蔽优先：名单已在前一步就位，水合时同步剔除。
+   */
+  function hydrateRoomsFromSnapshot(): boolean {
+    if (rooms.value.length)
+      return false
+    const hydrated: PocketRoom[] = readSnapshotRows()
+      .filter(row => !isBlocked(row.userId))
+      .map(row => ({ ...row, previewTime: 0, live: null }))
+    if (!hydrated.length)
+      return false
+    rooms.value = hydrated
+    sortedUnreadIds = collectUnreadIds(hydrated)
+    debugLog('pocket-rooms', `首帧水合：${hydrated.length} 个房间（快照）`)
+    return true
+  }
+
   /** 同房重选上次强制校正的时刻（按成员）：用于 SAME_ROOM_RECHECK_MS 时间门槛 */
   const sameRoomRecheckAt = new Map<number, number>()
   /** 上次首灌时的账号指纹（含 accountId），换号 / 换 token 时同步清掉账号相关的门禁与房间缓存 */
@@ -922,17 +980,23 @@ export function usePocketRooms() {
     const cache = readServerIconCache()
     cache[serverId] = { avatar, at: Date.now() }
     saveServerIconCache(cache)
-    applyRoomAvatarByServerId(serverId, pocketAvatarUrl(avatar))
+    if (applyRoomAvatarByServerId(serverId, pocketAvatarUrl(avatar)))
+      saveSnapshotRooms()
   }
 
-  /** 把按 serverId 取得的图标写进所有同 server 房间（含临时房间） */
-  function applyRoomAvatarByServerId(serverId: string, avatar: string): void {
+  /** 把按 serverId 取得的图标写进所有同 server 房间（含临时房间）；返回是否有非临时条目改动 */
+  function applyRoomAvatarByServerId(serverId: string, avatar: string): boolean {
     if (!avatar)
-      return
+      return false
+    let persistedChanged = false
     for (const room of rooms.value) {
-      if (room.serverId === serverId && room.avatar !== avatar)
+      if (room.serverId === serverId && room.avatar !== avatar) {
         room.avatar = avatar
+        if (!room.temporary)
+          persistedChanged = true
+      }
     }
+    return persistedChanged
   }
 
   /**
@@ -941,24 +1005,29 @@ export function usePocketRooms() {
    * serverId 才回源主进程。拿到新图标后就地改写条目并按需保存缓存。
    * 失败静默，保留已有 / 成员 / 官方头像兜底。
    */
-  async function refreshRoomAvatars(targetRooms: readonly PocketRoom[]): Promise<void> {
+  async function refreshRoomAvatars(targetRooms: readonly PocketRoom[], persist = true): Promise<void> {
     const candidates = targetRooms.filter(room => !!room.serverId)
     if (!candidates.length)
       return
     const cache = readServerIconCache()
     const now = Date.now()
     const refreshIds = new Set<string>()
+    let persistedChanged = false
     for (const room of candidates) {
       const entry = cache[room.serverId]
       if (!entry || !isRoomServerIconCacheFresh(entry, now))
         refreshIds.add(room.serverId)
       if (entry?.avatar) {
         const avatar = pocketAvatarUrl(entry.avatar)
-        applyRoomAvatar(room.userId, avatar)
+        if (applyRoomAvatar(room.userId, avatar) && !room.temporary)
+          persistedChanged = true
       }
     }
-    if (!refreshIds.size)
+    if (!refreshIds.size) {
+      if (persistedChanged && persist)
+        saveSnapshotRooms()
       return
+    }
     try {
       const icons = await window.mainAPI.pocketGetRoomServerIcons([...refreshIds])
       const rawByServer = new Map(icons.map(item => [item.serverId, item.avatar]))
@@ -974,11 +1043,16 @@ export function usePocketRooms() {
           continue
         const avatar = pocketAvatarUrl(raw)
         for (const room of rooms.value) {
-          if (room.serverId === serverId && room.avatar !== avatar)
+          if (room.serverId === serverId && room.avatar !== avatar) {
             room.avatar = avatar
+            if (!room.temporary)
+              persistedChanged = true
+          }
         }
       }
       saveServerIconCache(latestCache)
+      if (persistedChanged && persist)
+        saveSnapshotRooms()
     }
     catch {
       // 图标补全失败不影响列表；保留成员 / 官方头像兜底
@@ -1012,6 +1086,8 @@ export function usePocketRooms() {
     loadError.value = ''
     pocketFollowError.value = ''
     hiddenRoomCount.value = 0
+    // 首灌失败时 rooms 里可能只有快照水合结果：要连同落盘快照一起清掉，避免重试继续露出陈旧列表
+    let hydratedFromSnapshot = false
     try {
       // 必须等登录态落库：ensurePocketAuthState 是「同步返回旧值 + 异步刷新」，
       // 冷启动首帧会误判未登录；这里是页面级首灌，等得起一次本地读
@@ -1024,6 +1100,7 @@ export function usePocketRooms() {
         clearChat()
         clearAccountCaches()
         lastAccountKey = ''
+        clearSnapshotRooms()
         void syncQChatChannel()
         return
       }
@@ -1032,6 +1109,13 @@ export function usePocketRooms() {
       if (lastAccountKey && currentAccountKey !== lastAccountKey)
         clearAccountCaches()
       lastAccountKey = currentAccountKey
+
+      // 屏蔽名单先就位：水合与名单过滤都读它（未加载的空名单恒放行）
+      await ensureBlockedLoaded()
+      if (requestId !== loadRequestId)
+        return
+      // 首帧先给上次的列表（本地读，零网络），下面拿到权威结果后整体覆盖
+      hydratedFromSnapshot = hydrateRoomsFromSnapshot()
 
       // 直播状态与关注名单互不依赖：并行发起，别前后脚等。
       // 直播只影响开播标记与排序，拉取失败按无标记降级（与频道 / 预览同一口径）
@@ -1092,8 +1176,10 @@ export function usePocketRooms() {
       // 临时房间不在关注名单里，重建列表会把它的条目一起冲掉：这里重新并入。
       // 必须早于下面的选中复核 —— 用户正看着的可能就是它
       insertTemporaryRoom()
+      // 权威列表已覆盖快照水合结果：后续失败不再清列表
+      hydratedFromSnapshot = false
       // 房间服务器图标后台补齐：不阻塞列表首帧，失败保留成员 / 官方头像
-      void refreshRoomAvatars(rooms.value)
+      void refreshRoomAvatars(rooms.value, true)
       // 关闭线索复核：快照按 serverId 归属，可能来自同 server 的旧房间 / 小房间，
       // 要用当前频道的 room/info 确认（不阻塞首屏，回包后自行修正标记与预览）
       void verifyClosureHints()
@@ -1116,6 +1202,8 @@ export function usePocketRooms() {
           continue
         applyRoomPreview(room, lastMessageMap)
       }
+      // 预览回填后刷新一次快照，下次冷启动首帧能直接看到上次的灰字预览
+      saveSnapshotRooms()
       listSignature = usedSignature
       listLoadedAt = Date.now()
       // 手动刷新：频道名 / 图标 / server 资料也强制重取一次，避免渲染层长期缓存盖住服务端变化
@@ -1131,6 +1219,19 @@ export function usePocketRooms() {
         loadError.value = error instanceof Error ? error.message : String(error)
         // 失败不留复用窗口：下次切回必须重拉
         listLoadedAt = 0
+        if (hydratedFromSnapshot) {
+          // 首灌失败：丢弃仅来自快照的预渲染列表与本地快照，避免下次重试清掉错误后
+          // 又先露出可能已关闭 / 取关的旧房间
+          hydratedFromSnapshot = false
+          rooms.value = []
+          sortedUnreadIds = collectUnreadIds([])
+          clearSnapshotRooms()
+          if (selectedUserId.value !== null) {
+            selectedUserId.value = null
+            clearChat()
+            void syncQChatChannel()
+          }
+        }
       }
       debugLog('pocket-rooms', '房间列表加载失败', error)
     }
@@ -1218,6 +1319,14 @@ export function usePocketRooms() {
     permissionChannelId = ''
     clearSendCooldown()
   }
+
+  /** 门禁生效后立即丢弃已加载消息并退订 QChat 频道（门禁结果异步到达，不能把先前加载的内容留在状态里继续轮询/标已读） */
+  watch(smallLocked, (locked) => {
+    if (locked) {
+      clearChat()
+      void syncQChatChannel()
+    }
+  })
 
   /**
    * 并入归一后的消息（规则集中在 utils/room-message-stream.ts）：replace = 首屏升序；
@@ -2352,6 +2461,7 @@ export function usePocketRooms() {
       clearChat()
       void syncQChatChannel()
     }
+    saveSnapshotRooms()
   }
 
   /**
@@ -2381,8 +2491,11 @@ export function usePocketRooms() {
     if (source)
       promoteTemporaryRoom(userId)
     room.followSource = source
-    if (!source)
+    if (!source) {
       dropRoom(userId)
+      return
+    }
+    saveSnapshotRooms()
   }
 
   /**
@@ -2443,7 +2556,7 @@ export function usePocketRooms() {
     insertTemporaryRoom()
     const temp = temporaryRoom.value
     if (temp)
-      void refreshRoomAvatars([temp])
+      void refreshRoomAvatars([temp], false)
     await selectRoom(userId)
     return { ok: true }
   }

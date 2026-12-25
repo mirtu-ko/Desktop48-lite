@@ -148,7 +148,7 @@ pub(crate) async fn dispatch(
             let subscriber = caller
                 .map(|window| window.label().to_string())
                 .unwrap_or_else(|| "main".to_string());
-            let profile = ctx.pocket.auth_state().client_profile;
+            let auth_generation = ctx.pocket.session_generation();
             let credentials = if ctx.pocket.authorized() {
                 match ctx.pocket.im_credentials().await {
                     Ok(pair) => Some(pair),
@@ -162,7 +162,15 @@ pub(crate) async fn dispatch(
             } else {
                 None
             };
+            // 与凭据同轮快照：先读客户端身份再复核世代，不把「读 profile」留到二次校验之后
+            let profile = ctx.pocket.auth_state().client_profile;
             let device_id = ctx.device_id.clone();
+            if ctx.pocket.session_generation() != auth_generation {
+                return Ok(json!({
+                    "ok": false,
+                    "message": "登录状态已变更，请重试"
+                }));
+            }
             let http = crate::net::new_nim_client()?;
             let app = ctx.app_handle().ok();
             let target = subscriber.clone();

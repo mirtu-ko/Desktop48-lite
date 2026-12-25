@@ -349,6 +349,8 @@ onUnmounted(() => {
         @click="toggleCollapsed"
       >
         <span class="bar-vinyl" :class="{ 'is-playing': playing }" :style="coverStyle" />
+        <!-- 呼吸光环：只动 transform / opacity（独立元素增绘，不逐帧重画 box-shadow） -->
+        <span class="orb-pulse" aria-hidden="true" />
       </button>
       <button
         type="button"
@@ -403,7 +405,9 @@ onUnmounted(() => {
         title="收起为迷你黑胶"
         @click="toggleCollapsed"
         @keydown.enter.space.prevent="toggleCollapsed"
-      />
+      >
+        <span class="vinyl-pulse" aria-hidden="true" />
+      </span>
 
       <div
         class="bar-info"
@@ -707,6 +711,26 @@ onUnmounted(() => {
   &:active {
     transform: scale(0.97);
   }
+}
+
+/* 黑胶 / 圆球的播放呼吸环：外扩光圈用独立 span 做 transform + opacity，
+ * 不再逐帧动画 box-shadow（盒阴影每帧都会触发 Paint / Layerize，带 backdrop-filter 的播放条上尤其重） */
+.vinyl-pulse,
+.orb-pulse {
+  position: absolute;
+  inset: 0;
+  border: 2px solid rgba(var(--brand-rgb), 0.3);
+  border-radius: 50%;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.bar-vinyl.is-playing .vinyl-pulse {
+  animation: audio-pulse-ring 2.2s ease-in-out infinite;
+}
+
+.audio-orb.is-playing .orb-pulse {
+  animation: audio-pulse-ring 2.2s ease-in-out infinite;
 }
 
 /* ===== 迷你播放条 ===== */
@@ -1149,9 +1173,39 @@ onUnmounted(() => {
   }
 }
 
+/* 呼吸刷新环：单向外扩涟漪（外扩淡出后停顿），只驱动 transform / opacity（合成器线程） */
+@keyframes audio-pulse-ring {
+  0% {
+    opacity: 0;
+    transform: scale(1);
+  }
+
+  20% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0;
+    transform: scale(1.14);
+  }
+
+  100% {
+    opacity: 0;
+    transform: scale(1.14);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .bar-vinyl::after {
     animation: none;
+  }
+
+  /* 减少动效下停止外扩动画，但保留一圈静态呼吸环，播放状态仍可见 */
+  .bar-vinyl.is-playing .vinyl-pulse,
+  .audio-orb.is-playing .orb-pulse {
+    animation: none;
+    opacity: 0.65;
+    transform: scale(1.08);
   }
 }
 

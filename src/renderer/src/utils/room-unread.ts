@@ -15,6 +15,11 @@ export function unreadBadgeText(count: number): string {
   return count >= ROOM_MESSAGE_LIMIT ? `${ROOM_MESSAGE_LIMIT}+` : String(count)
 }
 
+/** 左列条目角标文案：0 条返回空串（约定空串 = 不渲染角标），正数沿用封顶规则 */
+export function unreadBadgeLabel(count: number): string {
+  return count > 0 ? unreadBadgeText(count) : ''
+}
+
 /**
  * 分割线与底部胶囊共用的条数：以可见区域为准。
  * 水位落在未加载区域（beyond）时可见区域只是「当前窗口」、不代表全部，

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { shouldAutoMarkSeen, unreadBadgeText, unreadShownCount, unreadShownText } from '@renderer/utils/room-unread'
+import { shouldAutoMarkSeen, unreadBadgeLabel, unreadBadgeText, unreadShownCount, unreadShownText } from '@renderer/utils/room-unread'
 
 /** 未读展示口径（纯函数）：数字文案、分割线/胶囊共用条数、贴底自愈判定 */
 
@@ -10,6 +10,14 @@ describe('unreadBadgeText', () => {
     expect(unreadBadgeText(49)).toBe('49')
     expect(unreadBadgeText(50)).toBe('50+')
     expect(unreadBadgeText(999)).toBe('50+')
+  })
+})
+
+describe('unreadBadgeLabel', () => {
+  it('0 条返回空串不渲染角标，正数沿用封顶文案', () => {
+    expect(unreadBadgeLabel(0)).toBe('')
+    expect(unreadBadgeLabel(1)).toBe('1')
+    expect(unreadBadgeLabel(50)).toBe('50+')
   })
 })
 
