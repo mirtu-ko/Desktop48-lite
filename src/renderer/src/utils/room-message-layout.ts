@@ -38,6 +38,41 @@ export function formatShortTime(ts: number | string): string {
 }
 
 /**
+ * 单条消息的时间分隔文案（空串 = 不显示）：
+ * - 跨天：今天 / 昨天 / 本年 M月D日 / 跨年 YYYY年M月D日
+ * - 同天断档超过 ROOM_TIME_GAP_MS：HH:mm
+ *
+ * `prevTime` 是上一条**有效时刻**（0 = 尚无）；拆出来供增量派生复用，避免每来一条新消息重扫全列表。
+ */
+export function messageDividerLabel(
+  msgTime: number | undefined,
+  prevTime: number,
+  now: Date = new Date(),
+): string {
+  if (!msgTime)
+    return ''
+  const date = new Date(msgTime)
+  if (Number.isNaN(date.getTime()))
+    return ''
+
+  const dayKey = dayKeyOf(date)
+  if (!prevTime || dayKey !== dayKeyOf(new Date(prevTime))) {
+    const nowYear = now.getFullYear()
+    if (dayKey === dayKeyOf(now))
+      return '今天'
+    const yesterday = new Date(nowYear, now.getMonth(), now.getDate() - 1)
+    if (dayKey === dayKeyOf(yesterday))
+      return '昨天'
+    if (date.getFullYear() === nowYear)
+      return `${date.getMonth() + 1}月${date.getDate()}日`
+    return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`
+  }
+  if (msgTime - prevTime > ROOM_TIME_GAP_MS)
+    return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+  return ''
+}
+
+/**
  * 预计算消息列表的时间分隔条（消息下标 → 文案）：
  * - 跨天：今天 / 昨天 / 本年 M月D日 / 跨年 YYYY年M月D日
  * - 同天断档超过 ROOM_TIME_GAP_MS：HH:mm
@@ -47,45 +82,15 @@ export function computeMessageDividers(
   now: Date = new Date(),
 ): Map<number, string> {
   const map = new Map<number, string>()
-  if (!list.length)
-    return map
-
-  const nowYear = now.getFullYear()
-  const todayKey = dayKeyOf(now)
-  const yesterday = new Date(nowYear, now.getMonth(), now.getDate() - 1)
-  const yesterdayKey = dayKeyOf(yesterday)
-
   let prevTime = 0
-  let prevDayKey = 0
-
   for (let index = 0; index < list.length; index += 1) {
-    const msgTime = list[index]?.msgTime ?? 0
-    if (!msgTime)
-      continue
-    const date = new Date(msgTime)
-    const time = date.getTime()
-    if (Number.isNaN(time))
-      continue
-    const dayKey = dayKeyOf(date)
-    if (!prevTime || dayKey !== prevDayKey) {
-      let label: string
-      if (dayKey === todayKey)
-        label = '今天'
-      else if (dayKey === yesterdayKey)
-        label = '昨天'
-      else if (date.getFullYear() === nowYear)
-        label = `${date.getMonth() + 1}月${date.getDate()}日`
-      else
-        label = `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`
+    const label = messageDividerLabel(list[index]?.msgTime, prevTime, now)
+    if (label)
       map.set(index, label)
-    }
-    else if (msgTime - prevTime > ROOM_TIME_GAP_MS) {
-      map.set(index, `${pad2(date.getHours())}:${pad2(date.getMinutes())}`)
-    }
-    prevTime = msgTime
-    prevDayKey = dayKey
+    const msgTime = list[index]?.msgTime ?? 0
+    if (msgTime && !Number.isNaN(new Date(msgTime).getTime()))
+      prevTime = msgTime
   }
-
   return map
 }
 

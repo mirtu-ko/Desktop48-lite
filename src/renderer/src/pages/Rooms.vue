@@ -12,7 +12,7 @@
 
 import type { MessageFontSize } from '@common/app-config'
 import type { PocketRoom } from '@renderer/composables/use-pocket-rooms'
-import type { PocketRoomCopyKey, PocketRoomMessageKind, PocketRoomMessageView, PocketRoomQuoteTone } from '@renderer/utils/pocket-room-message'
+import type { PocketRoomCopyKey, PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
 import type { MessageImageMeta } from '@renderer/utils/room-message-layout'
 import type { InputInstance } from 'element-plus'
 import type { Component, ComponentPublicInstance } from 'vue'
@@ -48,11 +48,13 @@ import { debugLog } from '@renderer/utils/debug'
 import { isDevRoomMessageDumpEnabled } from '@renderer/utils/dev-flags'
 import { startPerfSampler } from '@renderer/utils/perf-sampler'
 import { pocketAvatarUrl } from '@renderer/utils/pocket-avatar'
-import { pocketRoomCopyTargets, resolvePocketRoomQuoteTone } from '@renderer/utils/pocket-room-message'
+import { pocketRoomCopyTargets } from '@renderer/utils/pocket-room-message'
 import { arrivalIdsAfter } from '@renderer/utils/room-arrivals'
 import { resolveDateChannel, resolveRoomArchiveStart } from '@renderer/utils/room-date-jump'
 import { shouldTrackRoomEnter } from '@renderer/utils/room-enter-tracker'
-import { computeMessageDividers, EMPTY_IMAGE_LIST_STATE, syncMessageImageList } from '@renderer/utils/room-message-layout'
+import { createRoomMessageDerived, syncRoomMessageDerived } from '@renderer/utils/room-message-derived'
+import { EMPTY_IMAGE_LIST_STATE, syncMessageImageList } from '@renderer/utils/room-message-layout'
+import { buildVirtualLayout, findRowIndexAtOffset, findVisibleRange, VIRTUAL_OVERSCAN_PX } from '@renderer/utils/virtual-message-list'
 import { unreadBadgeLabel, unreadBadgeText as unreadText, unreadShownText } from '@renderer/utils/room-unread'
 import Tools from '@renderer/utils/tools'
 import { trackEvent } from '@renderer/utils/umami'
@@ -856,9 +858,285 @@ let restoringScroll = false
 /** 在途的平滑回底：帧回调句柄 + 令牌（取消靠令牌，避免旧帧回调写回 scrollTop） */
 let smoothRaf = 0
 let smoothToken = 0
+/** 平滑回底进行中：虚拟列表的行高补偿 / 滚动事件判定在此期间让位，避免打断动画或把程序化滚动当用户上滚 */
+let smoothActive = false
 
 /** 上翻历史时收到的新消息数：浮标提示用，回底 / 切房清零 */
 const newCount = ref(0)
+
+// ===== 消息列表虚拟滚动 =====
+// 只真实挂载视口上下 OVERSCAN 像素内的行，其余高度交给上下占位撑起滚动条。
+// 行高不等（文字 / 图片 / 卡片），渲染后由 ResizeObserver 实测写回；未测过的行用估计高度，
+// 贴底时高度变化继续由 scrollToBottom 钉底，上翻时只补偿「视口上方行」的高度差以保持阅读位置。
+const rowsRef = ref<HTMLElement | null>(null)
+const rowHeights = new Map<string, number>()
+const heightVersion = ref(0)
+const virtualLayout = computed(() => {
+  heightVersion.value
+  return buildVirtualLayout(messages.value, rowHeights)
+})
+const messageIndexById = computed(() => {
+  const map = new Map<string, number>()
+  const list = messages.value
+  for (let index = 0; index < list.length; index += 1)
+    map.set(list[index].id, index)
+  return map
+})
+/** 可视窗口状态（非响应式）：滚动时只刷新这个对象 + 范围跨越行边界时才触发重渲染 */
+const scrollViewport = { scrollTop: 0, height: 0 }
+const windowRange = shallowRef({ start: 0, end: 0, top: 0, bottom: 0 })
+/** 实际挂载的消息行（下标由 windowRange 给出，模板只遍历这些行） */
+const visibleRows = computed(() => {
+  const range = windowRange.value
+  const list = messages.value
+  const end = Math.min(range.end, list.length)
+  const start = Math.min(range.start, end)
+  const rows: Array<{ index: number, message: PocketRoomMessageView }> = []
+  for (let index = start; index < end; index += 1) {
+    const message = list[index]
+    if (message)
+      rows.push({ index, message })
+  }
+  return rows
+})
+
+function refreshWindowRange() {
+  const layout = virtualLayout.value
+  const count = messages.value.length
+  const next = count
+    ? findVisibleRange(
+        layout.offsets,
+        layout.total,
+        scrollViewport.scrollTop,
+        scrollViewport.height || 640,
+        VIRTUAL_OVERSCAN_PX,
+      )
+    : { start: 0, end: 0, top: 0, bottom: 0 }
+  const current = windowRange.value
+  if (current.start === next.start && current.end === next.end
+    && current.top === next.top && current.bottom === next.bottom) {
+    return
+  }
+  windowRange.value = next
+}
+
+function updateVirtualViewport() {
+  const el = listRef.value
+  const rows = rowsRef.value
+  if (!el || !el.isConnected || !rows) {
+    scrollViewport.scrollTop = 0
+    scrollViewport.height = 0
+    refreshWindowRange()
+    return
+  }
+  // 行容器顶边相对滚动视口的位置：向上滚动时 rows 顶边可能还在视口下方（负值），按 0 夹住
+  scrollViewport.scrollTop = el.getBoundingClientRect().top - rows.getBoundingClientRect().top
+  scrollViewport.height = el.clientHeight
+  refreshWindowRange()
+}
+
+function afterRowsRendered() {
+  void nextTick(() => {
+    updateVirtualViewport()
+    syncRowObserver()
+    measureLongText(false)
+  })
+}
+
+let rowResizeObserver: ResizeObserver | null = null
+const observedRowElements = new Set<Element>()
+const pendingRowMeasurements = new Map<string, number>()
+let rowMeasureRaf = 0
+let pendingAboveDelta = 0
+let heightAdjustQueued = false
+
+function cancelRowMeasureFlush() {
+  if (!rowMeasureRaf)
+    return
+  cancelAnimationFrame(rowMeasureRaf)
+  rowMeasureRaf = 0
+}
+function resetRowObserver() {
+  rowResizeObserver?.disconnect()
+  rowResizeObserver = null
+  observedRowElements.clear()
+  pendingRowMeasurements.clear()
+  cancelRowMeasureFlush()
+}
+
+/**
+ * ResizeObserver 回调里只收数据、不改响应式状态 / 布局：
+ * 回调内同步触发 Vue 重渲染会让同一帧里已观察节点再次改尺寸，浏览器会报
+ * `ResizeObserver loop completed with undelivered notifications`。
+ * 真正写回行高、调整占位与滚动统一推迟到下一帧。
+ */
+function scheduleRowMeasureFlush() {
+  if (!pendingRowMeasurements.size || rowMeasureRaf || smoothActive)
+    return
+  rowMeasureRaf = requestAnimationFrame(() => {
+    rowMeasureRaf = 0
+    // 平滑回底期间暂缓应用实测行高：累计的高度修正会把 virtualLayout.total 持续收缩，
+    // 滚动目标（底边）因此追着当前位置跑，浏览器钳制 scrollTop 后就会表现为「瞬间到底」。
+    if (smoothActive || !pendingRowMeasurements.size)
+      return
+    const measurements = new Map(pendingRowMeasurements)
+    pendingRowMeasurements.clear()
+    applyRowHeights(measurements)
+  })
+}
+
+function onRowResize(entries: ResizeObserverEntry[]) {
+  for (const entry of entries) {
+    const el = entry.target as HTMLElement
+    const id = el.dataset.msgId
+    if (!id)
+      continue
+    const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height
+    if (Number.isFinite(height) && height > 0)
+      pendingRowMeasurements.set(id, height)
+  }
+  scheduleRowMeasureFlush()
+}
+
+function syncRowObserver() {
+  const rows = rowsRef.value
+  if (!rows) {
+    resetRowObserver()
+    return
+  }
+  if (!rowResizeObserver) {
+    if (typeof ResizeObserver === 'undefined')
+      return
+    rowResizeObserver = new ResizeObserver(onRowResize)
+  }
+  const observer = rowResizeObserver
+  const current = new Set<Element>()
+  rows.querySelectorAll<HTMLElement>('.msg-item[data-msg-id]').forEach((el) => {
+    if (!el.dataset.msgId)
+      return
+    current.add(el)
+    if (!observedRowElements.has(el)) {
+      observedRowElements.add(el)
+      observer.observe(el)
+    }
+  })
+  for (const el of observedRowElements) {
+    if (current.has(el))
+      continue
+    observer.unobserve(el)
+    observedRowElements.delete(el)
+  }
+}
+
+function scheduleHeightAdjust() {
+  // 平滑回底在途时滚动位置由动画驱动：行高补偿如果改 scrollTop，会在下一帧被动画当成「用户上滚」而中止
+  if (smoothActive) {
+    pendingAboveDelta = 0
+    return
+  }
+  if (heightAdjustQueued)
+    return
+  heightAdjustQueued = true
+  void nextTick(() => {
+    heightAdjustQueued = false
+    if (smoothActive) {
+      pendingAboveDelta = 0
+      return
+    }
+    const el = listRef.value
+    if (!el || !el.isConnected) {
+      pendingAboveDelta = 0
+      return
+    }
+    if (atBottom.value) {
+      pendingAboveDelta = 0
+      scrollToBottom()
+      return
+    }
+    const adjust = pendingAboveDelta
+    pendingAboveDelta = 0
+    if (adjust !== 0) {
+      el.scrollTop = Math.max(0, el.scrollTop + adjust)
+      lastSeenScrollTop = el.scrollTop
+    }
+    updateVirtualViewport()
+  })
+}
+
+function applyRowHeights(measurements: Map<string, number>) {
+  const layout = virtualLayout.value
+  const indexById = messageIndexById.value
+  const anchorIndex = findRowIndexAtOffset(layout.offsets, Math.max(0, scrollViewport.scrollTop))
+  let changed = false
+  let aboveDelta = 0
+  for (const [id, height] of measurements) {
+    const index = indexById.get(id)
+    if (index === undefined)
+      continue
+    const prev = rowHeights.get(id)
+    const oldHeight = prev ?? (layout.offsets[index + 1] - layout.offsets[index])
+    if (prev !== undefined && Math.abs(prev - height) < 0.5)
+      continue
+    rowHeights.set(id, height)
+    if (Math.abs(oldHeight - height) < 0.5)
+      continue
+    changed = true
+    if (index < anchorIndex)
+      aboveDelta += height - oldHeight
+  }
+  if (!changed)
+    return
+  if (!atBottom.value && !smoothActive && aboveDelta !== 0)
+    pendingAboveDelta += aboveDelta
+  heightVersion.value += 1
+  refreshWindowRange()
+  if (!smoothActive)
+    scheduleHeightAdjust()
+}
+
+let viewportUpdateRaf = 0
+function scheduleViewportUpdate() {
+  if (viewportUpdateRaf)
+    return
+  viewportUpdateRaf = requestAnimationFrame(() => {
+    viewportUpdateRaf = 0
+    const el = listRef.value
+    if (!el || !el.isConnected)
+      return
+    // 只在可视区高度变化时重算窗口；滚动条出现导致宽度变化交给行高测量去收敛
+    if (el.clientHeight === scrollViewport.height)
+      return
+    updateVirtualViewport()
+  })
+}
+
+useResizeObserver(listRef, scheduleViewportUpdate)
+
+watch(rowsRef, (el) => {
+  if (!el) {
+    resetRowObserver()
+    return
+  }
+  void nextTick(() => {
+    syncRowObserver()
+    updateVirtualViewport()
+  })
+})
+
+watch(() => [windowRange.value.start, windowRange.value.end] as const, () => {
+  void nextTick(() => {
+    syncRowObserver()
+    measureLongText(false)
+  })
+})
+
+onUnmounted(() => {
+  resetRowObserver()
+  if (viewportUpdateRaf) {
+    cancelAnimationFrame(viewportUpdateRaf)
+    viewportUpdateRaf = 0
+  }
+})
 
 /** 当前房间、当前频道的角标未读：贴底自愈的触发源（贴底时它应为 0） */
 const activeUnreadCount = computed(() => {
@@ -896,6 +1174,7 @@ function onListScroll() {
     return
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0
+    updateVirtualViewport()
     evaluateListScroll()
   })
 }
@@ -935,6 +1214,10 @@ function evaluateListScroll() {
     lastSeenScrollTop = el.scrollTop
     return
   }
+  // 平滑滚动在途：滚动的状态收尾由动画完成时统一处理；中途让 evaluate 改写 atBottom / newCount 会打断动画。
+  // 注意不要在这里更新 lastSeenScrollTop：未读跳转结束后要靠它对比旧位置来判断是否已离开底部。
+  if (smoothActive)
+    return
   const prevSeen = lastSeenScrollTop
   lastSeenScrollTop = el.scrollTop
   const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
@@ -971,6 +1254,7 @@ function scrollToBottom(smooth = false) {
   cancelSmoothScroll()
   el.scrollTop = el.scrollHeight
   lastSeenScrollTop = el.scrollTop
+  updateVirtualViewport()
   if (smooth)
     markBottomReached()
 }
@@ -982,13 +1266,111 @@ function prefersReducedMotion() {
 
 function cancelSmoothScroll() {
   smoothToken += 1
+  const wasSmooth = smoothActive
+  smoothActive = false
   if (smoothRaf !== 0) {
     cancelAnimationFrame(smoothRaf)
     smoothRaf = 0
   }
+  if (wasSmooth)
+    scheduleRowMeasureFlush()
 }
 
 watch(viewMode, cancelSmoothScroll)
+
+/** 行容器在滚动内容中的顶边偏移（与当前 scrollTop 无关的常量） */
+function rowsContentTop(el: HTMLElement): number {
+  const rows = rowsRef.value
+  if (!rows)
+    return el.scrollHeight - el.clientHeight
+  return el.scrollTop + rows.getBoundingClientRect().top - el.getBoundingClientRect().top
+}
+
+/**
+ * 通用平滑滚动（虚拟列表适配版）。
+ * - target 每帧重算；虚拟列表动画期间暂缓应用实测行高，布局总高稳定，目标不会追着当前位置收缩；
+ * - 用首帧 rAF 时间当起点；easeInOutCubic，时长 200–520ms；
+ * - 用户中途反向滚动 / 上滚时立即让位；结束后把滚动状态交回 evaluateListScroll 或调用方收尾。
+ */
+function animateScroll(
+  el: HTMLElement,
+  options: {
+    target: () => number
+    finish: (target: number) => void
+  },
+) {
+  cancelSmoothScroll()
+  const token = smoothToken
+  const startTop = el.scrollTop
+  const initialTarget = options.target()
+  if (Math.abs(initialTarget - startTop) < 2) {
+    options.finish(initialTarget)
+    return
+  }
+  const direction = initialTarget >= startTop ? 1 : -1
+  const distance = Math.abs(initialTarget - startTop)
+  const duration = Math.min(520, 200 + distance * 0.15)
+  let startedAt: number | null = null
+  let expected = startTop
+  let from = startTop
+  smoothActive = true
+  pendingAboveDelta = 0
+  const cleanup = () => {
+    smoothActive = false
+    scheduleRowMeasureFlush()
+  }
+  const finish = () => {
+    cleanup()
+    options.finish(options.target())
+  }
+  const abort = () => {
+    cleanup()
+    evaluateListScroll()
+  }
+  const step = (now: number) => {
+    smoothRaf = 0
+    if (token !== smoothToken || !el.isConnected) {
+      cleanup()
+      return
+    }
+    if (startedAt === null)
+      startedAt = now
+    const target = options.target()
+    if (direction > 0) {
+      if (el.scrollTop >= target - 2) {
+        finish()
+        return
+      }
+    }
+    else if (el.scrollTop <= target + 2) {
+      finish()
+      return
+    }
+    const drift = el.scrollTop - expected
+    if (drift < -2 || (direction < 0 && drift > 2)) {
+      abort()
+      return
+    }
+    const progress = Math.max(0, Math.min(1, (now - startedAt) / duration))
+    if (progress >= 1) {
+      finish()
+      return
+    }
+    const eased = progress < 0.5 ? 4 * progress ** 3 : 1 - (-2 * progress + 2) ** 3 / 2
+    if (drift > 2 && direction > 0) {
+      if (eased < 0.99)
+        from = (el.scrollTop - target * eased) / (1 - eased)
+      else
+        from += drift
+    }
+    const next = from + (target - from) * eased
+    el.scrollTop = direction > 0 ? Math.max(el.scrollTop, next) : Math.min(el.scrollTop, next)
+    expected = el.scrollTop
+    updateVirtualViewport()
+    smoothRaf = requestAnimationFrame(step)
+  }
+  smoothRaf = requestAnimationFrame(step)
+}
 
 /**
  * 平滑回底（新消息浮标 / 双击房间）。不用原生 `scrollTo({ behavior: 'smooth' })`：
@@ -997,54 +1379,16 @@ watch(viewMode, cancelSmoothScroll)
  * 对不上就是用户自己滚了，立即放弃（滚动事件随后按「上滚」把 atBottom 退掉）。
  */
 function smoothScrollToBottom(el: HTMLElement) {
-  cancelSmoothScroll()
-  const token = smoothToken
-  let from = el.scrollTop
-  const distance = el.scrollHeight - el.clientHeight - from
-  if (distance < 2) {
-    el.scrollTop = el.scrollHeight
-    lastSeenScrollTop = el.scrollTop
-    markBottomReached()
-    return
-  }
-  const duration = Math.min(520, 200 + distance * 0.15)
-  const start = performance.now()
-  let expected = from
-  const step = (now: number) => {
-    smoothRaf = 0
-    if (token !== smoothToken || !el.isConnected)
-      return
-    const target = el.scrollHeight - el.clientHeight
-    if (el.scrollTop >= target - 2) {
+  animateScroll(el, {
+    // 动画期间实测行高暂缓应用，scrollHeight 不会累计收缩；每帧取真实可滚到底的底边
+    target: () => Math.max(0, el.scrollHeight - el.clientHeight),
+    finish: () => {
       el.scrollTop = el.scrollHeight
-      expected = el.scrollTop
       lastSeenScrollTop = el.scrollTop
+      updateVirtualViewport()
       markBottomReached()
-      return
-    }
-    const drift = el.scrollTop - expected
-    if (drift < -2)
-      return
-    const progress = Math.max(0, Math.min(1, (now - start) / duration))
-    if (progress >= 1) {
-      el.scrollTop = el.scrollHeight
-      expected = el.scrollTop
-      lastSeenScrollTop = el.scrollTop
-      markBottomReached()
-      return
-    }
-    const eased = progress < 0.5 ? 4 * progress ** 3 : 1 - (-2 * progress + 2) ** 3 / 2
-    if (drift > 2) {
-      if (eased < 0.99)
-        from = (el.scrollTop - target * eased) / (1 - eased)
-      else
-        from += drift
-    }
-    el.scrollTop = Math.max(el.scrollTop, from + (target - from) * eased)
-    expected = el.scrollTop
-    smoothRaf = requestAnimationFrame(step)
-  }
-  smoothRaf = requestAnimationFrame(step)
+    },
+  })
 }
 
 /** 分割线在视口内时浮标让位；交点状态只由 observer 写，元素卸载用 DOM ref 兜底，避免残留 true 压住新锚点 */
@@ -1060,18 +1404,51 @@ const unreadAnchorVisible = computed(() => unreadAnchorEl.value !== null && unre
 /** 跳转后分割线距视口顶的比例：上方留一点旧消息作上下文，其余空间都给新消息 */
 const UNREAD_ANCHOR_TOP_RATIO = 0.25
 
+/** 未读分割线在滚动容器里的目标 scrollTop（锚点已挂载按真实 DOM，否则按虚拟布局估算） */
+function unreadAnchorTarget(el: HTMLElement, index: number): number {
+  const anchor = unreadAnchorEl.value
+  if (anchor) {
+    const anchorTop = el.scrollTop + anchor.getBoundingClientRect().top - el.getBoundingClientRect().top
+    return Math.max(0, anchorTop - el.clientHeight * UNREAD_ANCHOR_TOP_RATIO)
+  }
+  const rows = rowsRef.value
+  if (!rows)
+    return 0
+  return Math.max(0, rowsContentTop(el) + (virtualLayout.value.offsets[index] ?? 0) - el.clientHeight * UNREAD_ANCHOR_TOP_RATIO)
+}
+
 /** 跳到未读分割线：只滚消息容器，把线落在视口上部，胶囊随即让位（分割线留着做视觉标记） */
 function jumpToUnread() {
+  const el = listRef.value
+  const index = unreadIndex.value
+  if (!el || index < 0)
+    return
   cancelSmoothScroll()
   unreadJumped.value = true
-  const el = listRef.value
-  const anchor = unreadAnchorEl.value
-  if (!el || !anchor)
+  const placeAtAnchor = (fallback: number) => {
+    // 锚点行在动画末段应已挂载；按真实 DOM 对齐一次，避免估算行高误差留下几十 px 偏差
+    const anchor = unreadAnchorEl.value
+    let top = fallback
+    if (anchor) {
+      const anchorTop = el.scrollTop + anchor.getBoundingClientRect().top - el.getBoundingClientRect().top
+      top = Math.max(0, anchorTop - el.clientHeight * UNREAD_ANCHOR_TOP_RATIO)
+    }
+    el.scrollTop = top
+    updateVirtualViewport()
+    // 让滚动评估按新位置更新 atBottom / unreadJumped / 触顶补页（与真实滚动事件同一口径）
+    evaluateListScroll()
+  }
+  if (prefersReducedMotion()) {
+    placeAtAnchor(unreadAnchorTarget(el, index))
     return
-  const anchorTop = el.scrollTop + anchor.getBoundingClientRect().top - el.getBoundingClientRect().top
-  el.scrollTo({
-    top: Math.max(0, anchorTop - el.clientHeight * UNREAD_ANCHOR_TOP_RATIO),
-    behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+  }
+  // 虚拟滚动下未读行可能尚未挂载：按布局估算平滑滚过去，动画期间暂缓实测行高避免目标追着收缩。
+  // 目标在动画开始时定住（布局在动画期间冻结），末尾再按真实 DOM 锚点对齐一次。
+  // 不写 lastSeenScrollTop —— 动画结束时 evaluateListScroll 按旧位置对比，把 atBottom 退掉。
+  const target = unreadAnchorTarget(el, index)
+  animateScroll(el, {
+    target: () => target,
+    finish: () => placeAtAnchor(target),
   })
 }
 
@@ -1207,8 +1584,21 @@ watch(selectedUserId, () => {
 watch(messages, async (list, prev) => {
   const len = list.length
   const oldLen = prev?.length
-  // 增量测长文：仅测量尚未量过的新消息（避免每来 1 条消息对全部 800 个节点做强制布局回流）
-  void nextTick(() => measureLongText(false))
+  // 行高空缓存随窗口裁剪回收；列表被整批替换时也保证不会带入旧房间高度
+  if (rowHeights.size) {
+    if (!len) {
+      rowHeights.clear()
+    }
+    else {
+      for (const id of rowHeights.keys()) {
+        if (!messageIndexById.value.has(id))
+          rowHeights.delete(id)
+      }
+    }
+  }
+  refreshWindowRange()
+  // 渲染后量可见行高 / 重挂 ResizeObserver / 增量测长文（只处理当前真实挂载的行）
+  afterRowsRendered()
   // 翻更早历史：视口由 onLoadMore 保持，prepend 不计入新消息
   if (preservingScroll)
     return
@@ -1224,6 +1614,9 @@ watch(messages, async (list, prev) => {
   // 回到可见后由 pageVisible 监听补标
   if (pageVisible.value && entryMarkDepth === 0 && selectedUserId.value !== null && messages.value.length)
     void markRoomRead(selectedUserId.value, viewMode.value)
+  await nextTick()
+  // 新列表 / 新占位先落 DOM（首挂载时窗口高度此前为 0），再钉底
+  updateVirtualViewport()
   await nextTick()
   scrollToBottom()
 })
@@ -1266,7 +1659,7 @@ watch(pageVisible, async (visible) => {
  * 用户已上翻（atBottom=false）则不打扰。
  */
 function onMediaLoad() {
-  if (preservingScroll || !atBottom.value)
+  if (smoothActive || preservingScroll || !atBottom.value)
     return
   scrollToBottom()
 }
@@ -1295,12 +1688,18 @@ async function onLoadMore() {
   // 加载期间用户点了浮标回底 / 平滑回底在途：不能再按「头部插入」把视口拽回旧位置
   if (smoothRaf === 0) {
     if (atBottom.value) {
+      updateVirtualViewport()
+      await nextTick()
       scrollToBottom()
     }
     else {
+      // 先让虚拟窗口按新列表重排占位，再取 scrollHeight 算头部插入的总增量
+      updateVirtualViewport()
+      await nextTick()
       // 头部插入了 prevHeight → scrollHeight 的增量，视口按同样增量下移，肉眼位置不变
       el.scrollTop = prevTop + (el.scrollHeight - prevHeight)
       lastSeenScrollTop = el.scrollTop
+      updateVirtualViewport()
     }
   }
   // 本次上翻才发现到头才提示（此后 onListScroll 不再触发，天然只出一次）
@@ -1333,13 +1732,18 @@ async function fillLoadPage() {
   if (epoch !== chatEpoch.value)
     return
   if (stickBottom && atBottom.value) {
+    updateVirtualViewport()
+    await nextTick()
     scrollToBottom()
     return
   }
   if (smoothRaf !== 0)
     return
+  updateVirtualViewport()
+  await nextTick()
   el.scrollTop = prevTop + (el.scrollHeight - prevHeight)
   lastSeenScrollTop = el.scrollTop
+  updateVirtualViewport()
 }
 
 /**
@@ -1396,32 +1800,6 @@ function isRoomOwner(message: PocketRoomMessageView): boolean {
   return selectedUserId.value !== null && message.userId === String(selectedUserId.value)
 }
 
-/**
- * 引用块配色：按被回复消息的发送者身份（房主 / 串门成员 / 粉丝）或礼物类型着色。
- * replyInfo 不携带角色，只能用 replyMessageId 回查当前窗口里的原消息；两端 ID 都收，
- * 发送侧写的是 msgIdClient，历史回包可能只给 msgIdServer。查不到时由色调函数保守判为粉丝。
- */
-const quoteToneByMessageId = computed(() => {
-  const byClientId = new Map<string, PocketRoomMessageView>()
-  const byServerId = new Map<string, PocketRoomMessageView>()
-  for (const item of messages.value) {
-    if (item.msgIdClient)
-      byClientId.set(item.msgIdClient, item)
-    if (item.msgIdServer)
-      byServerId.set(item.msgIdServer, item)
-  }
-  const tones = new Map<string, PocketRoomQuoteTone>()
-  for (const item of messages.value) {
-    if (!item.quote || item.kind === 'flip')
-      continue
-    const target = item.quote.messageId
-      ? byClientId.get(item.quote.messageId) ?? byServerId.get(item.quote.messageId) ?? null
-      : null
-    tones.set(item.id, resolvePocketRoomQuoteTone(item.quote, target, selectedUserId.value))
-  }
-  return tones
-})
-
 // ===== 长文折叠：成员小作文超过 10 行先收起来 =====
 /** 折叠行数：注入 CSS 变量 --collapse-lines，由 .msg-text.is-clamped 按行高换算成 max-height */
 const COLLAPSE_LINES = 10
@@ -1451,21 +1829,11 @@ function toggleLongText(id: string) {
 /** 已在当前列宽下量过高度的正文消息 id（非响应式）：新消息到达时跳过已测节点，只在窗口缩放时清空重测 */
 const measuredTextIds = new Set<string>()
 
-function isPlainTextBubble(message: PocketRoomMessageView): boolean {
-  return message.kind !== 'system'
-    && message.kind !== 'live'
-    && message.kind !== 'share'
-    && !(message.kind === 'flip' && message.quote)
-    && !message.imageUrl
-    && !message.audioUrl
-    && !message.videoUrl
-}
-
 /**
  * 测量正文高度，超出折叠行数的登记为超长。收起态用 max-height 截断，scrollHeight 仍是完整内容高度——
  * 反复量结果稳定，不会「量一次收起来、再量就不是超长」地来回抖。
- * - forceAll = false（日常消息增删）：只测尚未量过的新节点，单条新消息仅 1 次 DOM 布局读取；
- * - forceAll = true（窗口缩放改变列宽）：清空已测表并全量重测。
+ * - forceAll = false（日常消息增删 / 虚拟窗口挂载新行）：只测当前已挂载且尚未量过的正文节点；
+ * - forceAll = true（窗口缩放改变列宽）：清空已测表并重测已挂载行；未挂载的旧行保留登记，滚入视口后再量。
  */
 function measureLongText(forceAll = false) {
   const root = listRef.value
@@ -1474,7 +1842,12 @@ function measureLongText(forceAll = false) {
 
   if (forceAll) {
     measuredTextIds.clear()
-    const next = new Set<string>()
+    const next = new Set<string>(longTextIds.value)
+    const alive = new Set(messages.value.map(item => item.id))
+    for (const id of next) {
+      if (!alive.has(id))
+        next.delete(id)
+    }
     root.querySelectorAll<HTMLElement>('.msg-text').forEach((el) => {
       const id = el.dataset.msgId
       if (!id)
@@ -1488,35 +1861,18 @@ function measureLongText(forceAll = false) {
     return
   }
 
-  const unmeasured: string[] = []
-  for (const message of messages.value) {
-    if (isPlainTextBubble(message) && !measuredTextIds.has(message.id))
-      unmeasured.push(message.id)
-  }
-  if (!unmeasured.length)
-    return
-
+  // 虚拟滚动下未测正文只可能是当前挂载的节点：直接扫 DOM（O(挂载行数)），不再扫 800 条消息找 id
   const newlyLong: string[] = []
-  if (unmeasured.length <= 16 && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-    for (const id of unmeasured) {
-      const el = root.querySelector<HTMLElement>(`.msg-text[data-msg-id="${CSS.escape(id)}"]`)
-      if (!el)
-        continue
-      measuredTextIds.add(id)
-      if (!longTextIds.value.has(id) && el.scrollHeight > el.clientHeight + 1)
-        newlyLong.push(id)
-    }
-  }
-  else {
-    root.querySelectorAll<HTMLElement>('.msg-text').forEach((el) => {
-      const id = el.dataset.msgId
-      if (!id || measuredTextIds.has(id))
-        return
-      measuredTextIds.add(id)
-      if (!longTextIds.value.has(id) && el.scrollHeight > el.clientHeight + 1)
-        newlyLong.push(id)
-    })
-  }
+  root.querySelectorAll<HTMLElement>('.msg-text').forEach((el) => {
+    const id = el.dataset.msgId
+    if (!id || measuredTextIds.has(id))
+      return
+    measuredTextIds.add(id)
+    if (!longTextIds.value.has(id) && el.scrollHeight > el.clientHeight + 1)
+      newlyLong.push(id)
+  })
+  if (!newlyLong.length && measuredTextIds.size <= messages.value.length + 200)
+    return
 
   // 窗口长期裁剪后按需回收已不在列表里的旧 id，避免 Set 无界增长
   let nextLong: Set<string> | null = null
@@ -2123,10 +2479,17 @@ onActivated(async () => {
     const el = listRef.value
     if (!el || !el.isConnected)
       return
-    el.scrollTop = savedAtBottom ? el.scrollHeight : savedScrollTop
-    lastSeenScrollTop = el.scrollTop
-    if (savedAtBottom)
+    updateVirtualViewport()
+    if (savedAtBottom) {
+      await nextTick()
+      scrollToBottom()
       markBottomReached()
+    }
+    else {
+      el.scrollTop = savedScrollTop
+      lastSeenScrollTop = el.scrollTop
+      updateVirtualViewport()
+    }
   }
   finally {
     restoringScroll = false
@@ -2181,55 +2544,21 @@ function markGiftImageFailed(src: string) {
 }
 
 /**
- * 分隔条预计算：消息下标 → 文案。跨天用日期（今天/昨天/M月D日），同一天内断档超过 5 分钟用时刻（HH:mm）。
- * 底层走原生 Date + 整数日期键（见 utils/room-message-layout.ts）。
+ * 消息流展示派生（时间分隔 / 连续聚合 / 引用块配色）增量同步：
+ * 按消息 id 维护缓存，追加消息只算新增行与边界，不再每条消息重扫 800 条整表。
+ * 以 id 索引供模板查表，头部裁剪 / prepend 下标整体平移也不会串行。
  */
-const dividerMap = computed(() => computeMessageDividers(messages.value))
-
-/**
- * 同人连续消息聚合阈值：2 分钟内连发隐藏重复头像与昵称行，保持聊天流清爽
- */
-const COMPACT_GAP_MS = 2 * 60 * 1000
-
-/**
- * 可参与聚合的消息类别：只有普通内容消息（文字 / 图片 / 语音 / 视频）。
- * 回复 / 翻牌自带引用块，礼物 / 投票 / 直播是事件卡片——这些消息的收发两侧都开新组：
- * 回复若并入上一条，引用块会挂在上一条的昵称行下，读起来像上一条在引用；
- * 卡片若被聚合则丢失发送者身份，且卡片本身自带视觉层级，不需要靠聚合省空间。
- */
-const COMPACT_KINDS = new Set<PocketRoomMessageKind>(['text', 'image', 'audio', 'video'])
-
-/**
- * 可聚合的行下标集合：与上一条同发送者、同为成员/观众身份、不吃时间分隔与未读分隔，
- * 且间隔在 COMPACT_GAP_MS 内。一次性算好供模板 O(1) 查表。
- */
-const compactSet = computed(() => {
-  const set = new Set<number>()
-  const list = messages.value
-  const unreadIdx = unreadAnchor.value ? unreadIndex.value : -1
-  for (let index = 1; index < list.length; index += 1) {
-    if (dividerMap.value.has(index) || index === unreadIdx)
-      continue
-    const curr = list[index]
-    const prev = list[index - 1]
-    if (!curr || !prev)
-      continue
-    // 边界消息两侧都开新组：system（沿用原规则）与不可聚合类别
-    if (!COMPACT_KINDS.has(curr.kind) || !COMPACT_KINDS.has(prev.kind))
-      continue
-    if (curr.isMember !== prev.isMember)
-      continue
-    const sameSender = curr.userId && prev.userId
-      ? curr.userId === prev.userId
-      : (!!curr.nick && curr.nick === prev.nick)
-    if (!sameSender)
-      continue
-    const gap = curr.msgTime - prev.msgTime
-    if (curr.msgTime > 0 && prev.msgTime > 0 && gap >= 0 && gap <= COMPACT_GAP_MS)
-      set.add(index)
-  }
-  return set
-})
+const messageDerived = shallowRef(createRoomMessageDerived())
+watch(
+  [messages, unreadIndex, selectedUserId],
+  ([list, unreadIdx, userId]) => {
+    messageDerived.value = syncRoomMessageDerived(list, messageDerived.value, {
+      ownerId: userId,
+      unreadIndex: unreadAnchor.value ? unreadIdx : -1,
+    })
+  },
+  { immediate: true, flush: 'sync' },
+)
 
 /** 加载中文案：底部状态行与中部空态共用一份 */
 const LOADING_TEXT = '正在加载房间消息…'
@@ -2570,33 +2899,48 @@ onMounted(() => {
                   </span>
                   <span v-else-if="historyExhausted" class="msg-more-text">没有更早的消息了</span>
                 </div>
-                <!-- 聊天气泡卡片：拆成独立行组件，列表平移 / 裁剪时未变化行按 props 浅比较跳过重渲染 -->
-                <RoomMessageRow
-                  v-for="(message, index) in messages"
-                  :key="message.id"
-                  :message="message"
-                  :divider="dividerMap.get(index) ?? ''"
-                  :unread-text="unreadAnchor && unreadIndex === index ? unreadDividerText : ''"
-                  :compact="compactSet.has(index)"
-                  :arriving-ids="arrivingIds"
-                  :is-owner="isRoomOwner(message)"
-                  :quote-tone="quoteToneByMessageId.get(message.id) ?? 'fan'"
-                  :long-text="longTextIds.has(message.id)"
-                  :clamped="isLongTextClamped(message.id)"
-                  :preview-list="message.imageUrl ? messageImageUrls : EMPTY_PREVIEW_LIST"
-                  :preview-index="message.imageUrl ? (messageImageIndex.get(message.id) ?? 0) : 0"
-                  :preview-metas="message.imageUrl ? messageImageMetas : EMPTY_PREVIEW_METAS"
-                  :live-on-air="message.kind === 'live' ? isSharedLiveOnAir(message.liveId) : null"
-                  :gift-failed="message.giftImage ? failedGiftImages.has(message.giftImage) : false"
-                  :set-anchor="setUnreadAnchorEl"
-                  @menu="openMessageMenu"
-                  @copy="copyPrimary"
-                  @toggle-long="toggleLongText"
-                  @media-load="onMediaLoad"
-                  @gift-error="markGiftImageFailed"
-                  @open-live="openSharedLive"
-                  @open-share="openSharedWeb"
-                />
+                <!-- 聊天气泡卡片：只挂载可视窗口上下 OVERSCAN 内的行，其余高度由上下占位撑起 -->
+                <div ref="rowsRef" class="msg-rows">
+                  <div
+                    v-if="windowRange.top > 0"
+                    class="msg-vspacer"
+                    :style="{ height: `${windowRange.top}px` }"
+                    aria-hidden="true"
+                  />
+                  <RoomMessageRow
+                    v-for="row in visibleRows"
+                    :key="row.message.id"
+                    :data-msg-id="row.message.id"
+                    :message="row.message"
+                    :divider="messageDerived.dividers.get(row.message.id) ?? ''"
+                    :unread-text="unreadAnchor && unreadIndex === row.index ? unreadDividerText : ''"
+                    :compact="messageDerived.compactIds.has(row.message.id)"
+                    :arriving-ids="arrivingIds"
+                    :is-owner="isRoomOwner(row.message)"
+                    :quote-tone="messageDerived.quoteTones.get(row.message.id) ?? 'fan'"
+                    :long-text="longTextIds.has(row.message.id)"
+                    :clamped="isLongTextClamped(row.message.id)"
+                    :preview-list="row.message.imageUrl ? messageImageUrls : EMPTY_PREVIEW_LIST"
+                    :preview-index="row.message.imageUrl ? (messageImageIndex.get(row.message.id) ?? 0) : 0"
+                    :preview-metas="row.message.imageUrl ? messageImageMetas : EMPTY_PREVIEW_METAS"
+                    :live-on-air="row.message.kind === 'live' ? isSharedLiveOnAir(row.message.liveId) : null"
+                    :gift-failed="row.message.giftImage ? failedGiftImages.has(row.message.giftImage) : false"
+                    :set-anchor="setUnreadAnchorEl"
+                    @menu="openMessageMenu"
+                    @copy="copyPrimary"
+                    @toggle-long="toggleLongText"
+                    @media-load="onMediaLoad"
+                    @gift-error="markGiftImageFailed"
+                    @open-live="openSharedLive"
+                    @open-share="openSharedWeb"
+                  />
+                  <div
+                    v-if="windowRange.bottom > 0"
+                    class="msg-vspacer"
+                    :style="{ height: `${windowRange.bottom}px` }"
+                    aria-hidden="true"
+                  />
+                </div>
               </div>
 
               <!-- 小房间暗号锁定层：不展示消息内容，仅在暗号校验通过后进房 -->
@@ -3760,6 +4104,8 @@ onMounted(() => {
   box-sizing: border-box;
   min-height: 0;
   padding: fluid(8px, 12px) var(--chat-pad-x);
+  /* 虚拟列表自己补偿视口上方行的高度变化，禁掉浏览器自带的滚动锚定，避免双重补偿 */
+  overflow-anchor: none;
 
   /* 消息列圆角表：整列只分「大 / 小」两档 + 指向头像的收角，改这一处即整列同步。
    * --msg-radius-inner 是「大档 − 内距」的同心内角（直播卡在气泡内含 4px 内距），
@@ -3776,6 +4122,16 @@ onMounted(() => {
   --msg-reply-ink: color-mix(in srgb, var(--el-text-color-regular) 62%, var(--el-text-color-secondary));
   /* 到达高亮时长由页面按 ARRIVE_FLASH_MS 注入：动画与类的移除同一节拍 */
   --arrive-flash: 1200ms;
+}
+
+.msg-rows {
+  width: 100%;
+}
+
+/* 虚拟列表上下占位：撑起未挂载行的滚动高度，不参与事件与布局绘制 */
+.msg-vspacer {
+  width: 100%;
+  pointer-events: none;
 }
 
 /* 加载更早历史：贴在消息流顶部的状态行（滚动到顶自动触发，不再有按钮） */

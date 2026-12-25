@@ -2000,6 +2000,10 @@ onUnmounted(() => {
    整条胶囊里唯一可收缩的就是它：放不下时先由在线人数自己让位（见 .live-online），
    圆点、LIVE 标识与已播时长始终完整，右侧按钮也不会被挤出胶囊条 */
 .live-status {
+  /* 状态段内的大小字混排：小字号子项不能沿用 line-height:1（会按自身字号缩成更矮的行盒，
+     垂直居中后基线/视觉中心比 LIVE 与时长低半像素）；统一用父级字号作为绝对行高对齐中线 */
+  --live-status-line: var(--fp-font);
+
   display: inline-flex;
   align-items: center;
   gap: fp(4px, 7px);
@@ -2023,6 +2027,7 @@ onUnmounted(() => {
   min-width: 0;
   margin-left: 1px;
   font-size: var(--fp-font-sm);
+  line-height: var(--live-status-line);
   opacity: 0.85;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2034,6 +2039,7 @@ onUnmounted(() => {
   min-width: 0;
   padding-left: fp(2px, 4px);
   font-size: var(--fp-font-sm);
+  line-height: var(--live-status-line);
   opacity: 0.7;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2047,6 +2053,7 @@ onUnmounted(() => {
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.12);
   font-size: var(--fp-font-sm);
+  line-height: var(--live-status-line);
   opacity: 0.9;
 }
 
@@ -2260,6 +2267,8 @@ onUnmounted(() => {
     }
 
     .live-status {
+      --live-status-line: var(--fp-font-sm);
+
       padding-inline: 4px;
       gap: 3px;
       font-size: var(--fp-font-sm);

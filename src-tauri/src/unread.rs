@@ -33,6 +33,8 @@ const BOOT_MAX_MESSAGE_PROBES: usize = 60;
 const PROBE_CONCURRENCY: usize = 3;
 /// 首轮并发：名额放宽后仍要限速，避免开屏瞬间打出几十个列表请求。
 const BOOT_PROBE_CONCURRENCY: usize = 6;
+/// 首轮频道解析并发：与 `room::room_channels_batch` / `net.rs` 单域名在途上限一致，再高只会排队。
+const CHANNEL_RESOLVE_CONCURRENCY: usize = 5;
 /// 有未读却超过这么久没探测过的频道强制补探一次（频道停更后触发锚会冻住）。
 const STALE_UNREAD_PROBE_MS: i64 = 30 * 60 * 1000;
 /// 有效频道的归属复核间隔：换房后零未读的成员只能靠它自愈
@@ -2210,94 +2212,116 @@ impl UnreadTracker {
                     missing
                 }
             };
-            for user_id in candidates {
-                // 并发窗口内可能已被别的入口填上有效频道，不覆盖新结果
-                let already_resolved = self
-                    .lock()
-                    .channels
-                    .get(&user_id.to_string())
-                    .map(|channel| !channel.channel_id.is_empty())
-                    .unwrap_or(false);
-                if already_resolved {
-                    continue;
-                }
-                match room_channel(pocket, user_id).await {
-                    Ok(channel) => {
-                        let already_resolved = self
-                            .lock()
-                            .channels
-                            .get(&user_id.to_string())
-                            .map(|channel| !channel.channel_id.is_empty())
-                            .unwrap_or(false);
-                        if already_resolved {
-                            continue;
-                        }
-                        let server_id = channel
-                            .get("serverId")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let channel_id = channel
-                            .get("channelId")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let mut guard = self.lock();
-                        guard.channels.insert(
-                            user_id.to_string(),
-                            StoredChannel {
-                                server_id,
-                                channel_id,
-                                resolved_at: now_millis(),
-                                fail_count: None,
-                                negative_source: None,
-                                gate: None,
+            // 串行逐个 server/jump 在首轮（无缓存）会把几十个成员的 RTT 累加；
+            // 按域名在途上限并发解析，结果统一回到本任务里写状态，锁不跨 await。
+            let pending: Vec<i64> = candidates
+                .into_iter()
+                .filter(|user_id| {
+                    // 进入队列前先复核：并发窗口 / 别的入口可能已经填上有效频道
+                    let guard = self.lock();
+                    !guard
+                        .channels
+                        .get(&user_id.to_string())
+                        .map(|channel| !channel.channel_id.is_empty())
+                        .unwrap_or(false)
+                })
+                .collect();
+            if !pending.is_empty() {
+                let results: Vec<(i64, Result<Value, String>)> = {
+                    use futures_util::StreamExt;
+                    futures_util::stream::iter(pending)
+                        .map(|user_id| async move {
+                            let result = room_channel(pocket, user_id).await;
+                            (user_id, result)
+                        })
+                        .buffer_unordered(CHANNEL_RESOLVE_CONCURRENCY)
+                        .collect()
+                        .await
+                };
+                let mut auth_error: Option<String> = None;
+                for (user_id, result) in results {
+                    match result {
+                        Ok(channel) => {
+                            let mut guard = self.lock();
+                            // 并发窗口内可能已被别的入口填上有效频道，不覆盖新结果
+                            if guard
+                                .channels
+                                .get(&user_id.to_string())
+                                .map(|channel| !channel.channel_id.is_empty())
+                                .unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            let server_id = channel
+                                .get("serverId")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let channel_id = channel
+                                .get("channelId")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            guard.channels.insert(
+                                user_id.to_string(),
+                                StoredChannel {
+                                    server_id,
+                                    channel_id,
+                                    resolved_at: now_millis(),
+                                    fail_count: None,
+                                    negative_source: None,
+                                    gate: None,
 
-                                ..Default::default()
-                            },
-                        );
-                        dirty = true;
-                    }
-                    Err(err) => {
-                        if err.contains("登录已过期") || err.contains("登录状态已变更")
-                        {
-                            return Err(err);
+                                    ..Default::default()
+                                },
+                            );
+                            dirty = true;
                         }
-                        log_line(&format!(
-                            "[pocket-unread] 频道解析失败（下轮再试）user={user_id}: {err}"
-                        ));
-                        // 连续失败达上限后写入 resolved_at 按 EMPTY_TTL 退避
-                        let mut guard = self.lock();
-                        let key = user_id.to_string();
-                        match guard.channels.get_mut(&key) {
-                            Some(entry) => {
-                                let count = entry.fail_count.unwrap_or(0) + 1;
-                                entry.fail_count = Some(count);
-                                entry.negative_source = None;
-                                if count >= RESOLVE_FAIL_LIMIT {
-                                    // 写 resolved_at：下次重试要等 EMPTY_TTL
-                                    entry.resolved_at = now_millis();
+                        Err(err) => {
+                            if err.contains("登录已过期") || err.contains("登录状态已变更")
+                            {
+                                auth_error.get_or_insert(err);
+                                continue;
+                            }
+                            log_line(&format!(
+                                "[pocket-unread] 频道解析失败（下轮再试）user={user_id}: {err}"
+                            ));
+                            // 连续失败达上限后写入 resolved_at 按 EMPTY_TTL 退避
+                            let mut guard = self.lock();
+                            let key = user_id.to_string();
+                            match guard.channels.get_mut(&key) {
+                                Some(entry) => {
+                                    let count = entry.fail_count.unwrap_or(0) + 1;
+                                    entry.fail_count = Some(count);
+                                    entry.negative_source = None;
+                                    if count >= RESOLVE_FAIL_LIMIT {
+                                        // 写 resolved_at：下次重试要等 EMPTY_TTL
+                                        entry.resolved_at = now_millis();
+                                        dirty = true;
+                                    }
+                                }
+                                None => {
+                                    guard.channels.insert(
+                                        key,
+                                        StoredChannel {
+                                            server_id: String::new(),
+                                            channel_id: String::new(),
+                                            resolved_at: 0,
+                                            fail_count: Some(1),
+                                            negative_source: None,
+                                            gate: None,
+
+                                            ..Default::default()
+                                        },
+                                    );
                                     dirty = true;
                                 }
                             }
-                            None => {
-                                guard.channels.insert(
-                                    key,
-                                    StoredChannel {
-                                        server_id: String::new(),
-                                        channel_id: String::new(),
-                                        resolved_at: 0,
-                                        fail_count: Some(1),
-                                        negative_source: None,
-                                        gate: None,
-
-                                        ..Default::default()
-                                    },
-                                );
-                                dirty = true;
-                            }
                         }
                     }
+                }
+                if let Some(err) = auth_error {
+                    return Err(err);
                 }
             }
         }
