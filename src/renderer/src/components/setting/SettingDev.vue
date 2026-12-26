@@ -2,7 +2,16 @@
 import type { PocketChatroomDevSession } from '@renderer/services/pocket-chatroom'
 import { ChatDotRound, Cpu, Tools } from '@element-plus/icons-vue'
 import { pocketAuthState } from '@renderer/stores/pocket-auth'
-import { devFlags, setDevPerfSampler, setDevRoomMessageDump } from '@renderer/utils/dev-flags'
+import { copyText } from '@renderer/utils/clipboard'
+import { debugLog } from '@renderer/utils/debug'
+import {
+  devFlags,
+  hasStoredDevPocketDanmakuCapture,
+  setDevPerfSampler,
+  setDevPocketDanmakuCapture,
+  setDevRoomMessageDump,
+  setDevSmallRoomQChatBypass,
+} from '@renderer/utils/dev-flags'
 import { copyDevPocketToken, devPocketTokenShortcutLabel } from '@renderer/utils/dev-token'
 import { ElMessage } from 'element-plus'
 import { computed, onActivated, onMounted, ref } from 'vue'
@@ -32,6 +41,70 @@ const perfSampler = computed({
   set: (value: boolean) => setDevPerfSampler(value),
 })
 
+const smallRoomQChatBypass = computed({
+  get: () => devFlags.smallRoomQChatBypass.value,
+  set: (value: boolean) => setDevSmallRoomQChatBypass(value),
+})
+
+const pocketDanmakuCapture = computed({
+  get: () => devFlags.pocketDanmakuCapture.value,
+  set: (value: boolean) => void onTogglePocketDanmakuCapture(value),
+})
+const captureSyncing = ref(false)
+const captureFile = ref('')
+
+async function setMainPocketDanmakuCapture(enabled: boolean) {
+  const state = await window.mainAPI.devSetPocketDanmakuCapture(enabled)
+  captureFile.value = state.file
+  if (state.enabled !== enabled)
+    setDevPocketDanmakuCapture(state.enabled)
+}
+
+async function onTogglePocketDanmakuCapture(enabled: boolean) {
+  const previous = devFlags.pocketDanmakuCapture.value
+  setDevPocketDanmakuCapture(enabled)
+  captureSyncing.value = true
+  try {
+    await setMainPocketDanmakuCapture(enabled)
+  }
+  catch (error) {
+    setDevPocketDanmakuCapture(previous)
+    ElMessage.error(`切换聊天报文抓包失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+  finally {
+    captureSyncing.value = false
+  }
+}
+
+async function initPocketDanmakuCapture() {
+  captureSyncing.value = true
+  try {
+    if (hasStoredDevPocketDanmakuCapture()) {
+      await setMainPocketDanmakuCapture(devFlags.pocketDanmakuCapture.value)
+    }
+    else {
+      const state = await window.mainAPI.devGetPocketDanmakuCapture()
+      captureFile.value = state.file
+      devFlags.pocketDanmakuCapture.value = state.enabled
+    }
+  }
+  catch (error) {
+    debugLog('live', '开发调试：同步聊天报文抓包状态失败', error)
+  }
+  finally {
+    captureSyncing.value = false
+  }
+}
+
+async function copyCaptureFile() {
+  if (!captureFile.value)
+    return
+  if (await copyText(captureFile.value))
+    ElMessage.success('已复制抓包路径')
+  else
+    ElMessage.error('复制失败：剪贴板不可用')
+}
+
 // ===== 模拟口袋聊天室推送（原 window.__injectPocketRaw 后门收编） =====
 
 const PRESETS = [
@@ -47,13 +120,60 @@ const PRESETS = [
   },
   {
     key: 'disableSpeak',
-    label: 'DISABLE_SPEAK · 禁言',
+    label: '禁言（本人）',
     raw: { type: 'custom', custom: { messageType: 'DISABLE_SPEAK', opType: 1, operatorType: 1 } },
   },
   {
     key: 'block',
-    label: 'DISABLE_SPEAK · 拉黑',
+    label: '拉黑（本人，关窗）',
     raw: { type: 'custom', custom: { messageType: 'DISABLE_SPEAK', opType: 2, operatorType: 1 } },
+  },
+  {
+    key: 'disableSpeakOther',
+    label: 'DISABLE_SPEAK · 禁言他人（应忽略）',
+    raw: { type: 'custom', custom: { messageType: 'DISABLE_SPEAK', opType: 1, operatorType: 1, targetId: '0' } },
+  },
+  {
+    key: 'barrageNormal',
+    label: 'BARRAGE_NORMAL · 带进场描述',
+    raw: {
+      type: 'text',
+      msgType: 0,
+      attach: '开发测试弹幕',
+      text: '开发测试弹幕',
+      custom: {
+        messageType: 'BARRAGE_NORMAL',
+        text: '开发测试弹幕',
+        liveIntoPromptDescribe: '来了',
+        user: { userId: '1', nickName: '开发测试用户', level: 15 },
+      },
+    },
+  },
+  {
+    key: 'barrageMember',
+    label: 'BARRAGE_MEMBER · 成员弹幕',
+    raw: {
+      type: 'text',
+      msgType: 0,
+      attach: '成员测试弹幕',
+      text: '成员测试弹幕',
+      custom: {
+        messageType: 'BARRAGE_MEMBER',
+        text: '成员测试弹幕',
+        user: { userId: '1', nickName: '开发测试用户', roleId: 3 },
+      },
+    },
+  },
+  {
+    key: 'eventEntryEmpty',
+    label: 'EVENT_VIP_ENTER · 空进场',
+    raw: {
+      type: 'custom',
+      custom: {
+        messageType: 'EVENT_VIP_ENTER',
+        user: { userId: '1', userName: '开发测试用户', level: 15 },
+      },
+    },
   },
   {
     key: 'restream',
@@ -130,6 +250,7 @@ async function onInjectRaw() {
 
 onMounted(() => {
   void refreshSessions()
+  void initPocketDanmakuCapture()
 })
 onActivated(() => {
   void refreshSessions()
@@ -288,6 +409,17 @@ onActivated(() => {
       <div class="dev-switch-row">
         <div class="dev-switch-text">
           <div class="dev-switch-title">
+            小房间 QChat 直读（绕过门禁）
+          </div>
+          <div class="dev-switch-desc">
+            开发测试：小房间消息改走 QChat 24/16 历史直读，跳过暗号/贡献门禁校验；关闭恢复官方 HTTP 链路。仅开发模式生效，默认关闭，请勿发布上线
+          </div>
+        </div>
+        <el-switch v-model="smallRoomQChatBypass" />
+      </div>
+      <div class="dev-switch-row">
+        <div class="dev-switch-text">
+          <div class="dev-switch-title">
             性能采样日志
           </div>
           <div class="dev-switch-desc">
@@ -295,6 +427,32 @@ onActivated(() => {
           </div>
         </div>
         <el-switch v-model="perfSampler" />
+      </div>
+      <div class="dev-switch-row">
+        <div class="dev-switch-text">
+          <div class="dev-switch-title">
+            聊天报文抓包
+          </div>
+          <div class="dev-switch-desc">
+            将口袋聊天室 13/7 原始收包轨迹追加写入系统临时目录的 desktop48-pocket-raw.ndjson；包含昵称、用户 ID 等信息，排查后请及时清理
+          </div>
+          <div v-if="captureFile" class="dev-capture-path">
+            <span>{{ captureFile }}</span>
+            <el-button
+              link
+              type="primary"
+              size="small"
+              @click="copyCaptureFile"
+            >
+              复制路径
+            </el-button>
+          </div>
+        </div>
+        <el-switch
+          v-model="pocketDanmakuCapture"
+          :loading="captureSyncing"
+          :disabled="captureSyncing"
+        />
       </div>
     </div>
   </section>
@@ -335,6 +493,18 @@ onActivated(() => {
   font-size: 12px;
   line-height: 1.5;
   color: var(--el-text-color-secondary);
+}
+
+.dev-capture-path {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-top: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+  word-break: break-all;
 }
 
 .dev-inject-form {

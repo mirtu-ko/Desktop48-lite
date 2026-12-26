@@ -779,6 +779,12 @@ interface StaticIpcInvokeMap {
   devListPocketChatrooms: InvokeSpec<[], Array<{ chatroomId: string, liveId: string, status: PocketDanmakuStatus, subscribers: number }>>
   /** 仅开发模式：向指定（或首个在册）聊天室注入伪造原始报文，经 pocketDanmakuBatch 下发到订阅窗口 */
   devInjectPocketRaw: InvokeSpec<[raw: Record<string, unknown>, chatroomId?: string], { ok: boolean, message: string, chatroomId?: string }>
+  /** 仅开发模式：读取聊天室 13/7 原始报文抓包的开关与落盘路径 */
+  devGetPocketDanmakuCapture: InvokeSpec<[], { enabled: boolean, file: string }>
+  /** 仅开发模式：切换聊天室 13/7 原始报文抓包（写入系统临时目录的 desktop48-pocket-raw.ndjson） */
+  devSetPocketDanmakuCapture: InvokeSpec<[enabled: boolean], { enabled: boolean, file: string }>
+  /** 仅开发模式：绕过小房间门禁直读 QChat 24/16 历史消息 */
+  devPocketRoomQChatHistory: InvokeSpec<[query: { serverId: string, channelId: string, beginTime?: number, endTime?: number, excludeMsgId?: string, limit?: number, reverse?: boolean }], { messages: PocketRoomQChatMessage[], hasMore: boolean, nextTime: number }>
   // 自动更新（updaterGetState / updaterCheck / updaterDownload / updaterInstall）已整块移除：
   // 设置页只保留一个跳 GitHub Releases 的静态入口，跳转走通用的 openExternal 通道。
 
@@ -904,10 +910,10 @@ interface StaticIpcInvokeMap {
   pocketInvalidateSmallChannel: InvokeSpec<[userId: number], void>
   /** 重新发现小房间（枚举 server 频道列表）；force 绕过发现间隔，用于旧频道刚失效 */
   pocketRefreshSmallChannel: InvokeSpec<[userId: number, force?: boolean], PocketRoomChannel | null>
-  /** 拉取小房间的暗号问题；null = 无门禁（room/info 未被拦），其余错误 reject */
-  pocketGetRoomQuestion: InvokeSpec<[channelId: string], PocketRoomQuestion | null>
-  /** 小房间门禁定性（暗号 / 赠送鸡腿 / 贡献守护 / 未知）；null = 无门禁 */
-  pocketGetRoomGate: InvokeSpec<[channelId: string], PocketRoomGate | null>
+  /** 拉取小房间的暗号问题；null = 无门禁（room/info 未被拦），其余错误 reject；force 绕过短缓存 */
+  pocketGetRoomQuestion: InvokeSpec<[channelId: string, force?: boolean], PocketRoomQuestion | null>
+  /** 小房间门禁定性（暗号 / 赠送鸡腿 / 贡献守护 / 未知）；null = 无门禁；force 绕过短缓存 */
+  pocketGetRoomGate: InvokeSpec<[channelId: string, force?: boolean], PocketRoomGate | null>
   /**
    * 提交小房间暗号：走服务端校验端点，success 才算通过（via=server）；
    * 接口不可达时 reason=unverified。

@@ -325,15 +325,14 @@ pub fn decode_string_array(body: &[u8]) -> Vec<String> {
 }
 
 /// 消息属性表 → 圈组消息。
-pub fn normalize_message(body: &[u8]) -> Result<QChatRawMessage, String> {
-    let properties = decode_properties(body)?;
+pub fn qchat_message_from_properties(properties: &BTreeMap<u32, Vec<u8>>) -> QChatRawMessage {
     let text = |key: u32| {
         properties
             .get(&key)
             .map(|value| String::from_utf8_lossy(value).to_string())
             .unwrap_or_default()
     };
-    Ok(QChatRawMessage {
+    QChatRawMessage {
         server_id: text(1),
         channel_id: text(2),
         from_account: text(3),
@@ -346,7 +345,13 @@ pub fn normalize_message(body: &[u8]) -> Result<QChatRawMessage, String> {
         ext: text(12),
         msg_id_client: text(13),
         msg_id_server: text(14),
-    })
+    }
+}
+
+/// 消息属性表 → 圈组消息。
+pub fn normalize_message(body: &[u8]) -> Result<QChatRawMessage, String> {
+    let properties = decode_properties(body)?;
+    Ok(qchat_message_from_properties(&properties))
 }
 
 /// 订阅回包里的失败频道（按 Pocket48 7.1.44 内嵌 QChat SDK 的真实格式）：
@@ -1094,6 +1099,41 @@ impl NimQChatClient {
             time,
         })
     }
+    /// 通用圈组请求（开发调试用：如 24/16 读取房间历史消息）。
+    pub async fn request_service(
+        &self,
+        service_id: u8,
+        command_id: u8,
+        properties: &BTreeMap<u32, Vec<u8>>,
+        failure_message: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<Vec<u8>, SessionError> {
+        if !self.connected.load(Ordering::Relaxed) {
+            return Err(SessionError {
+                message: "房间连接已断开".to_string(),
+                code: 0,
+                retryable: true,
+            });
+        }
+        let Some(session) = self.qchat_session.lock().await.clone() else {
+            return Err(SessionError {
+                message: "房间连接已断开".to_string(),
+                code: 0,
+                retryable: true,
+            });
+        };
+        let entries: Vec<(u32, String)> = properties
+            .iter()
+            .map(|(key, value)| (*key, String::from_utf8_lossy(value).to_string()))
+            .collect();
+        let body = encode_properties(&entries);
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(12_000));
+        let response = session
+            .request_with_timeout(service_id, command_id, body, failure_message, timeout)
+            .await?;
+        Ok(response.body)
+    }
+
     pub fn destroy(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.connected.store(false, Ordering::Relaxed);

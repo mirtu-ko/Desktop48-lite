@@ -28,6 +28,7 @@ pub mod nim_qchat;
 pub mod nim_session;
 pub mod platform;
 pub mod pocket;
+pub mod pocket_capture;
 pub mod pocket_fanpai;
 pub mod pocket_gift;
 pub mod pocket_message;
@@ -35,6 +36,8 @@ pub mod power_save;
 pub mod room;
 pub mod room_album;
 pub mod room_qchat;
+#[cfg(debug_assertions)]
+pub mod room_qchat_dev;
 pub mod room_send;
 pub mod rtmp;
 pub mod share_window;

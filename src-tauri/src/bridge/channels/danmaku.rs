@@ -110,6 +110,13 @@ pub(crate) async fn dispatch(
         #[cfg(debug_assertions)]
         "devListPocketChatrooms" => to_value(&ctx.danmaku.list_sessions()),
         #[cfg(debug_assertions)]
+        "devGetPocketDanmakuCapture" => to_value(&crate::pocket_capture::get_state()),
+        #[cfg(debug_assertions)]
+        "devSetPocketDanmakuCapture" => {
+            let enabled: bool = arg(args, 0)?;
+            to_value(&crate::pocket_capture::set_enabled(enabled))
+        }
+        #[cfg(debug_assertions)]
         "devInjectPocketRaw" => {
             let raw: Value = arg(args, 0)?;
             if !raw.is_object() {

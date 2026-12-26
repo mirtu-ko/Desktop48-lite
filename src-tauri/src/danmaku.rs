@@ -178,18 +178,25 @@ impl DanmakuSessions {
 
         let (sdk_version, package_name) = nim_identity(profile);
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-        let client = std::sync::Arc::new(NimChatroomClient::new(
-            ChatroomOptions {
-                app_key: IM_APP_KEY.to_string(),
-                account,
-                token,
-                room_id: room_key.clone(),
-                device_id: device_id.to_string(),
-                sdk_version,
-                package_name: package_name.to_string(),
-            },
-            events_tx,
-        ));
+        let capture_room = room_key.clone();
+        let capture_live = live_id.clone();
+        let client = std::sync::Arc::new(
+            NimChatroomClient::new(
+                ChatroomOptions {
+                    app_key: IM_APP_KEY.to_string(),
+                    account,
+                    token,
+                    room_id: room_key.clone(),
+                    device_id: device_id.to_string(),
+                    sdk_version,
+                    package_name: package_name.to_string(),
+                },
+                events_tx,
+            )
+            .with_message_trace(move |trace| {
+                crate::pocket_capture::capture_message_trace(&capture_room, &capture_live, &trace);
+            }),
+        );
 
         let alive = std::sync::Arc::new(AtomicBool::new(true));
         let alive_for_connect = alive.clone();

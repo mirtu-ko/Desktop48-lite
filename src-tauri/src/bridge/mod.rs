@@ -41,6 +41,12 @@ pub const CHANNELS: &[&str] = &[
     "devListPocketChatrooms",
     #[cfg(debug_assertions)]
     "devInjectPocketRaw",
+    #[cfg(debug_assertions)]
+    "devGetPocketDanmakuCapture",
+    #[cfg(debug_assertions)]
+    "devSetPocketDanmakuCapture",
+    #[cfg(debug_assertions)]
+    "devPocketRoomQChatHistory",
     // database.json 只读（成员 / 名单 / 配置 / 成员树）
     "hasMembers",
     "getAllMembers",
@@ -770,8 +776,15 @@ impl BridgeContext {
             "selectDirectory" => channels::media::dispatch(self, channel, args, caller).await,
             // 仅开发模式：跨窗口聊天室列表 / 模拟推送（生产构建整段不编译）
             #[cfg(debug_assertions)]
-            "devListPocketChatrooms" | "devInjectPocketRaw" => {
+            "devListPocketChatrooms"
+            | "devInjectPocketRaw"
+            | "devGetPocketDanmakuCapture"
+            | "devSetPocketDanmakuCapture" => {
                 channels::danmaku::dispatch(self, channel, args, caller).await
+            }
+            #[cfg(debug_assertions)]
+            "devPocketRoomQChatHistory" => {
+                channels::rooms::dispatch(self, channel, args, caller).await
             }
             // 口袋直播弹幕
             "pocketDanmakuStart"
@@ -1115,6 +1128,9 @@ mod tests {
             "devCopyPocketToken",
             "devListPocketChatrooms",
             "devInjectPocketRaw",
+            "devGetPocketDanmakuCapture",
+            "devSetPocketDanmakuCapture",
+            "devPocketRoomQChatHistory",
         ] {
             assert!(CHANNELS.contains(&channel), "开发通道未注册: {channel}");
             assert!(channel_allowed_for_window("main", channel));

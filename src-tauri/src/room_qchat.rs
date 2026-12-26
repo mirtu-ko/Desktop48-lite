@@ -21,6 +21,7 @@ use crate::nim_qchat::{
     NimQChatClient, QChatEvent, QChatOptions, QChatRawMessage, QChatSendInput, QChatSendResult,
     is_fatal_auth_error,
 };
+use crate::nim_session::SessionError;
 
 /// 房间批次（与 `ipc-contract.d.ts` 的 `PocketRoomBatch` 同形）。
 #[derive(Serialize, Clone, Debug)]
@@ -72,6 +73,10 @@ struct RoomSession {
     relay: tokio::task::JoinHandle<()>,
     /// 在途建连计数（>0 时抑制 QChatEvent::Error 状态推送，与原版 `session.establishing` 同口径）
     establishing: Arc<AtomicUsize>,
+    /// 开发调试等临时借用者数量（>0 时即使没有频道订阅也保留连接）
+    leases: usize,
+    /// 空闲回收定时器（无频道订阅且无借用者时延迟销毁）
+    idle_timer: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RoomSession {
@@ -132,6 +137,9 @@ impl RoomSession {
     }
 
     fn shutdown(self) {
+        if let Some(timer) = self.idle_timer {
+            timer.abort();
+        }
         self.client.destroy();
         self.relay.abort();
         for (_, (pump, _)) in self.pumps {
@@ -141,6 +149,9 @@ impl RoomSession {
 
     /// 在 relay 任务内部（FatalAuthError）关会话：不 abort 自身，仅销毁连接与窗口泵。
     fn shutdown_keep_relay(self) {
+        if let Some(timer) = self.idle_timer {
+            timer.abort();
+        }
         self.client.destroy();
         for (_, (pump, _)) in self.pumps {
             pump.abort();
@@ -202,6 +213,131 @@ impl RoomQChatSessions {
         self.next_generation.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// 新建账号会话（空频道表，尚未建连）。
+    fn create_session(
+        &self,
+        accid: &str,
+        token: String,
+        profile: &str,
+        device_id: &str,
+        http: reqwest::Client,
+    ) -> RoomSession {
+        let (sdk_version, package_name) = nim_identity(profile);
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let client = Arc::new(NimQChatClient::new(
+            QChatOptions {
+                app_key: IM_APP_KEY.to_string(),
+                account: accid.to_string(),
+                token,
+                device_id: device_id.to_string(),
+                sdk_version,
+                package_name: package_name.to_string(),
+            },
+            http,
+            events_tx,
+        ));
+        let (batches, _) = tokio::sync::broadcast::channel(128);
+        let batches_in_relay = batches.clone();
+        let client_pump = client.clone();
+        let client_in_relay = client.clone();
+        let sessions_in_relay = self.sessions.clone();
+        let auth_expired_in_relay = self.auth_expired.clone();
+        let accid_in_relay = accid.to_string();
+        let establishing = Arc::new(AtomicUsize::new(0));
+        let establishing_in_relay = establishing.clone();
+        let session_generation = self.next_generation();
+        let session_generation_in_relay = session_generation;
+
+        // 事件中继：广播给该账号会话下的全部订阅窗口
+        let relay = tokio::spawn(async move {
+            while let Some(event) = events_rx.recv().await {
+                match event {
+                    QChatEvent::Connected => {
+                        let _ = batches_in_relay.send(PocketRoomBatch::Status {
+                            status: "connected",
+                            message: None,
+                        });
+                    }
+                    QChatEvent::Reconnecting { attempt } => {
+                        let _ = batches_in_relay.send(PocketRoomBatch::Status {
+                            status: "reconnecting",
+                            message: Some(format!("第 {attempt} 次重连")),
+                        });
+                    }
+                    QChatEvent::Disconnected { message } => {
+                        let _ = batches_in_relay.send(PocketRoomBatch::Status {
+                            status: "disconnected",
+                            message: Some(message),
+                        });
+                    }
+                    QChatEvent::FatalAuthError { .. } => {
+                        let removed = {
+                            let mut guard = sessions_in_relay
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if guard.get(&accid_in_relay).is_some_and(|session| {
+                                session.generation == session_generation_in_relay
+                            }) {
+                                guard.remove(&accid_in_relay)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(session) = removed {
+                            session.notify_except(
+                                None,
+                                "disconnected",
+                                "登录已过期，请重新登录口袋48账号",
+                            );
+                            session.shutdown_keep_relay();
+                            let handler = auth_expired_in_relay
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone();
+                            if let Some(handler) = handler {
+                                handler();
+                            }
+                        }
+                        return;
+                    }
+                    QChatEvent::Error { message } => {
+                        log_line(&format!("[pocket-room-qchat] 连接错误: {message}"));
+                        if establishing_in_relay.load(Ordering::Relaxed) > 0 {
+                            continue;
+                        }
+                        let status = if client_in_relay.is_connected() {
+                            "connected"
+                        } else {
+                            "disconnected"
+                        };
+                        let _ = batches_in_relay.send(PocketRoomBatch::Status {
+                            status,
+                            message: Some(message),
+                        });
+                    }
+                    QChatEvent::Message { message } => {
+                        let _ = batches_in_relay.send(PocketRoomBatch::Message { message });
+                    }
+                }
+            }
+        });
+
+        // 推送泵：等 QChat 会话就绪后接管 24/11
+        client_pump.spawn_pump();
+
+        RoomSession {
+            client,
+            generation: session_generation,
+            channels: HashMap::new(),
+            batches,
+            pumps: HashMap::new(),
+            relay,
+            establishing,
+            leases: 0,
+            idle_timer: None,
+        }
+    }
+
     /// 丢弃一个账号会话：通知其他窗口并销毁连接、移出会话表。
     fn discard(&self, accid: &str, except: Option<&str>, message: &str) {
         let removed = self.lock().remove(accid);
@@ -251,7 +387,6 @@ impl RoomQChatSessions {
         }
 
         let key = key_of(server_id, channel_id);
-        let fresh_session_generation = self.next_generation();
         let fresh_channel_generation = self.next_generation();
 
         // 单把锁内完成查重、建会话与登记订阅者，避免并发 enter 产生重复连接（TOCTOU）
@@ -267,6 +402,9 @@ impl RoomQChatSessions {
         ) = {
             let mut guard = self.lock();
             if let Some(session) = guard.get_mut(&accid) {
+                if let Some(timer) = session.idle_timer.take() {
+                    timer.abort();
+                }
                 let session_generation = session.generation;
                 let establishing = session.establishing.clone();
                 let batches = session.batches.clone();
@@ -311,113 +449,9 @@ impl RoomQChatSessions {
                     batches,
                 )
             } else {
-                let (sdk_version, package_name) = nim_identity(profile);
-                let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-                let client = Arc::new(NimQChatClient::new(
-                    QChatOptions {
-                        app_key: IM_APP_KEY.to_string(),
-                        account: accid.clone(),
-                        token,
-                        device_id: device_id.to_string(),
-                        sdk_version,
-                        package_name: package_name.to_string(),
-                    },
-                    http,
-                    events_tx,
-                ));
-                let (batches, _) = tokio::sync::broadcast::channel(128);
-                let batches_in_relay = batches.clone();
-                let batches_for_return = batches.clone();
-                let client_pump = client.clone();
-                let client_in_relay = client.clone();
-                let sessions_in_relay = self.sessions.clone();
-                let auth_expired_in_relay = self.auth_expired.clone();
-                let accid_in_relay = accid.clone();
-                // 新会话首次建连就占一个在途名额，connect 结束时由 EstablishingGuard 归还
-                let establishing = Arc::new(AtomicUsize::new(1));
-                let establishing_in_relay = establishing.clone();
-                let session_generation_in_relay = fresh_session_generation;
-
-                // 事件中继：广播给该账号会话下的全部订阅窗口
-                let relay = tokio::spawn(async move {
-                    while let Some(event) = events_rx.recv().await {
-                        match event {
-                            QChatEvent::Connected => {
-                                let _ = batches_in_relay.send(PocketRoomBatch::Status {
-                                    status: "connected",
-                                    message: None,
-                                });
-                            }
-                            QChatEvent::Reconnecting { attempt } => {
-                                let _ = batches_in_relay.send(PocketRoomBatch::Status {
-                                    status: "reconnecting",
-                                    message: Some(format!("第 {attempt} 次重连")),
-                                });
-                            }
-                            QChatEvent::Disconnected { message } => {
-                                let _ = batches_in_relay.send(PocketRoomBatch::Status {
-                                    status: "disconnected",
-                                    message: Some(message),
-                                });
-                            }
-                            QChatEvent::FatalAuthError { .. } => {
-                                let removed = {
-                                    let mut guard = sessions_in_relay
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                    if guard.get(&accid_in_relay).is_some_and(|session| {
-                                        session.generation == session_generation_in_relay
-                                    }) {
-                                        guard.remove(&accid_in_relay)
-                                    } else {
-                                        None
-                                    }
-                                };
-                                if let Some(session) = removed {
-                                    session.notify_except(
-                                        None,
-                                        "disconnected",
-                                        "登录已过期，请重新登录口袋48账号",
-                                    );
-                                    session.shutdown_keep_relay();
-                                    let handler = auth_expired_in_relay
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                        .clone();
-                                    if let Some(handler) = handler {
-                                        handler();
-                                    }
-                                }
-                                return;
-                            }
-                            QChatEvent::Error { message } => {
-                                log_line(&format!("[pocket-room-qchat] 连接错误: {message}"));
-                                if establishing_in_relay.load(Ordering::Relaxed) > 0 {
-                                    continue;
-                                }
-                                let status = if client_in_relay.is_connected() {
-                                    "connected"
-                                } else {
-                                    "disconnected"
-                                };
-                                let _ = batches_in_relay.send(PocketRoomBatch::Status {
-                                    status,
-                                    message: Some(message),
-                                });
-                            }
-                            QChatEvent::Message { message } => {
-                                let _ = batches_in_relay.send(PocketRoomBatch::Message { message });
-                            }
-                        }
-                    }
-                });
-
-                // 推送泵：等 QChat 会话就绪后接管 24/11
-                client_pump.spawn_pump();
-
+                let mut session = self.create_session(&accid, token, profile, device_id, http);
                 let (tx, _) = watch::channel(None);
-                let mut channels = HashMap::new();
-                channels.insert(
+                session.channels.insert(
                     key.clone(),
                     ChannelState {
                         server_id: server_id.to_string(),
@@ -429,26 +463,22 @@ impl RoomQChatSessions {
                         subscribing: Some(tx.clone()),
                     },
                 );
-                let mut session = RoomSession {
-                    client: client.clone(),
-                    generation: fresh_session_generation,
-                    channels,
-                    batches,
-                    pumps: HashMap::new(),
-                    relay,
-                    establishing: establishing.clone(),
-                };
                 session.attach(subscriber, deliver);
+                session.establishing.fetch_add(1, Ordering::Relaxed);
+                let client = session.client.clone();
+                let session_generation = session.generation;
+                let establishing = session.establishing.clone();
+                let batches = session.batches.clone();
                 guard.insert(accid.clone(), session);
                 (
                     client,
-                    fresh_session_generation,
+                    session_generation,
                     fresh_channel_generation,
                     None,
                     Some(tx),
                     establishing,
                     true,
-                    batches_for_return,
+                    batches,
                 )
             }
         };
@@ -618,6 +648,134 @@ impl RoomQChatSessions {
             .is_some_and(|session| session.generation == session_generation)
     }
 
+    /// 借用同账号会话执行临时任务（开发调试直读历史消息等）：
+    /// 复用已有连接、无频道订阅时也保留会话；任务结束且无订阅/借用者后按 `idle_destroy_ms` 回收。
+    pub async fn with_client<T, F, Fut>(
+        &self,
+        credentials: (String, String),
+        profile: &str,
+        device_id: &str,
+        http: reqwest::Client,
+        idle_destroy_ms: u64,
+        on_connect_error: Option<Arc<dyn Fn(&SessionError) + Send + Sync>>,
+        task: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(Arc<NimQChatClient>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
+        let (accid, token) = credentials;
+        let (client, session_generation, establishing, need_connect) = {
+            let mut guard = self.lock();
+            if let Some(session) = guard.get_mut(&accid) {
+                if let Some(timer) = session.idle_timer.take() {
+                    timer.abort();
+                }
+                session.leases += 1;
+                let need_connect = !session.client.is_connected();
+                if need_connect {
+                    session.establishing.fetch_add(1, Ordering::Relaxed);
+                }
+                (
+                    session.client.clone(),
+                    session.generation,
+                    session.establishing.clone(),
+                    need_connect,
+                )
+            } else {
+                let mut session = self.create_session(&accid, token, profile, device_id, http);
+                session.leases = 1;
+                session.establishing.fetch_add(1, Ordering::Relaxed);
+                let client = session.client.clone();
+                let generation = session.generation;
+                let establishing = session.establishing.clone();
+                guard.insert(accid.clone(), session);
+                (client, generation, establishing, true)
+            }
+        };
+
+        let outcome: Result<T, String> = async {
+            if need_connect {
+                let result = {
+                    let _guard = EstablishingGuard(establishing.clone());
+                    client.connect().await
+                };
+                if let Err(err) = result {
+                    if let Some(callback) = &on_connect_error {
+                        callback(&err);
+                    }
+                    return Err(err.to_string());
+                }
+                if !client.is_connected() || !self.is_session_current(&accid, session_generation) {
+                    return Err("房间连接已变更，请重试".to_string());
+                }
+            }
+            task(client.clone()).await
+        }
+        .await;
+
+        self.release_lease(
+            &accid,
+            session_generation,
+            idle_destroy_ms,
+            client.is_connected(),
+        );
+        outcome
+    }
+
+    /// 归还借用：无频道订阅且无其他借用者时，按空闲时长延迟销毁会话。
+    fn release_lease(&self, accid: &str, generation: u64, idle_destroy_ms: u64, connected: bool) {
+        let removed = {
+            let mut guard = self.lock();
+            let Some(session) = guard.get_mut(accid) else {
+                return;
+            };
+            if session.generation != generation {
+                return;
+            }
+            session.leases = session.leases.saturating_sub(1);
+            if session.leases > 0 || !session.channels.is_empty() {
+                return;
+            }
+            if let Some(timer) = session.idle_timer.take() {
+                timer.abort();
+            }
+            if !connected || idle_destroy_ms == 0 {
+                guard.remove(accid)
+            } else {
+                let sessions = self.sessions.clone();
+                let accid_owned = accid.to_string();
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(idle_destroy_ms)).await;
+                    let removed = {
+                        let mut guard = sessions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if guard.get(&accid_owned).is_some_and(|session| {
+                            session.generation == generation
+                                && session.channels.is_empty()
+                                && session.leases == 0
+                        }) {
+                            guard.remove(&accid_owned)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(session) = removed {
+                        session.shutdown();
+                    }
+                });
+                if let Some(session) = guard.get_mut(accid) {
+                    session.idle_timer = Some(handle);
+                }
+                return;
+            }
+        };
+        if let Some(session) = removed {
+            session.shutdown();
+        }
+    }
+
     fn is_registered(
         &self,
         accid: &str,
@@ -687,7 +845,7 @@ impl RoomQChatSessions {
                 }
             }
             session.detach_if_unused(subscriber);
-            if session.channels.is_empty() {
+            if session.channels.is_empty() && session.leases == 0 {
                 guard.remove(accid)
             } else {
                 None
@@ -726,7 +884,7 @@ impl RoomQChatSessions {
                 return;
             }
             let client = session.client.clone();
-            if session.channels.is_empty() {
+            if session.channels.is_empty() && session.leases == 0 {
                 log_line(&format!(
                     "[pocket-room-qchat] {accid} 无剩余订阅，连接已断开"
                 ));
@@ -773,7 +931,7 @@ impl RoomQChatSessions {
                     to_unsub.push((session.client.clone(), server_id, channel_id));
                 }
                 session.detach_if_unused(subscriber);
-                if session.channels.is_empty() {
+                if session.channels.is_empty() && session.leases == 0 {
                     empty_accounts.push(accid.clone());
                 }
             }

@@ -9,6 +9,10 @@ export interface DevFlags {
   roomMessageDump: boolean
   /** 房间页 / 直播播放器 / 弹幕链每 5s 输出 [PERF] 采样日志 */
   perfSampler: boolean
+  /** 将口袋聊天室 13/7 原始收包轨迹追加写入系统临时目录的 desktop48-pocket-raw.ndjson */
+  pocketDanmakuCapture: boolean
+  /** 开发测试：小房间消息改走 QChat 24/16 历史直读，跳过暗号/贡献门禁校验 */
+  smallRoomQChatBypass: boolean
 }
 
 const STORAGE_KEY = 'desktop48:dev-flags:v1'
@@ -24,18 +28,19 @@ function storage(): Storage | null {
   }
 }
 
-function readStored(): Partial<DevFlags> {
-  const store = storage()
-  if (!store)
+function parseStored(raw: string | null): Partial<DevFlags> {
+  if (!raw)
     return {}
   try {
-    const parsed: unknown = JSON.parse(store.getItem(STORAGE_KEY) || 'null')
+    const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
       return {}
     const value = parsed as Record<string, unknown>
     return {
       roomMessageDump: typeof value.roomMessageDump === 'boolean' ? value.roomMessageDump : undefined,
       perfSampler: typeof value.perfSampler === 'boolean' ? value.perfSampler : undefined,
+      pocketDanmakuCapture: typeof value.pocketDanmakuCapture === 'boolean' ? value.pocketDanmakuCapture : undefined,
+      smallRoomQChatBypass: typeof value.smallRoomQChatBypass === 'boolean' ? value.smallRoomQChatBypass : undefined,
     }
   }
   catch {
@@ -43,17 +48,39 @@ function readStored(): Partial<DevFlags> {
   }
 }
 
+function readStored(): Partial<DevFlags> {
+  const store = storage()
+  if (!store)
+    return {}
+  try {
+    return parseStored(store.getItem(STORAGE_KEY))
+  }
+  catch {
+    return {}
+  }
+}
+
 const stored = readStored()
+/** 主进程抓包状态是否已被用户显式存储过（决定首次打开设置页以谁为准） */
+let hasStoredPocketDanmakuCapture = stored.pocketDanmakuCapture !== undefined
 
 /** 模块级响应式状态：设置页切换后，主窗口内已挂载的页面/播放器立即生效 */
 export const devFlags = {
   roomMessageDump: ref(stored.roomMessageDump ?? import.meta.env.VITE_ROOM_MESSAGE_DUMP === '1'),
   perfSampler: ref(stored.perfSampler ?? true),
+  pocketDanmakuCapture: ref(stored.pocketDanmakuCapture ?? false),
+  smallRoomQChatBypass: ref(stored.smallRoomQChatBypass ?? false),
+}
+
+function defaultRoomMessageDump(): boolean {
+  return import.meta.env.VITE_ROOM_MESSAGE_DUMP === '1'
 }
 
 interface DevFlagsSnapshot {
   roomMessageDump: boolean
   perfSampler: boolean
+  pocketDanmakuCapture: boolean
+  smallRoomQChatBypass: boolean
 }
 
 const listeners = new Set<(flags: DevFlagsSnapshot) => void>()
@@ -66,6 +93,8 @@ function persist(): void {
     store.setItem(STORAGE_KEY, JSON.stringify({
       roomMessageDump: devFlags.roomMessageDump.value,
       perfSampler: devFlags.perfSampler.value,
+      pocketDanmakuCapture: devFlags.pocketDanmakuCapture.value,
+      smallRoomQChatBypass: devFlags.smallRoomQChatBypass.value,
     }))
   }
   catch {
@@ -77,6 +106,8 @@ function notify(): void {
   const snapshot: DevFlagsSnapshot = {
     roomMessageDump: devFlags.roomMessageDump.value,
     perfSampler: devFlags.perfSampler.value,
+    pocketDanmakuCapture: devFlags.pocketDanmakuCapture.value,
+    smallRoomQChatBypass: devFlags.smallRoomQChatBypass.value,
   }
   for (const listener of [...listeners])
     listener(snapshot)
@@ -102,6 +133,23 @@ export function setDevPerfSampler(enabled: boolean): void {
   notify()
 }
 
+export function setDevPocketDanmakuCapture(enabled: boolean): void {
+  devFlags.pocketDanmakuCapture.value = enabled
+  hasStoredPocketDanmakuCapture = true
+  persist()
+  notify()
+}
+
+export function hasStoredDevPocketDanmakuCapture(): boolean {
+  return hasStoredPocketDanmakuCapture
+}
+
+export function setDevSmallRoomQChatBypass(enabled: boolean): void {
+  devFlags.smallRoomQChatBypass.value = enabled
+  persist()
+  notify()
+}
+
 export function isDevRoomMessageDumpEnabled(): boolean {
   return import.meta.env.DEV && devFlags.roomMessageDump.value
 }
@@ -109,3 +157,27 @@ export function isDevRoomMessageDumpEnabled(): boolean {
 export function isDevPerfSamplerEnabled(): boolean {
   return import.meta.env.DEV && devFlags.perfSampler.value
 }
+
+export function isDevPocketDanmakuCaptureEnabled(): boolean {
+  return import.meta.env.DEV && devFlags.pocketDanmakuCapture.value
+}
+
+export function isDevSmallRoomQChatBypassEnabled(): boolean {
+  return import.meta.env.DEV && devFlags.smallRoomQChatBypass.value
+}
+
+/** 其它窗口改了开关时同步内存态（localStorage 的 storage 事件天然只在跨文档触发） */
+function onStorage(event: StorageEvent): void {
+  if (event.key !== STORAGE_KEY)
+    return
+  const parsed = parseStored(event.newValue)
+  devFlags.roomMessageDump.value = parsed.roomMessageDump ?? defaultRoomMessageDump()
+  devFlags.perfSampler.value = parsed.perfSampler ?? true
+  devFlags.pocketDanmakuCapture.value = parsed.pocketDanmakuCapture ?? false
+  devFlags.smallRoomQChatBypass.value = parsed.smallRoomQChatBypass ?? false
+  hasStoredPocketDanmakuCapture = parsed.pocketDanmakuCapture !== undefined
+  notify()
+}
+
+if (import.meta.env.DEV && typeof window !== 'undefined' && typeof window.addEventListener === 'function')
+  window.addEventListener('storage', onStorage)

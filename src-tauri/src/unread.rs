@@ -1086,6 +1086,55 @@ impl UnreadTracker {
         }
     }
 
+    /// 同步小房间门禁定性（`None` = 无门禁）：只更新已发现的小房间条目，
+    /// 门禁解除时一并清掉该频道的权限拒绝冷却。
+    pub fn sync_small_channel_gate(&self, channel_id: &str, gate: Option<&str>) {
+        if channel_id.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        {
+            let mut guard = self.lock();
+            for channel in guard.small_channels.values_mut() {
+                if channel.channel_id != channel_id {
+                    continue;
+                }
+                match gate {
+                    None => {
+                        if channel.gate.is_some() {
+                            channel.gate = None;
+                            changed = true;
+                        }
+                    }
+                    Some(kind) => {
+                        if channel.gate.as_deref() != Some(kind) {
+                            channel.gate = Some(kind.to_string());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if gate.is_none() {
+            self.clear_access_denied(channel_id);
+        }
+        if changed {
+            self.persist();
+            log_line(&format!(
+                "[pocket-unread] 小房间门禁已同步 channel={channel_id} gate={}",
+                gate.unwrap_or("none")
+            ));
+        }
+    }
+
+    /// 标记小房间频道暂无权限（403 / 权限拒绝）：冷却期内跳过探测。
+    pub fn mark_small_channel_access_denied(&self, channel_id: &str) {
+        if channel_id.is_empty() {
+            return;
+        }
+        self.note_access_denied(channel_id);
+    }
+
     /// 重新发现成员的小房间并返回结果。
     ///
     /// `force = false` 走 server 级间隔（反复选中同一成员不会反复打接口）；
@@ -3213,6 +3262,18 @@ impl UnreadStore {
         self.current_account()
             .map(|account| account.invalidate_small_channel(user_id))
             .unwrap_or(false)
+    }
+
+    pub fn sync_small_channel_gate(&self, channel_id: &str, gate: Option<&str>) {
+        if let Some(account) = self.current_account() {
+            account.sync_small_channel_gate(channel_id, gate);
+        }
+    }
+
+    pub fn mark_small_channel_access_denied(&self, channel_id: &str) {
+        if let Some(account) = self.current_account() {
+            account.mark_small_channel_access_denied(channel_id);
+        }
     }
 
     pub async fn refresh_small_channel(

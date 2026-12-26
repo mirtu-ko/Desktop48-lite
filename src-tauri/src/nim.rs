@@ -633,7 +633,8 @@ pub struct ChatMessage {
 pub fn normalize_message(body: &[u8]) -> Result<ChatMessage, String> {
     let properties = decode_properties(body)?;
     let msg_type = text(properties.get(&2)).parse::<i64>().unwrap_or(-1);
-    let is_text = msg_type == 0;
+    // 0 = 普通文本，10 = tip 提示；两者正文都在属性 3，其余类型正文取属性 13。
+    let is_text = msg_type == 0 || msg_type == 10;
     let attach = text(properties.get(&3));
     let body_key = if is_text { 3 } else { 13 };
     let time = text(properties.get(&20))

@@ -452,13 +452,17 @@ const endTopUsers = computed(() => liveResult.value?.topUsers.slice(0, 3) ?? [])
  * 禁言重取详情（刷新失败静默，不影响播放），拉黑关浮窗（不重取）
  */
 async function handleDisableSpeak(notice: PocketDisableNotice) {
+  const myId = pocketAuthState.value.userId
   if (notice.op === 3) {
-    if (!notice.targetId || !pocketAuthState.value.userId || notice.targetId !== pocketAuthState.value.userId)
+    if (!myId || !notice.targetId || notice.targetId !== myId)
       return
     ElMessage.warning('你已经被踢出直播间')
     emit('close')
     return
   }
+  // 通知版禁言/拉黑带 targetId 时只对本人生效（他人操作与我们无关）
+  if (notice.targetId && (!myId || notice.targetId !== myId))
+    return
   // 门控：成员操作直接放行，管理员须是房主本人，其余不放行
   if (notice.operatorType === 2) {
     if (!ownerUserId.value || notice.operatorId !== ownerUserId.value)
@@ -472,6 +476,9 @@ async function handleDisableSpeak(notice: PocketDisableNotice) {
     emit('close')
     return
   }
+  // 先收起输入并标记禁言，避免 watch(roomMuted) 再补一条同义提示
+  composing.value = false
+  roomMuted.value = true
   ElMessage.warning('你已被禁言')
   try {
     const data = await session.fetchLiveDetail()

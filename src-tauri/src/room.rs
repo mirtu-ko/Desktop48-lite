@@ -1309,13 +1309,17 @@ async fn post_room_info(
     cache: &RoomCache,
     pocket: &PocketAccount,
     channel_id: &str,
+    force: bool,
 ) -> Result<Option<Envelope>, String> {
-    if let Some(cached) = cache.cached_room_info(channel_id) {
+    if force {
+        // 强制重查：先作废缓存并推进世代号，使此前在途请求的回包不得写回。
+        cache.invalidate_room_info(Some(channel_id));
+    } else if let Some(cached) = cache.cached_room_info(channel_id) {
         return Ok(Some(cached));
     }
     let lock = cache.room_info_lock(channel_id);
     let _guard = lock.lock().await;
-    if let Some(cached) = cache.cached_room_info(channel_id) {
+    if !force && let Some(cached) = cache.cached_room_info(channel_id) {
         return Ok(Some(cached));
     }
     let generation = cache.room_info_generation.load(Ordering::SeqCst);
@@ -1411,7 +1415,7 @@ pub async fn room_channel_owner(
     pocket: &PocketAccount,
     channel_id: &str,
 ) -> Result<Value, RoomInfoError> {
-    let Some(envelope) = post_room_info(cache, pocket, channel_id)
+    let Some(envelope) = post_room_info(cache, pocket, channel_id, false)
         .await
         .map_err(RoomInfoError::from)?
     else {
@@ -1443,11 +1447,12 @@ pub async fn room_question(
     cache: &RoomCache,
     pocket: &PocketAccount,
     channel_id: &str,
+    force: bool,
 ) -> Result<Value, String> {
     if channel_id.is_empty() {
         return Ok(Value::Null);
     }
-    let Some(envelope) = post_room_info(cache, pocket, channel_id).await? else {
+    let Some(envelope) = post_room_info(cache, pocket, channel_id, force).await? else {
         return Ok(Value::Null);
     };
     if envelope.success != Some(false) {
@@ -1600,11 +1605,12 @@ pub async fn room_gate(
     cache: &RoomCache,
     pocket: &PocketAccount,
     channel_id: &str,
+    force: bool,
 ) -> Result<Value, String> {
     if channel_id.is_empty() {
         return Ok(Value::Null);
     }
-    let Some(envelope) = post_room_info(cache, pocket, channel_id).await? else {
+    let Some(envelope) = post_room_info(cache, pocket, channel_id, force).await? else {
         return Ok(Value::Null);
     };
     if envelope.success != Some(false) {
@@ -1687,7 +1693,7 @@ pub async fn room_permissions(
     if let Some(cached) = RoomCache::cached(&cache.permissions, channel_id, ROOM_PERMISSION_TTL) {
         return Ok(cached);
     }
-    let Some(envelope) = post_room_info(cache, pocket, channel_id).await? else {
+    let Some(envelope) = post_room_info(cache, pocket, channel_id, false).await? else {
         return Ok(Value::Null);
     };
     if envelope.success == Some(false) {
@@ -1745,6 +1751,26 @@ pub async fn room_permissions(
     Ok(value)
 }
 
+/// 房间消息接口的权限拒绝文案（与 Electron 侧 `ROOM_ACCESS_DENIED_CODE` 同口径，
+/// 渲染层按文案识别 403 / 暂无权限并触发小房间重锁）。
+pub fn is_room_access_denied_message(message: &str) -> bool {
+    message.contains("暂无权限访问该频道")
+        || message.contains("暂无权限")
+        || message.contains("无权限")
+        || message.contains("没有权限")
+        || message.contains("HTTP 403")
+}
+
+fn room_message_error(message: &str, fallback: &str) -> String {
+    if is_room_access_denied_message(message) {
+        return "暂无权限访问该频道".to_string();
+    }
+    if message.trim().is_empty() {
+        return fallback.to_string();
+    }
+    message.to_string()
+}
+
 /// 房间消息（`scope` = member（仅房主）/ all（全员））。
 pub async fn room_messages(
     pocket: &PocketAccount,
@@ -1758,7 +1784,7 @@ pub async fn room_messages(
     } else {
         ROOM_MESSAGE_MEMBER_URL
     };
-    let Some(envelope) = pocket
+    let envelope = match pocket
         .post_room(
             url,
             &json!({
@@ -1768,12 +1794,17 @@ pub async fn room_messages(
                 "limit": ROOM_MESSAGE_LIMIT,
             }),
         )
-        .await?
-    else {
-        return Err("未登录口袋48账号".to_string());
+        .await
+    {
+        Ok(Some(envelope)) => envelope,
+        Ok(None) => return Err("未登录口袋48账号".to_string()),
+        Err(err) => return Err(room_message_error(&err, "获取房间消息失败")),
     };
     if envelope.success == Some(false) {
-        return Err(envelope.message_or("获取房间消息失败"));
+        return Err(room_message_error(
+            &envelope.message_or("获取房间消息失败"),
+            "获取房间消息失败",
+        ));
     }
     Ok(room_messages_payload(
         envelope.content.unwrap_or_else(|| json!({})),
@@ -1787,7 +1818,7 @@ pub async fn room_essence_messages(
     server_id: &str,
     next_time: f64,
 ) -> Result<Value, String> {
-    let Some(envelope) = pocket
+    let envelope = match pocket
         .post_room(
             ROOM_ESSENCE_MESSAGE_URL,
             &json!({
@@ -1797,12 +1828,17 @@ pub async fn room_essence_messages(
                 "limit": ROOM_MESSAGE_LIMIT,
             }),
         )
-        .await?
-    else {
-        return Err("未登录口袋48账号".to_string());
+        .await
+    {
+        Ok(Some(envelope)) => envelope,
+        Ok(None) => return Err("未登录口袋48账号".to_string()),
+        Err(err) => return Err(room_message_error(&err, "获取精华消息失败")),
     };
     if envelope.success == Some(false) {
-        return Err(envelope.message_or("获取精华消息失败"));
+        return Err(room_message_error(
+            &envelope.message_or("获取精华消息失败"),
+            "获取精华消息失败",
+        ));
     }
     let content = envelope.content.unwrap_or_else(|| json!({}));
     let list = content

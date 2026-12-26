@@ -36,15 +36,58 @@ pub(crate) async fn dispatch(
             ctx.unread.invalidate_small_channel(user_id);
             Ok(Value::Null)
         }
-        // 小房间的暗号问题；null = 无门禁
+        // 开发调试：绕过门禁直读小房间 QChat 24/16 历史消息（仅 debug 构建）
+        #[cfg(debug_assertions)]
+        "devPocketRoomQChatHistory" => {
+            let raw: Value = arg(args, 0)?;
+            crate::room_qchat_dev::fetch_history(&ctx.pocket, &ctx.room_qchat, &ctx.device_id, raw)
+                .await
+        }
+        // 小房间的暗号问题；null = 无门禁；force = 绕过 room/info 短缓存
         "pocketGetRoomQuestion" => {
             let channel_id: String = arg(args, 0)?;
-            crate::room::room_question(&ctx.room_cache, &ctx.pocket, &channel_id).await
+            let force: bool = arg(args, 1).unwrap_or(false);
+            match crate::room::room_question(&ctx.room_cache, &ctx.pocket, &channel_id, force).await
+            {
+                Ok(value) => {
+                    let gate = if value.is_null() {
+                        None
+                    } else {
+                        Some("question")
+                    };
+                    ctx.unread.sync_small_channel_gate(&channel_id, gate);
+                    Ok(value)
+                }
+                Err(err) => {
+                    sync_small_gate_from_error(ctx, &channel_id, &err);
+                    Err(err)
+                }
+            }
         }
-        // 小房间门禁定性（暗号 / 赠送鸡腿 / 贡献守护 / 未知）；null = 无门禁
+        // 小房间门禁定性（暗号 / 赠送鸡腿 / 贡献守护 / 未知）；null = 无门禁；force = 绕过短缓存
         "pocketGetRoomGate" => {
             let channel_id: String = arg(args, 0)?;
-            crate::room::room_gate(&ctx.room_cache, &ctx.pocket, &channel_id).await
+            let force: bool = arg(args, 1).unwrap_or(false);
+            match crate::room::room_gate(&ctx.room_cache, &ctx.pocket, &channel_id, force).await {
+                Ok(value) => {
+                    let gate = if value.is_null() {
+                        None
+                    } else {
+                        Some(
+                            value
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown"),
+                        )
+                    };
+                    ctx.unread.sync_small_channel_gate(&channel_id, gate);
+                    Ok(value)
+                }
+                Err(err) => {
+                    sync_small_gate_from_error(ctx, &channel_id, &err);
+                    Err(err)
+                }
+            }
         }
         // 提交小房间暗号：服务端校验通过才放行
         "pocketCheckRoomAnswer" => {
@@ -118,22 +161,64 @@ pub(crate) async fn dispatch(
         }
         "pocketGetRoomPermissions" => {
             let channel_id: String = arg(args, 0)?;
-            crate::room::room_permissions(&ctx.room_cache, &ctx.pocket, &channel_id).await
+            match crate::room::room_permissions(&ctx.room_cache, &ctx.pocket, &channel_id).await {
+                Ok(value) => {
+                    if !value.is_null() {
+                        ctx.unread.sync_small_channel_gate(&channel_id, None);
+                    }
+                    Ok(value)
+                }
+                Err(err) => {
+                    sync_small_gate_from_error(ctx, &channel_id, &err);
+                    Err(err)
+                }
+            }
         }
         "pocketGetRoomMessages" => {
             let channel_id: String = arg(args, 0)?;
             let server_id: String = arg(args, 1)?;
             let next_time: f64 = arg(args, 2).unwrap_or(0.0);
             let scope: String = arg(args, 3).unwrap_or_else(|_| "member".to_string());
-            crate::room::room_messages(&ctx.pocket, &channel_id, &server_id, next_time, &scope)
-                .await
+            match crate::room::room_messages(
+                &ctx.pocket,
+                &channel_id,
+                &server_id,
+                next_time,
+                &scope,
+            )
+            .await
+            {
+                Ok(value) => Ok(value),
+                Err(err) => {
+                    if crate::room::is_room_access_denied_message(&err) {
+                        ctx.room_cache.invalidate_room_info(Some(&channel_id));
+                        ctx.unread.mark_small_channel_access_denied(&channel_id);
+                    }
+                    Err(err)
+                }
+            }
         }
         "pocketGetRoomEssenceMessages" => {
             let channel_id: String = arg(args, 0)?;
             let server_id: String = arg(args, 1)?;
             let next_time: f64 = arg(args, 2).unwrap_or(0.0);
-            crate::room::room_essence_messages(&ctx.pocket, &channel_id, &server_id, next_time)
-                .await
+            match crate::room::room_essence_messages(
+                &ctx.pocket,
+                &channel_id,
+                &server_id,
+                next_time,
+            )
+            .await
+            {
+                Ok(value) => Ok(value),
+                Err(err) => {
+                    if crate::room::is_room_access_denied_message(&err) {
+                        ctx.room_cache.invalidate_room_info(Some(&channel_id));
+                        ctx.unread.mark_small_channel_access_denied(&channel_id);
+                    }
+                    Err(err)
+                }
+            }
         }
         "pocketGetRoomLastMessages" => {
             let server_ids: Vec<String> = arg(args, 0)?;
@@ -339,6 +424,17 @@ pub(crate) async fn dispatch(
         }
 
         other => Err(format!("未实现的通道: {other}")),
+    }
+}
+
+/// 门禁 / 权限类错误同步到小房间快照，供未读探测与渲染层共用。
+fn sync_small_gate_from_error(ctx: &BridgeContext, channel_id: &str, err: &str) {
+    let gate = crate::room::classify_room_gate(None, err);
+    if !matches!(gate.kind, crate::room::RoomGateKind::Unknown)
+        || crate::room::is_room_access_denied_message(err)
+    {
+        ctx.unread
+            .sync_small_channel_gate(channel_id, Some(gate.kind.as_str()));
     }
 }
 

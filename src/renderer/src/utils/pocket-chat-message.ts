@@ -280,7 +280,16 @@ function stripHtmlText(html: string): string {
 /** 弹幕正文：扩展 text 优先，礼物附言（attachData.text）与 SDK 的 msg.text 兜底 */
 function extractBarrageText(msg: Record<string, unknown>, extension: Record<string, unknown>): string {
   const giftInfo = parseJson(extension.giftInfo) || {}
-  const candidates = [extension.text, parseJson(extension.attachData)?.text, parseJson(giftInfo.attachData)?.text, msg.text]
+  // 纯文本 attach（非 JSON）也常被上游用作展示文案；能解析成 JSON 的 attach 不作为正文兜底
+  const attach = typeof msg.attach === 'string' && !parseJson(msg.attach) ? msg.attach : undefined
+  const candidates = [
+    extension.text,
+    extension.content,
+    parseJson(extension.attachData)?.text,
+    parseJson(giftInfo.attachData)?.text,
+    msg.text,
+    attach,
+  ]
   for (const value of candidates) {
     const text = typeof value === 'number' && Number.isFinite(value) ? String(value) : str(value)
     if (text)

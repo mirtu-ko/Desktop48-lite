@@ -216,6 +216,7 @@ const liveHint = computed(() => {
                 :poster="message.videoPoster || undefined"
                 controls
                 preload="metadata"
+                playsinline
                 @loadedmetadata="emit('mediaLoad')"
               />
               <p v-else class="msg-flip-answer-text">
@@ -272,6 +273,7 @@ const liveHint = computed(() => {
               :poster="message.videoPoster || undefined"
               controls
               preload="metadata"
+              playsinline
               @loadedmetadata="emit('mediaLoad')"
             />
 

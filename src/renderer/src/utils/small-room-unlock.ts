@@ -27,6 +27,11 @@ export function markSmallRoomUnlocked(channelId: string): void {
   unlockedChannels.add(channelId)
 }
 
+/** 撤销单个频道的解锁态：服务端 403 / 权限拒绝时重新上锁 */
+export function unmarkSmallRoomUnlocked(channelId: string): void {
+  unlockedChannels.delete(channelId)
+}
+
 /** 作废全部解锁态：账号变化时由登录态 store 调用 */
 export function clearSmallRoomUnlocks(): void {
   unlockedChannels.clear()

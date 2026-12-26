@@ -56,6 +56,7 @@ import { createRoomMessageDerived, syncRoomMessageDerived } from '@renderer/util
 import { EMPTY_IMAGE_LIST_STATE, syncMessageImageList } from '@renderer/utils/room-message-layout'
 import { buildVirtualLayout, findRowIndexAtOffset, findVisibleRange, VIRTUAL_OVERSCAN_PX } from '@renderer/utils/virtual-message-list'
 import { unreadBadgeLabel, unreadBadgeText as unreadText, unreadShownText } from '@renderer/utils/room-unread'
+import { claimVideoSolo, pauseAllVideos, pauseOffscreenVideos, releaseVideoSolo } from '@renderer/utils/video-solo'
 import Tools from '@renderer/utils/tools'
 import { trackEvent } from '@renderer/utils/umami'
 import { useDebounceFn, useDocumentVisibility, useEventListener, useIntersectionObserver, useResizeObserver } from '@vueuse/core'
@@ -147,6 +148,8 @@ const pageVisible = computed(() => pageActive.value && docVisibility.value === '
 // 房间页性能采样（仅开发模式）：FPS / long task / DOM / heap + 当前消息与房间规模
 let roomPerfSampler: ReturnType<typeof startPerfSampler> | null = null
 watch(pageVisible, (visible) => {
+  if (!visible)
+    pauseAllVideos()
   if (visible && !roomPerfSampler) {
     roomPerfSampler = startPerfSampler('room-page', {
       extra: () => ({
@@ -757,6 +760,7 @@ async function submitSmallAnswer() {
 
 // 换成员 / 换视图即复位输入层：上一位成员的报错不该留到下一位身上
 watch([selectedUserId, viewMode], () => {
+  pauseAllVideos()
   smallAnswer.value = ''
   smallAnswerError.value = ''
 })
@@ -1184,6 +1188,16 @@ function onListScroll() {
  * 此时 listRef 已脱离文档，scrollHeight / clientHeight / scrollTop 全是 0——
  * 补算会把 atBottom 强置为 true 并误触发 onLoadMore，所以这里只取消、不补算。
  */
+function onListVideoPlay(event: Event) {
+  if (event.target instanceof HTMLVideoElement)
+    claimVideoSolo(event.target)
+}
+
+function onListVideoPause(event: Event) {
+  if (event.target instanceof HTMLVideoElement)
+    releaseVideoSolo(event.target)
+}
+
 function flushPendingScroll() {
   if (scrollRaf === 0)
     return
@@ -1209,6 +1223,7 @@ function evaluateListScroll() {
   // 离线 DOM（keep-alive 停用中）的布局属性全是 0，按它判定必然出错，直接跳过
   if (!el || !el.isConnected)
     return
+  pauseOffscreenVideos(el)
   // 还原在途：重新插回文档若补派「scrollTop 归零」的滚动事件，不能拿它退钉底、也不能触顶翻历史
   if (restoringScroll) {
     lastSeenScrollTop = el.scrollTop
@@ -1659,6 +1674,9 @@ watch(pageVisible, async (visible) => {
  * 用户已上翻（atBottom=false）则不打扰。
  */
 function onMediaLoad() {
+  const el = listRef.value
+  if (el)
+    pauseOffscreenVideos(el)
   if (smoothActive || preservingScroll || !atBottom.value)
     return
   scrollToBottom()
@@ -2460,6 +2478,7 @@ function onRoomContextMenu(room: PocketRoom, event: MouseEvent) {
 // 页面切走（keep-alive 只停用不销毁）：右键菜单挂在 body 上，不关会盖住别的页面。
 // 顺带记下滚动位置与贴底状态——子树已被搬进离线容器时读不到布局，退回上次滚动基线
 onDeactivated(() => {
+  pauseAllVideos()
   const el = listRef.value
   savedAtBottom = atBottom.value
   savedScrollTop = el && el.isConnected ? el.scrollTop : lastSeenScrollTop
@@ -2891,6 +2910,9 @@ onMounted(() => {
                 class="msg-scroll detail-scroll"
                 :style="{ '--arrive-flash': `${ARRIVE_FLASH_MS}ms`, '--collapse-lines': COLLAPSE_LINES }"
                 @scroll="onListScroll"
+                @play.capture="onListVideoPlay"
+                @pause.capture="onListVideoPause"
+                @ended.capture="onListVideoPause"
               >
                 <div class="msg-more">
                   <span v-if="loadingMore" class="msg-more-text">

@@ -394,6 +394,21 @@ describe('pocket-chat-message 兜底字段', () => {
     const msg = { type: 'text', text: '兜底文本', custom: JSON.stringify({ messageType: 'BARRAGE_NORMAL' }) }
     expect(normalizePocketChatMessage(msg)?.text).toBe('兜底文本')
   })
+
+  it('扩展 text 缺失时优先回退 extension.content', () => {
+    const msg = { type: 'text', custom: JSON.stringify({ messageType: 'BARRAGE_NORMAL', content: '扩展内容' }) }
+    expect(normalizePocketChatMessage(msg)?.text).toBe('扩展内容')
+  })
+
+  it('扩展与 msg.text 都缺失时回退纯文本 attach', () => {
+    const msg = { type: 'text', attach: '纯文本附件', custom: JSON.stringify({ messageType: 'BARRAGE_NORMAL' }) }
+    expect(normalizePocketChatMessage(msg)?.text).toBe('纯文本附件')
+  })
+
+  it('可解析为 JSON 的 attach 不作为正文兜底', () => {
+    const msg = { type: 'text', attach: JSON.stringify({ messageType: 'BARRAGE_NORMAL', text: 'JSON 内文' }), custom: JSON.stringify({ messageType: 'BARRAGE_NORMAL' }) }
+    expect(normalizePocketChatMessage(msg)?.text ?? '').not.toBe(JSON.stringify({ messageType: 'BARRAGE_NORMAL', text: 'JSON 内文' }))
+  })
 })
 
 describe('pocket-chat-message 消息 ID', () => {
