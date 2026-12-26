@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use super::super::{BridgeContext, arg, emit_to_window_label, to_value};
+use super::super::{BridgeContext, arg, caller_label, emit_to_window_label, to_value};
 
 pub(crate) async fn dispatch(
     ctx: &BridgeContext,
@@ -40,8 +40,15 @@ pub(crate) async fn dispatch(
         #[cfg(debug_assertions)]
         "devPocketRoomQChatHistory" => {
             let raw: Value = arg(args, 0)?;
-            crate::room_qchat_dev::fetch_history(&ctx.pocket, &ctx.room_qchat, &ctx.device_id, raw)
-                .await
+            let subscriber = caller_label(caller);
+            crate::room_qchat_dev::fetch_history(
+                &ctx.pocket,
+                &ctx.room_qchat,
+                &ctx.device_id,
+                &subscriber,
+                raw,
+            )
+            .await
         }
         // 小房间的暗号问题；null = 无门禁；force = 绕过 room/info 短缓存
         "pocketGetRoomQuestion" => {
@@ -230,9 +237,8 @@ pub(crate) async fn dispatch(
             let channel_id: String = arg(args, 1)?;
             let force_reconnect: bool = arg(args, 2).unwrap_or(false);
             let prefer_visitor: bool = arg(args, 3).unwrap_or(false);
-            let subscriber = caller
-                .map(|window| window.label().to_string())
-                .unwrap_or_else(|| "main".to_string());
+            let read_only: bool = arg(args, 4).unwrap_or(false);
+            let subscriber = caller_label(caller);
             let auth_generation = ctx.pocket.session_generation();
             let credentials = if ctx.pocket.authorized() {
                 match ctx.pocket.im_credentials().await {
@@ -269,6 +275,7 @@ pub(crate) async fn dispatch(
                     &device_id,
                     force_reconnect,
                     prefer_visitor,
+                    read_only,
                     http,
                     move |batch| {
                         if let Some(app) = &app {
@@ -296,6 +303,8 @@ pub(crate) async fn dispatch(
         "pocketSendRoomMessage" => {
             let server_id: String = arg(args, 0)?;
             let channel_id: String = arg(args, 1)?;
+            ctx.room_qchat
+                .assert_write_allowed(&channel_id, &caller_label(caller))?;
             let text: String = arg(args, 2)?;
             let reply: Option<ReplyArgs> = arg(args, 3)?;
             let request_token = ctx
@@ -367,6 +376,8 @@ pub(crate) async fn dispatch(
         }
         "pocketDeleteRoomMessage" => {
             let channel_id: String = arg(args, 0)?;
+            ctx.room_qchat
+                .assert_write_allowed(&channel_id, &caller_label(caller))?;
             let msg_id_client: String = arg(args, 1)?;
             let msg_time: i64 = arg(args, 2)?;
             let request_token = ctx

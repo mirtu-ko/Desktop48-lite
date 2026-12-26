@@ -36,6 +36,25 @@ const liveBadge = computed(() => {
   }
   return { text: '电台', type: 'radio' }
 })
+
+/** 接口布尔标记兼容 true/1/'1' 等写法，排除 '0'/'false' 字符串。 */
+function isFlagEnabled(value: unknown): boolean {
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    return normalized.length > 0 && normalized !== '0' && normalized !== 'false'
+  }
+  return Boolean(value)
+}
+
+const inMicrophoneConnection = computed(() => isFlagEnabled(props.item.inMicrophoneConnection))
+const inMicrophonePkConnection = computed(() => isFlagEnabled(props.item.inMicrophonePkConnection))
+const connectionTag = computed(() => {
+  if (inMicrophonePkConnection.value)
+    return { text: 'PK中', type: 'pk' }
+  if (inMicrophoneConnection.value)
+    return { text: '连麦中', type: 'mic' }
+  return null
+})
 </script>
 
 <template>
@@ -55,6 +74,14 @@ const liveBadge = computed(() => {
         </div>
       </CoverImage>
       <span class="live-badge" :class="`live-badge--${liveBadge.type}`">{{ liveBadge.text }}</span>
+      <span
+        v-if="connectionTag"
+        class="team-badge media-flag"
+        :class="`media-flag--${connectionTag.type}`"
+      >
+        <span class="media-flag-dot" aria-hidden="true" />
+        <span>{{ connectionTag.text }}</span>
+      </span>
       <!-- 在线人数：列表接口 onlineUserNum 快照，零额外请求；回放条目无此字段自动不显示 -->
       <span
         v-if="item.onlineUserNum && item.onlineUserNum > 0"
@@ -173,6 +200,7 @@ const liveBadge = computed(() => {
     font-weight: 600;
     line-height: 16px;
     color: #fff;
+    white-space: nowrap;
 
     &.live-badge--live {
       background: var(--color-lives);
@@ -242,6 +270,37 @@ const liveBadge = computed(() => {
     box-shadow: 0 3px 10px -3px color-mix(in srgb, var(--fb-color) 75%, transparent);
   }
 
+  /* 连麦 / PK 状态角标：与已关注胶囊同处封面右上，关注态下移至其下方 */
+  .media-flag {
+    --tb-color: var(--brand-primary);
+
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 1;
+    gap: 4px;
+    white-space: nowrap;
+
+    &.media-flag--mic,
+    &.media-flag--pk {
+      --tb-color: var(--brand-primary);
+    }
+
+    .media-flag-dot {
+      flex: none;
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.92);
+      box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.25);
+      animation: media-flag-breathe 2s ease-in-out infinite;
+    }
+  }
+
+  &.live-card--followed .media-flag {
+    top: 34px;
+  }
+
   .card-body {
     padding: var(--card-body-pad);
     min-width: 0;
@@ -291,6 +350,25 @@ const liveBadge = computed(() => {
     margin: 6px 0 0;
     font-size: 12px;
     color: var(--el-text-color-placeholder);
+  }
+}
+
+@keyframes media-flag-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 0.55;
+    transform: scale(0.72);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-card .media-flag .media-flag-dot {
+    animation: none;
   }
 }
 </style>

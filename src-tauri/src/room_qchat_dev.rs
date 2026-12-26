@@ -18,7 +18,7 @@ const SERVICE_QCHAT: u8 = 24;
 const CMD_QCHAT_HISTORY: u8 = 16;
 const HISTORY_REQUEST_TIMEOUT_MS: u64 = 12_000;
 const HISTORY_SESSION_IDLE_MS: u64 = 60_000;
-const PROPERTY_LIST_MAX_COUNT: usize = 2048;
+const PROPERTY_LIST_MAX_COUNT: usize = 1000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Debug, Clone)]
@@ -161,30 +161,39 @@ fn build_history_properties(query: &NormalizedQuery) -> BTreeMap<u32, Vec<u8>> {
     properties
 }
 
-fn decode_property_list(body: &[u8]) -> Vec<BTreeMap<u32, Vec<u8>>> {
+fn decode_property_list(body: &[u8]) -> Result<Vec<BTreeMap<u32, Vec<u8>>>, String> {
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
     let Some((count, size)) = read_varint(body, 0) else {
-        return Vec::new();
+        return Err("云信历史消息条数无效".to_string());
     };
-    if count == 0 || count as usize > PROPERTY_LIST_MAX_COUNT {
-        return Vec::new();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if count as usize > PROPERTY_LIST_MAX_COUNT {
+        return Err("云信历史消息条数无效".to_string());
     }
     let mut offset = size;
     let mut list = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let Some((properties, next)) = decode_properties_at(body, offset) else {
-            break;
+            return Err("云信历史消息属性不完整".to_string());
         };
+        if properties.is_empty() {
+            return Err("云信历史消息属性无效".to_string());
+        }
         list.push(properties);
         offset = next;
     }
-    list
+    Ok(list)
 }
 
-fn decode_history(body: &[u8]) -> Vec<QChatRawMessage> {
-    decode_property_list(body)
+fn decode_history(body: &[u8]) -> Result<Vec<QChatRawMessage>, String> {
+    Ok(decode_property_list(body)?
         .iter()
         .map(qchat_message_from_properties)
-        .collect()
+        .collect())
 }
 
 /// 读取房间 QChat 历史消息（24/16），返回 `{messages, hasMore, nextTime}`。
@@ -192,9 +201,13 @@ pub async fn fetch_history(
     pocket: &PocketAccount,
     room_qchat: &RoomQChatSessions,
     device_id: &str,
+    subscriber: &str,
     raw: Value,
 ) -> Result<Value, String> {
     let query = normalize_query(&raw)?;
+    if !room_qchat.has_subscription(&query.server_id, &query.channel_id, subscriber, Some(true)) {
+        return Err("房间历史预览尚未订阅，请重试".to_string());
+    }
     let auth_generation = pocket.session_generation();
     let credentials = pocket.im_credentials().await?;
     if pocket.session_generation() != auth_generation {
@@ -203,7 +216,6 @@ pub async fn fetch_history(
     let profile = pocket.auth_state().client_profile;
     let http = crate::net::new_nim_client()?;
     let auth_expired = Arc::new(AtomicBool::new(false));
-    let auth_expired_in_task = auth_expired.clone();
     let auth_expired_in_connect = auth_expired.clone();
     let query_in_task = query.clone();
     let pocket_generation = auth_generation;
@@ -234,21 +246,18 @@ pub async fn fetch_history(
                         Some(HISTORY_REQUEST_TIMEOUT_MS),
                     )
                     .await
-                    .map_err(|err| {
-                        if is_fatal_auth_error(&err.message, err.code) {
-                            auth_expired_in_task.store(true, Ordering::Relaxed);
-                        }
-                        err.to_string()
-                    })?;
-                let mut messages: Vec<QChatRawMessage> = decode_history(&body)
-                    .into_iter()
-                    .filter(|message| {
-                        (message.server_id.is_empty()
-                            || message.server_id == query_in_task.server_id)
-                            && (message.channel_id.is_empty()
-                                || message.channel_id == query_in_task.channel_id)
-                    })
-                    .collect();
+                    .map_err(|err| err.to_string())?;
+                let mut messages: Vec<QChatRawMessage> = Vec::new();
+                for message in decode_history(&body)? {
+                    if (!message.server_id.is_empty()
+                        && message.server_id != query_in_task.server_id)
+                        || (!message.channel_id.is_empty()
+                            && message.channel_id != query_in_task.channel_id)
+                    {
+                        return Err("云信历史消息与当前频道不一致".to_string());
+                    }
+                    messages.push(message);
+                }
                 messages.sort_by(|left, right| {
                     right
                         .time
@@ -362,9 +371,11 @@ mod tests {
         ]);
         body.extend_from_slice(&first);
         body.extend_from_slice(&second);
-        let messages = decode_history(&body);
+        let messages = decode_history(&body).unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].msg_id_server, "9001");
         assert_eq!(messages[1].msg_id_server, "9002");
+        assert!(decode_history(&[2]).is_err());
+        assert_eq!(decode_history(&[]).unwrap().len(), 0);
     }
 }

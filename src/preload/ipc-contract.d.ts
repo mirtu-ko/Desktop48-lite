@@ -933,7 +933,8 @@ interface StaticIpcInvokeMap {
    * forceReconnect=true 时先销毁该账号旧会话再重建（用于连接卡死/半开时恢复）。
    * preferVisitor=true 时优先访客订阅（25/9），用于本地关注 / 临时房间（服务端非好友）。
    */
-  pocketRoomQChatEnter: InvokeSpec<[serverId: string, channelId: string, forceReconnect?: boolean, preferVisitor?: boolean], PocketRoomQChatEnterResult>
+  /** readOnly=true 只收连接状态、不接收实时消息并禁止写操作（dev 只读历史预览） */
+  pocketRoomQChatEnter: InvokeSpec<[serverId: string, channelId: string, forceReconnect?: boolean, preferVisitor?: boolean, readOnly?: boolean], PocketRoomQChatEnterResult>
   /** 离开房间频道：退订并（无剩余订阅时）断开连接 */
   pocketRoomQChatLeave: InvokeSpec<[serverId: string, channelId: string], void>
   /**

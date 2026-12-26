@@ -23,7 +23,7 @@ import useFloatPlayersStore from '@renderer/stores/float-players'
 import { LIVE_STATUS_POLL_MS, useLiveStatusStore } from '@renderer/stores/live-status'
 import { useBlockedMembersStore, useFollowedMembersStore } from '@renderer/stores/member-flags'
 import { debugLog } from '@renderer/utils/debug'
-import { computed, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 const route = useRoute()
@@ -39,7 +39,7 @@ const { onShowClick } = useShowActions()
 // 屏蔽与关注变更均直接驱动当前列表就地响应，无需等下次翻页或手动刷新
 const { followedMembers, refreshFollowedMembers, isFollowed } = useFollowedMembersStore()
 const { isBlocked } = useBlockedMembersStore()
-const { lastFetchedAt, refreshLiveStatus, removeLive } = useLiveStatusStore()
+const { lastFetchedAt, refreshLiveStatus, removeLive, acquireLiveStatusPolling } = useLiveStatusStore()
 
 // 成员详情卡片：点卡片上的成员名打开，详情按 userId 反查（数据源见 stores/member-directory）
 const {
@@ -60,6 +60,20 @@ let pendingForceRefresh = false
 let pendingSilentRefresh = false
 /** 本页最近一次成功同步到共享 store 的时刻：onActivated 用来判断切回时是否过期 */
 let lastSyncedAt = 0
+/** 页面可见时持有共享直播轮询（列表与空态共用一套 180s 定时）。 */
+const pageActive = ref(false)
+let releaseLiveStatusPolling: (() => void) | null = null
+
+function syncLiveStatusPolling() {
+  if (pageActive.value) {
+    if (!releaseLiveStatusPolling)
+      releaseLiveStatusPolling = acquireLiveStatusPolling()
+  }
+  else if (releaseLiveStatusPolling) {
+    releaseLiveStatusPolling()
+    releaseLiveStatusPolling = null
+  }
+}
 
 // 分页状态与触底加载：复用 useLiveStatusStore 全量拉取，避免手动刷新或空态唤醒重复打 Apis.lives
 const {
@@ -253,7 +267,7 @@ function onLivesRefresh() {
  * 浮窗放流失败（流已不存在/直播下架）：只把这一条从本页列表摘掉，不整页重拉。
  * 整页重拉会多打一轮全站直播状态 + 第一页请求、回到顶部并重建全部卡片；
  * 摘空后 viewState 自然进入 idle，由空态轮询接管后续开播检测。
- * 必须同步摘掉共享状态里的同一场：空态轮询读的是 liveItems 缓存（120s 新鲜期），
+ * 必须同步摘掉共享状态里的同一场：空态轮询读的是 liveItems 缓存（180s 新鲜期），
  * 不清掉会立刻判定「发现新直播」并把列表刷新回来，形成 摘除 → 空态 → 重刷 的循环。
  */
 function onLiveUnavailable(liveId: string) {
@@ -282,7 +296,25 @@ function refreshList(forceLiveStatus = true, silent = false) {
   }
 }
 
+function activatePage() {
+  pageActive.value = true
+  syncLiveStatusPolling()
+}
+
+function deactivatePage() {
+  pageActive.value = false
+  syncLiveStatusPolling()
+}
+
+// 共享 store 被其它页面/手动刷新更新后（本页在后台持有的轮询已释放），回前台仍需同步列表
+watch(lastFetchedAt, (at) => {
+  if (!at || !pageActive.value || loading.value || viewState.value !== 'list' || at <= lastSyncedAt)
+    return
+  refreshList(false, true)
+})
+
 onMounted(() => {
+  activatePage()
   // getLiveList 内部收敛了所有异常（失败也 resolve）；首屏落定由上方 watch(loading) 标记
   void getLiveList()
   refreshFollowedMembers()
@@ -293,6 +325,7 @@ onMounted(() => {
 
 // KeepAlive 切回直播页：若列表超过新鲜期或其它页已更新共享直播状态，静默软刷新避免停留在旧列表
 onActivated(() => {
+  activatePage()
   if (!listSettled.value || loading.value || viewState.value !== 'list')
     return
   const stale = Date.now() - lastSyncedAt >= LIVE_STATUS_POLL_MS
@@ -303,8 +336,11 @@ onActivated(() => {
     void refreshShows(false)
 })
 
+onDeactivated(deactivatePage)
+
 // 空态轮询的启停由 useLiveIdle 自己挂生命周期（页面被 keep-alive 缓存，不能靠 onUnmounted 收尾）
 onUnmounted(() => {
+  deactivatePage()
   EventBus.off('live-unavailable', onLiveUnavailable)
   EventBus.off('lives-refresh', onLivesRefresh)
 })
@@ -329,7 +365,7 @@ onUnmounted(() => {
             当前没有成员直播
           </p>
           <p class="idle-sub">
-            {{ loading ? '正在检查开播…' : '监控中，每 120 秒自动刷新检查' }}
+            {{ loading ? '正在检查开播…' : '监控中，每 180 秒自动刷新检查' }}
           </p>
         </div>
         <div class="idle-meta">

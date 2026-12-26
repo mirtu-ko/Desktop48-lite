@@ -54,7 +54,7 @@ import { pocketAccountKey, pocketAuthState, refreshPocketAuthState } from '@rend
 import { latestUnreadTimeOf, unreadCountOf, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { debugLog, perfLog } from '@renderer/utils/debug'
-import { createRoomQChatBypass } from '@renderer/dev/room-qchat-history'
+import { createRoomQChatPreview } from '@renderer/dev/room-qchat-preview'
 import { pocketAvatarUrl } from '@renderer/utils/pocket-avatar'
 import { isPlaceholderText, liveShareTitle, normalizePocketRoomMessage, normalizePocketRoomPreview, normalizePocketRoomQChatMessage } from '@renderer/utils/pocket-room-message'
 import { pickClosureHints, resolveRoomClosure } from '@renderer/utils/room-closure'
@@ -363,7 +363,7 @@ export function usePocketRooms() {
   /** 连接状态附言（重连次数 / 失败原因）；空串 = 无 */
   const qchatHint = ref('')
   /** 已订阅的 QChat 频道（同步中的在途值以 activeChannel 为准，见 syncQChatChannel） */
-  let qchatChannel: { serverId: string, channelId: string } | null = null
+  let qchatChannel: { serverId: string, channelId: string, readOnly: boolean } | null = null
   /** 发送中（防重复提交；按钮 loading 态） */
   const sendBusy = ref(false)
   /**
@@ -467,27 +467,13 @@ export function usePocketRooms() {
   /** 服务端 403 / 暂无权限的原文：优先于门禁缓存展示，直到重新确认权限恢复 */
   const smallAccessDeniedMessage = ref('')
 
-  function resetSmallGateState(): void {
-    smallGateCache.clear()
-    smallQuestionCache.clear()
-    smallGate.value = null
-    smallQuestion.value = null
-    smallQuestionLoading.value = false
-    smallAccessDeniedMessage.value = ''
-  }
-
-  /** 开发调试：小房间 QChat 历史直读（仅 DEV 且开关开启时生效） */
-  const smallRoomQChatBypass = createRoomQChatBypass({
+  /** 小房间只读预览：门禁未通过时用 QChat 24/16 历史展示消息，不解除门禁 */
+  const smallPreviewMode = ref(false)
+  const smallRoomQChatPreview = createRoomQChatPreview({
     getSelectedUserId: () => selectedUserId.value,
-    getViewMode: () => viewMode.value,
     getSmallChannel: () => smallChannel.value,
     getMessages: () => messages.value,
     isOwnMessage,
-    clearChat,
-    resetSmallGate: resetSmallGateState,
-    ensureSmallQuestion: () => ensureSmallQuestion(),
-    openChannel: (userId, channel): Promise<void> => openChannel(userId, channel),
-    isSmallLocked: (): boolean => smallLocked.value,
   })
   /**
    * 小房间是否需要暗号：已发现频道 + 确认被暗号拦下（拿到问题）+ 本进程未解锁。
@@ -498,13 +484,10 @@ export function usePocketRooms() {
   const smallRequiresAnswer = computed<boolean>(() =>
     !!smallChannel.value
     && smallQuestion.value !== null
-    && !isSmallRoomUnlocked(smallChannel.value.channelId)
-    && !smallRoomQChatBypass.enabled.value,
+    && !isSmallRoomUnlocked(smallChannel.value.channelId),
   )
   /** 不可作答的门禁：只能说明原因。`unknown` 不算（可能只是接口抽风，别把房间说死） */
   const smallGateNotice = computed<PocketRoomGate | null>(() => {
-    if (smallRoomQChatBypass.enabled.value)
-      return null
     if (smallAccessDeniedMessage.value)
       return { kind: 'unknown', status: 403, message: smallAccessDeniedMessage.value }
     const gate = smallGate.value
@@ -516,6 +499,14 @@ export function usePocketRooms() {
   const smallLocked = computed<boolean>(() =>
     viewMode.value === 'small'
     && (smallRequiresAnswer.value || smallGateNotice.value !== null),
+  )
+  /** 开发调试：开关开启且小房间处于锁定态时允许只读预览历史消息 */
+  const smallPreviewAvailable = computed<boolean>(() =>
+    smallRoomQChatPreview.enabled.value
+    && viewMode.value === 'small'
+    && !!smallChannel.value
+    && !smallRoomClosed.value
+    && smallLocked.value,
   )
 
   /** userId → 频道缓存：首灌批量解析后写入（懒解析 / 临时房间单发补入），选中/切回不重复解析 */
@@ -1334,6 +1325,7 @@ export function usePocketRooms() {
   function clearChat() {
     selectRequestId++
     activeChannel = null
+    smallPreviewMode.value = false
     messageKeys = new Set()
     historyCursor = 0
     historyMissStreak = 0
@@ -1357,7 +1349,7 @@ export function usePocketRooms() {
 
   /** 门禁生效后立即丢弃已加载消息并退订 QChat 频道（门禁结果异步到达，不能把先前加载的内容留在状态里继续轮询/标已读） */
   watch(smallLocked, (locked) => {
-    if (locked) {
+    if (locked && !smallPreviewMode.value) {
       clearChat()
       void syncQChatChannel()
     }
@@ -1373,8 +1365,7 @@ export function usePocketRooms() {
    * 立刻用 force 重查门禁以展示真实门槛（若仍未解除则保留 403 提示）。
    */
   function handleSmallRoomAccessDenied(channel: { channelId: string }, error: unknown): boolean {
-    if (smallRoomQChatBypass.enabled.value
-      || viewMode.value !== 'small'
+    if (viewMode.value !== 'small'
       || smallChannel.value?.channelId !== channel.channelId
       || !isRoomAccessDeniedError(error)) {
       return false
@@ -1393,6 +1384,71 @@ export function usePocketRooms() {
     void refreshLockedSmallGate()
     return true
   }
+
+  /** 退出只读预览态（不主动清消息，调用方按需 clearChat / 重开频道） */
+  function leaveSmallPreview(): void {
+    smallPreviewMode.value = false
+  }
+
+  /**
+   * 打开小房间只读预览：只读订阅 QChat（只接状态、不接实时消息），再走 24/16 拉历史。
+   * 不碰门禁状态：暗号 / 贡献门禁仍保留在下方，验证通过后再切回正式链路。
+   */
+  async function openSmallPreview(userId: number, target: PocketRoomChannel): Promise<void> {
+    if (!smallPreviewAvailable.value)
+      return
+    const channel = { serverId: target.serverId, channelId: target.channelId }
+    if (activeChannel
+      && activeChannel.serverId === channel.serverId
+      && activeChannel.channelId === channel.channelId
+      && (chatStatus.value === 'loading' || chatStatus.value === 'ready')) {
+      return
+    }
+    clearChat()
+    const requestId = selectRequestId
+    activeChannel = channel
+    smallPreviewMode.value = true
+    chatStatus.value = 'loading'
+    chatStatusText.value = ''
+    syncMessagePoll()
+    try {
+      await syncQChatChannel()
+      if (requestId !== selectRequestId || !smallPreviewMode.value || activeChannel !== channel
+        || selectedUserId.value !== userId || viewMode.value !== 'small') {
+        return
+      }
+      if (qchatStatus.value !== 'connected') {
+        chatStatus.value = 'error'
+        chatStatusText.value = qchatHint.value || '云信房间订阅失败'
+        return
+      }
+      await fetchRoomPage(channel, 0, 'replace')
+      if (requestId !== selectRequestId || !smallPreviewMode.value || activeChannel !== channel
+        || selectedUserId.value !== userId || viewMode.value !== 'small') {
+        return
+      }
+      chatStatus.value = 'ready'
+      chatStatusText.value = ''
+    }
+    catch (error) {
+      if (requestId !== selectRequestId || activeChannel !== channel)
+        return
+      chatStatus.value = 'error'
+      chatStatusText.value = error instanceof Error ? error.message : String(error)
+    }
+  }
+
+  watch(smallPreviewAvailable, (available) => {
+    const userId = selectedUserId.value
+    if (available && userId !== null && viewMode.value === 'small' && smallChannel.value && smallLocked.value) {
+      void openSmallPreview(userId, smallChannel.value)
+      return
+    }
+    if (!available && smallPreviewMode.value) {
+      clearChat()
+      void syncQChatChannel()
+    }
+  })
 
   /**
    * 并入归一后的消息（规则集中在 utils/room-message-stream.ts）：replace = 首屏升序；
@@ -1456,6 +1512,8 @@ export function usePocketRooms() {
    * （eligibility 对齐参考实现——媒体消息没有可引用的文字，引用块会只剩空壳）。
    */
   function canReplyMessage(message: PocketRoomMessageView): boolean {
+    if (smallPreviewMode.value)
+      return false
     return !!message.msgIdClient
       && (message.kind === 'text' || message.kind === 'reply' || message.kind === 'gift')
       && !isPlaceholderText(message.text)
@@ -1463,6 +1521,8 @@ export function usePocketRooms() {
 
   /** 可删除的消息：自己发的，且 ID 与时刻齐全（删除接口三者都要） */
   function canDeleteMessage(message: PocketRoomMessageView): boolean {
+    if (smallPreviewMode.value)
+      return false
     return isOwnMessage(message) && !!message.msgIdClient && message.msgTime > 0
   }
 
@@ -1552,9 +1612,10 @@ export function usePocketRooms() {
     attempt: number,
     forceReconnect = false,
     preferVisitor = preferVisitorSubscription(),
+    readOnly = smallPreviewMode.value,
   ): Promise<boolean> {
     try {
-      const result = await window.mainAPI.pocketRoomQChatEnter(channel.serverId, channel.channelId, forceReconnect, preferVisitor)
+      const result = await window.mainAPI.pocketRoomQChatEnter(channel.serverId, channel.channelId, forceReconnect, preferVisitor, readOnly)
       if (attempt !== qchatAttempt || activeChannel !== channel) {
         if (result.ok && activeChannel !== channel)
           void leaveQChatChannel(channel)
@@ -1563,12 +1624,12 @@ export function usePocketRooms() {
       if (!result.ok) {
         // 订阅/建连超时多为旧连接半开或服务端漏回包：强制重建一次会话再试，避免卡在旧连接上
         if (!forceReconnect && isRecoverableQChatEnterFailure(result.message ?? ''))
-          return enterQChatChannel(channel, attempt, true, preferVisitor)
+          return enterQChatChannel(channel, attempt, true, preferVisitor, readOnly)
         qchatStatus.value = 'disconnected'
         qchatHint.value = result.message || '房间连接失败'
         return false
       }
-      qchatChannel = channel
+      qchatChannel = { ...channel, readOnly }
       qchatStatus.value = 'connected'
       qchatHint.value = ''
       return true
@@ -1585,17 +1646,20 @@ export function usePocketRooms() {
   async function reconcileQChatChannel(): Promise<void> {
     const next = activeChannel
     const previous = qchatChannel
+    const nextReadOnly = smallPreviewMode.value
     const sameChannel = !!next && !!previous && next.serverId === previous.serverId && next.channelId === previous.channelId
     if (!next && !previous)
       return
     if (sameChannel) {
-      // 同频道：连接正常 / 正在建连 / 自动重连中都不重复进房；断线失败时补一次重新进入
-      if (qchatStatus.value === 'connected' || qchatStatus.value === 'connecting' || qchatStatus.value === 'reconnecting')
+      // 同频道同订阅模式：连接正常 / 正在建连 / 自动重连中都不重复进房；断线失败时补一次重新进入
+      // 同频道但只读模式切换：必须重新进房更新主进程订阅权限（从只读切回正常 / 正常切只读）
+      if (previous.readOnly === nextReadOnly
+        && (qchatStatus.value === 'connected' || qchatStatus.value === 'connecting' || qchatStatus.value === 'reconnecting'))
         return
       const attempt = ++qchatAttempt
       qchatStatus.value = 'connecting'
       qchatHint.value = ''
-      await enterQChatChannel(next, attempt)
+      await enterQChatChannel(next, attempt, false, preferVisitorSubscription(), nextReadOnly)
       return
     }
     if (!next) {
@@ -1610,12 +1674,12 @@ export function usePocketRooms() {
     // 切到新频道即视为未就绪：不能沿用上一个频道的 connected，否则新频道订阅完成前发送会打到旧会话上
     qchatStatus.value = 'connecting'
     qchatHint.value = ''
-    await enterQChatChannel(next, attempt)
+    await enterQChatChannel(next, attempt, false, preferVisitorSubscription(), nextReadOnly)
     if (attempt !== qchatAttempt || activeChannel !== next)
       return
     // 只有成功换到新房才退旧房：换房失败时旧订阅仍是唯一链路，不能退。
     // 退订不阻塞同步链：旧频道退订慢/无响应时，下一次切房不能被它卡住
-    if (previous && qchatChannel !== previous)
+    if (previous && (qchatChannel?.serverId !== previous.serverId || qchatChannel?.channelId !== previous.channelId))
       void leaveQChatChannel(previous)
   }
 
@@ -1631,7 +1695,7 @@ export function usePocketRooms() {
     qchatStatus.value = 'connecting'
     qchatHint.value = ''
     qchatChannel = null
-    return enterQChatChannel(channel, attempt, true)
+    return enterQChatChannel(channel, attempt, true, preferVisitorSubscription(), smallPreviewMode.value)
   }
 
   /** 进入房间失败是否属于「旧连接已死 / 无响应」：值得强制重建一次会话再试 */
@@ -1681,6 +1745,8 @@ export function usePocketRooms() {
   }
 
   async function sendMessageWithQChat(text: string): Promise<{ ok: boolean, message?: string }> {
+    if (smallPreviewMode.value)
+      return { ok: false, message: '通过小房间入房验证后才能发言' }
     const channel = activeChannel
     if (!channel || chatStatus.value !== 'ready')
       return { ok: false, message: '请先进入房间' }
@@ -1743,6 +1809,8 @@ export function usePocketRooms() {
   }
 
   async function deleteOwnMessageWithHttp(message: PocketRoomMessageView): Promise<{ ok: boolean, message?: string }> {
+    if (smallPreviewMode.value)
+      return { ok: false, message: '通过小房间入房验证后才能删除消息' }
     const channel = activeChannel
     if (!channel)
       return { ok: false, message: '请先进入房间' }
@@ -1792,7 +1860,7 @@ export function usePocketRooms() {
       }
       return
     }
-    if (chatStatus.value !== 'ready' || !activeChannel)
+    if (smallPreviewMode.value || chatStatus.value !== 'ready' || !activeChannel)
       return
     const message = batch.message
     if (message.channelId !== activeChannel.channelId || message.serverId !== activeChannel.serverId)
@@ -1834,8 +1902,10 @@ export function usePocketRooms() {
     let rawCount: number
     let views: PocketRoomMessageView[]
     let responseNextTime: number
-    if (smallRoomQChatBypass.isBypassChannel(channel)) {
-      const page = await smallRoomQChatBypass.fetchPage(channel, { mode, cursor, scope })
+    if (smallPreviewMode.value && smallRoomQChatPreview.isPreviewChannel(channel)) {
+      if (mode === 'append')
+        return
+      const page = await smallRoomQChatPreview.fetchPage(channel, { mode, cursor, scope })
       ipcDoneAt = performance.now()
       if (requestId !== selectRequestId)
         return
@@ -1914,6 +1984,11 @@ export function usePocketRooms() {
     historyCursor = nextHistory.cursor
     historyMissStreak = nextHistory.missStreak
     historyExhausted.value = nextHistory.exhausted
+    if (smallPreviewMode.value && smallRoomQChatPreview.isPreviewChannel(channel)) {
+      historyCursor = responseNextTime
+      historyMissStreak = 0
+      historyExhausted.value = responseNextTime === 0
+    }
     perfLog('room-fetch', {
       mode,
       channelId: channel.channelId,
@@ -2009,7 +2084,7 @@ export function usePocketRooms() {
 
   /** 按当前可见性 / 房间状态启停轮询定时器 */
   function syncMessagePoll(): void {
-    if (messagePollAllowed() && activeChannel && chatStatus.value === 'ready')
+    if (messagePollAllowed() && activeChannel && chatStatus.value === 'ready' && !smallPreviewMode.value)
       resumeMessagePoll()
     else
       pauseMessagePoll()
@@ -2225,10 +2300,6 @@ export function usePocketRooms() {
    * 门禁按 `SMALL_GATE_TTL` 缓存：门槛会变，无限缓存会让解锁后的房间一直进不去。
    */
   async function ensureSmallQuestion(force = false): Promise<void> {
-    if (smallRoomQChatBypass.enabled.value) {
-      resetSmallGateState()
-      return
-    }
     const channel = smallChannel.value
     if (!channel || channel.closed) {
       smallQuestion.value = null
@@ -2361,6 +2432,7 @@ export function usePocketRooms() {
         smallQuestion.value = null
         smallAccessDeniedMessage.value = ''
       }
+      leaveSmallPreview()
       markSmallRoomUnlocked(channel.channelId)
       // 确认轮询期间可能已切房 / 退回大房间：只落解锁态，不误清当前视图或串开旧频道
       if (selectedUserId.value !== userId
@@ -2479,6 +2551,7 @@ export function usePocketRooms() {
 
   /** 在选中成员下打开指定频道（大房间或小房间）：首屏拉取 + 启动轮询 */
   async function openChannel(userId: number, channel: { serverId: string, channelId: string }) {
+    leaveSmallPreview()
     const requestId = selectRequestId
     const startedAt = performance.now()
     activeChannel = channel
@@ -2791,7 +2864,10 @@ export function usePocketRooms() {
     if (mode === 'small' && smallChannel.value) {
       // 小房间锁定态：不拉消息，渲染层展示暗号输入层（解锁成功后 unlockSmall 里补拉）
       if (smallLocked.value) {
-        void ensureSmallQuestion()
+        if (smallPreviewAvailable.value)
+          await openSmallPreview(userId, smallChannel.value)
+        else
+          void ensureSmallQuestion()
         return
       }
       await openChannel(userId, smallChannel.value)
@@ -2855,13 +2931,14 @@ export function usePocketRooms() {
     return !!channel && !!subscribed
       && subscribed.serverId === channel.serverId
       && subscribed.channelId === channel.channelId
+      && subscribed.readOnly === smallPreviewMode.value
       && qchatStatus.value === 'connected'
   }
 
   /** 轮询用：拉最新一页，只追加新消息（无新消息零开销） */
   async function pollRoomMessages(force = false) {
     // 已关闭房间的当前频道恒空；判定后停掉空转轮询，历史由按日期入口走旧频道
-    if (!activeChannel || chatStatus.value !== 'ready' || roomClosed.value)
+    if (!activeChannel || chatStatus.value !== 'ready' || roomClosed.value || smallPreviewMode.value)
       return
     // 换频道重新起算，不借上一个房间的时间戳
     const channelKey = `${activeChannel.serverId}:${activeChannel.channelId}`
@@ -2993,7 +3070,10 @@ export function usePocketRooms() {
       return
     if (!activeChannel) {
       if (smallLocked.value) {
-        void ensureSmallQuestion()
+        if (smallPreviewAvailable.value && smallChannel.value)
+          void openSmallPreview(selectedUserId.value, smallChannel.value)
+        else
+          void ensureSmallQuestion()
         return
       }
       clearChat()
@@ -3016,6 +3096,7 @@ export function usePocketRooms() {
       window.removeEventListener('focus', onWindowFocus)
     stopRoomBatch()
     clearSendCooldown()
+    leaveSmallPreview()
     // 先清空跟踪目标再同步：不清的话 reconcile 看到「同房」直接返回，订阅不退
     activeChannel = null
     void syncQChatChannel()
@@ -3048,6 +3129,8 @@ export function usePocketRooms() {
     channelMetaLoading,
     smallRequiresAnswer,
     smallLocked,
+    smallPreviewMode,
+    smallPreviewAvailable,
     smallQuestion,
     smallQuestionLoading,
     smallAccessDeniedMessage,

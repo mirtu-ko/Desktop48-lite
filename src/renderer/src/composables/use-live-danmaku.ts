@@ -1,4 +1,4 @@
-import { type LiveAnnouncement, type PocketChatMessage, type PocketDisableNotice, type PocketRankUser, type SelfEchoClaim, isSelfEcho } from '@renderer/utils/pocket-chat-message'
+import { type LiveAnnouncement, type PocketChatMessage, type PocketCohostUser, type PocketDisableNotice, type PocketRankUser, type SelfEchoClaim, isSelfEcho } from '@renderer/utils/pocket-chat-message'
 import { useLiveDanmakuOverlay } from '@renderer/composables/use-danmaku-overlay'
 import { connectPocketChatroom, disconnectPocketChatroom, sendPocketBarrage } from '@renderer/services/pocket-chatroom'
 import type { PocketChatStatus } from '@renderer/services/pocket-chatroom'
@@ -31,6 +31,8 @@ export function useLiveDanmaku(options: {
   enabled: () => boolean
   /** 互动榜单更新（LIVEUPDATE 消息）：路由到右上角榜单面板，不进气泡层；空数组 = 清空 */
   onRank?: (users: PocketRankUser[]) => void
+  /** 多成员连麦贡献值（MICROPHONE_CONNECTION_SCORE）：路由到互动榜，不进气泡层；空数组 = 清空 */
+  onCohost?: (users: PocketCohostUser[]) => void
   /** LIVEUPDATE 实时字段（在线人数 / 累计礼物流水）：与榜单同报文，可独立于榜单变化 */
   onLiveUpdate?: (update: { online?: number, allMoney?: number }) => void
   /** 被禁言/拉黑（DISABLE_SPEAK）：宿主门控后按 op 动作（禁言重取详情 / 拉黑关播） */
@@ -141,6 +143,7 @@ export function useLiveDanmaku(options: {
     pocketConnectedTracked = false
     // 榜单跟着口袋会话走：会话停了榜单面板清空，避免换场显示上一场的榜单
     options.onRank?.([])
+    options.onCohost?.([])
   }
 
   function startPocket(roomId: string) {
@@ -188,6 +191,11 @@ export function useLiveDanmaku(options: {
             options.onRank?.(message.rankUsers)
           if (message.liveOnline !== undefined || message.liveAllMoney !== undefined)
             options.onLiveUpdate?.({ online: message.liveOnline, allMoney: message.liveAllMoney })
+          return
+        }
+        // 连麦贡献值单独路由：与 LIVEUPDATE 共用互动榜面板，不进气泡层
+        if (message.kind === 'cohost') {
+          options.onCohost?.(message.cohostUsers ?? [])
           return
         }
         // 禁言/拉黑：宿主门控后提示并按 op 动作，气泡层不展示

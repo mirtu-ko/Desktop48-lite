@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use super::super::{BridgeContext, arg, to_value};
+use super::super::{BridgeContext, arg, caller_label, to_value};
 use crate::pocket_gift::{
     LiveGiftOrder, RoomGiftOrder, clear_live_gift_review, get_gift_consume_reminder,
     get_live_gift_balance, get_live_gift_quantities, get_live_gift_review, get_live_gifts,
@@ -16,7 +16,7 @@ pub(crate) async fn dispatch(
     ctx: &BridgeContext,
     channel: &str,
     args: &[Value],
-    _caller: Option<&tauri::WebviewWindow>,
+    caller: Option<&tauri::WebviewWindow>,
 ) -> Result<Value, String> {
     match channel {
         "pocketGetLiveGifts" => {
@@ -45,6 +45,8 @@ pub(crate) async fn dispatch(
         }
         "pocketSendRoomGift" => {
             let order: RoomGiftOrder = arg(args, 0)?;
+            ctx.room_qchat
+                .assert_write_allowed(&order.channel_id, &caller_label(caller))?;
             send_room_gift(&ctx.pocket, order).await
         }
         "pocketCheckGiftConsumeReminder" => {

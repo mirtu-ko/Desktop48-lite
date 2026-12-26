@@ -4,9 +4,9 @@
  * 聊天室消息经网易云信到达，字段是「多层 JSON 套字符串」：
  * 类型标识在 attach/custom 承载的业务扩展里（messageType），发送者资料在扩展的 user 字段里，
  * 且不同消息类型的扩展结构不一致 —— 参考社区实现（yk1z/yaya_msg 的解析规则）用 TS 重写，
- * 逐字段兜底后归一成四类：弹幕 / 礼物 / 系统 / 榜单。
- * 榜单（LIVEUPDATE）不进气泡层，由调用方路由到独立的榜单面板；同报文携带的实时在线人数
- * 与累计礼物流水经 liveOnline / liveAllMoney 透传，供播放器在线人数与榜单面板消费。
+ * 逐字段兜底后归一成五类：弹幕 / 礼物 / 系统 / 榜单 / 连麦。
+ * 榜单（LIVEUPDATE）与连麦贡献值（MICROPHONE_CONNECTION_SCORE）不进气泡层，由调用方路由到榜单面板；
+ * LIVEUPDATE 同报文携带的实时在线人数与累计礼物流水经 liveOnline / liveAllMoney 透传，供播放器在线人数与榜单面板消费。
  *
  * 归一失败（无法识别类型且无文本）返回 null，调用方直接丢弃。
  * 下播（CLOSELIVE）与换流信号（INFORM_PULL_STREAM）同样不进气泡层，由宿主执行关播 / 重建。
@@ -21,7 +21,7 @@ export interface LiveAnnouncement {
 
 /** 归一后的聊天室消息 */
 export interface PocketChatMessage {
-  kind: 'barrage' | 'gift' | 'system' | 'rank'
+  kind: 'barrage' | 'gift' | 'system' | 'rank' | 'cohost'
   /** 展示文本：弹幕为消息内容，礼物为「赠送 N × 「礼物名」🎁」；昵称一律放 nick */
   text: string
   /** 发送者昵称；系统消息为空串 */
@@ -36,6 +36,8 @@ export interface PocketChatMessage {
   avatar?: string
   /** kind='rank' 时的互动榜单用户（按名次升序）；其余 kind 不携带 */
   rankUsers?: PocketRankUser[]
+  /** kind='cohost' 时的多成员连麦数据（按贡献值降序；空数组 = 清空）；其余 kind 不携带 */
+  cohostUsers?: PocketCohostUser[]
   /** LIVEUPDATE 实时在线人数（liveUpdateInfo.online）；非榜单消息不携带 */
   liveOnline?: number
   /** LIVEUPDATE 累计礼物流水（liveUpdateInfo.allMoney）；非榜单消息不携带 */
@@ -79,6 +81,22 @@ export interface PocketRankUser {
   money?: number
 }
 
+/** MICROPHONE_CONNECTION_SCORE 的多成员连麦数据（multiMicUserInfoList 单条） */
+export interface PocketCohostUser {
+  userId: string
+  userName: string
+  /** 头像 URL（相对/完整路径，Tools.sourceUrl 归一）；服务端未给时为空串 */
+  avatar: string
+  /** 连麦贡献值（score，缺失按 0） */
+  score: number
+  /** 官方锚点是否展示贡献值（scoreSwitch）；连麦榜统一展示全部成员分数，不据此隐藏 */
+  scoreSwitch?: number
+  /** 成员所在直播间 liveId */
+  liveId?: string
+  /** 连麦分组 ID（multiMicId） */
+  multiMicId?: string
+}
+
 const BARRAGE_PREFIX = 'BARRAGE_'
 /** 富文本进场 / 顶部通知横幅（如 BARRAGE_NOTIFY_2023）：text 为 HTML 片段，不能按普通弹幕原样上屏 */
 const BARRAGE_NOTIFY_PREFIX = 'BARRAGE_NOTIFY'
@@ -86,14 +104,13 @@ const GIFT_PREFIXES = ['PRESENT_', 'GIFT_']
 const ENTRY_TYPES = new Set(['EVENT_VIP_ENTER', 'EVENT_HAVEHEAD_ENTER', 'EVENT_NOHEAD_ENTER'])
 
 /**
- * 连麦/PK 消息类型（官方 z7/a 门禁集合 + 类型表，共 14 类）：由 cohost 模块消费，
- * 官方明确不进聊天列表。我们不做连麦 UI，除 INFORM_PULL_STREAM（换流信号，
- * 宿主拿它拉详情重建）外全部静默丢弃，避免兜底分支把它们刷成系统气泡
+ * 连麦/PK 其余消息类型（官方 z7/a 门禁集合 + 类型表）：官方明确不进聊天列表，
+ * 除 INFORM_PULL_STREAM（换流信号，宿主拿它拉详情重建）与已接管的
+ * MICROPHONE_CONNECTION_SCORE（连麦榜）外全部静默丢弃，避免兜底分支把它们刷成系统气泡
  */
 const COHOST_SILENT_TYPES = new Set([
   'MICROPHONE_CONNECTION_AGREE_V2',
   'MICROPHONE_CONNECTION_FINISH_V2',
-  'MICROPHONE_CONNECTION_SCORE',
   'MICROPHONE_CONNECTION_SETTLEMENT',
   'MULTI_MIC_PK_AGREE',
   'MULTI_MIC_PK_FINISH',
@@ -153,6 +170,43 @@ export function extractRankUsers(extension: Record<string, unknown>): PocketRank
     if (userName || userId)
       users.push({ userId, userName, avatar, level: level || undefined, money: money || undefined })
   }
+  return users
+}
+
+/**
+ * 解析多成员连麦贡献值：MICROPHONE_CONNECTION_SCORE.multiMicUserInfoList。
+ * 官方锚点用 scoreSwitch 控制是否展示单人分数；连麦榜按 score 降序展示全部成员，
+ * 等分保持服务端顺序。
+ */
+export function extractCohostUsers(extension: Record<string, unknown>): PocketCohostUser[] {
+  const list = Array.isArray(extension.multiMicUserInfoList) ? extension.multiMicUserInfoList : []
+  const users: PocketCohostUser[] = []
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object')
+      continue
+    const item = entry as Record<string, unknown>
+    const userId = strLoose(item.userId)
+    const userName = strLoose(item.nickname) || strLoose(item.nickName) || strLoose(item.userName)
+    if (!userId && !userName)
+      continue
+    const avatar = str(item.avatar) || str(item.userAvatar) || str(item.headerUrl)
+      || str(item.uImg) || str(item.userImg) || str(item.imgUrl)
+      || str(item.headImg) || str(item.avatarUrl)
+    const score = toFiniteCount(item.score) ?? 0
+    const scoreSwitch = toFiniteCount(item.scoreSwitch ?? item.score_switch)
+    const liveId = strLoose(item.liveId)
+    const multiMicId = strLoose(item.multiMicId ?? item.multi_mic_id)
+    users.push({
+      userId,
+      userName,
+      avatar,
+      score,
+      ...(scoreSwitch !== undefined ? { scoreSwitch } : {}),
+      ...(liveId ? { liveId } : {}),
+      ...(multiMicId ? { multiMicId } : {}),
+    })
+  }
+  users.sort((a, b) => b.score - a.score)
   return users
 }
 
@@ -347,6 +401,17 @@ function normalizePocketMessage(
   // 故只当「拉详情换 token」的触发器，报文里的 pullStream 字段不采信
   if (messageType === 'INFORM_PULL_STREAM')
     return { kind: 'system', text: '', nick: '', userId: '', liveRestream: true }
+
+  // 多成员连麦贡献值：不进气泡层，由宿主路由到互动榜（支持与 LIVEUPDATE 切换）
+  if (messageType === 'MICROPHONE_CONNECTION_SCORE') {
+    return {
+      kind: 'cohost',
+      text: '',
+      nick: '',
+      userId: '',
+      cohostUsers: extractCohostUsers(extension),
+    }
+  }
 
   // 连麦/PK 其余消息：官方交 cohost 模块、不进消息流，静默丢弃
   if (COHOST_SILENT_TYPES.has(messageType))

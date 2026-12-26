@@ -37,13 +37,19 @@ pub enum PocketRoomBatch {
     },
 }
 
+#[derive(Clone)]
+struct Subscriber {
+    label: String,
+    read_only: bool,
+}
+
 struct ChannelState {
     server_id: String,
     channel_id: String,
     /// 频道条目的世代号：退订后重新登记同 key 会得到新世代，旧在途 enter 据此识别幽灵订阅
     generation: u64,
-    /// 订阅该频道的窗口 label
-    subscribers: Vec<String>,
+    /// 订阅该频道的窗口（label + 是否只读预览）
+    subscribers: Vec<Subscriber>,
     /// 上次发送成功的时刻（毫秒），0 = 尚未发送
     last_sent_at: u64,
     /// 服务端下发的房间级冷却（毫秒），取自 room/info 的 cdTime
@@ -69,7 +75,8 @@ struct RoomSession {
     generation: u64,
     channels: HashMap<String, ChannelState>,
     batches: tokio::sync::broadcast::Sender<PocketRoomBatch>,
-    pumps: HashMap<String, (tokio::task::JoinHandle<()>, Deliver)>,
+    /// 窗口 label -> (推送泵, 投递闭包, 是否只读过滤实时消息)
+    pumps: HashMap<String, (tokio::task::JoinHandle<()>, Deliver, bool)>,
     relay: tokio::task::JoinHandle<()>,
     /// 在途建连计数（>0 时抑制 QChatEvent::Error 状态推送，与原版 `session.establishing` 同口径）
     establishing: Arc<AtomicUsize>,
@@ -80,12 +87,16 @@ struct RoomSession {
 }
 
 impl RoomSession {
-    fn attach<F>(&mut self, subscriber: &str, deliver: F)
+    fn attach<F>(&mut self, subscriber: &str, deliver: F, read_only: bool)
     where
         F: Fn(PocketRoomBatch) + Send + Sync + 'static,
     {
-        if self.pumps.contains_key(subscriber) {
-            return;
+        if let Some((pump, _, existing_read_only)) = self.pumps.get(subscriber) {
+            if *existing_read_only == read_only {
+                return;
+            }
+            pump.abort();
+            self.pumps.remove(subscriber);
         }
         let mut rx = self.batches.subscribe();
         let deliver: Deliver = Arc::new(deliver);
@@ -93,25 +104,32 @@ impl RoomSession {
         let pump = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
-                    Ok(batch) => pump_deliver(batch),
+                    Ok(batch) => {
+                        if read_only && matches!(&batch, PocketRoomBatch::Message { .. }) {
+                            continue;
+                        }
+                        pump_deliver(batch);
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
         });
-        self.pumps.insert(subscriber.to_string(), (pump, deliver));
+        self.pumps
+            .insert(subscriber.to_string(), (pump, deliver, read_only));
     }
 
     /// 丢弃会话前通知除 `except` 外的订阅窗口（直接调用各自的投递闭包，避免 abort 泵前丢消息）。
     fn notify_except(&self, except: Option<&str>, status: &'static str, message: &str) {
         let mut targets: Vec<&str> = Vec::new();
         for channel in self.channels.values() {
-            for label in &channel.subscribers {
-                if except == Some(label.as_str()) {
+            for subscriber in &channel.subscribers {
+                let label = subscriber.label.as_str();
+                if except == Some(label) {
                     continue;
                 }
-                if !targets.contains(&label.as_str()) {
-                    targets.push(label.as_str());
+                if !targets.contains(&label) {
+                    targets.push(label);
                 }
             }
         }
@@ -120,18 +138,20 @@ impl RoomSession {
             message: Some(message.to_string()),
         };
         for label in targets {
-            if let Some((_, deliver)) = self.pumps.get(label) {
+            if let Some((_, deliver, _)) = self.pumps.get(label) {
                 deliver(batch.clone());
             }
         }
     }
 
     fn detach_if_unused(&mut self, subscriber: &str) {
-        let still_used = self
-            .channels
-            .values()
-            .any(|channel| channel.subscribers.iter().any(|label| label == subscriber));
-        if !still_used && let Some((pump, _)) = self.pumps.remove(subscriber) {
+        let still_used = self.channels.values().any(|channel| {
+            channel
+                .subscribers
+                .iter()
+                .any(|item| item.label == subscriber)
+        });
+        if !still_used && let Some((pump, _, _)) = self.pumps.remove(subscriber) {
             pump.abort();
         }
     }
@@ -142,7 +162,7 @@ impl RoomSession {
         }
         self.client.destroy();
         self.relay.abort();
-        for (_, (pump, _)) in self.pumps {
+        for (_, (pump, _, _)) in self.pumps {
             pump.abort();
         }
     }
@@ -153,7 +173,7 @@ impl RoomSession {
             timer.abort();
         }
         self.client.destroy();
-        for (_, (pump, _)) in self.pumps {
+        for (_, (pump, _, _)) in self.pumps {
             pump.abort();
         }
     }
@@ -363,6 +383,7 @@ impl RoomQChatSessions {
         device_id: &str,
         force_reconnect: bool,
         prefer_visitor: bool,
+        read_only: bool,
         http: reqwest::Client,
         deliver: F,
     ) -> Result<EnterResult, String>
@@ -411,8 +432,17 @@ impl RoomQChatSessions {
                 let (channel_generation, subscribe_wait, initiator_tx) =
                     if let Some(channel) = session.channels.get_mut(&key) {
                         let channel_generation = channel.generation;
-                        if !channel.subscribers.iter().any(|label| label == subscriber) {
-                            channel.subscribers.push(subscriber.to_string());
+                        if let Some(existing) = channel
+                            .subscribers
+                            .iter_mut()
+                            .find(|item| item.label == subscriber)
+                        {
+                            existing.read_only = read_only;
+                        } else {
+                            channel.subscribers.push(Subscriber {
+                                label: subscriber.to_string(),
+                                read_only,
+                            });
                         }
                         let wait = channel.subscribing.as_ref().map(|tx| tx.subscribe());
                         (channel_generation, wait, None)
@@ -425,7 +455,10 @@ impl RoomQChatSessions {
                                 server_id: server_id.to_string(),
                                 channel_id: channel_id.to_string(),
                                 generation: channel_generation,
-                                subscribers: vec![subscriber.to_string()],
+                                subscribers: vec![Subscriber {
+                                    label: subscriber.to_string(),
+                                    read_only,
+                                }],
                                 last_sent_at: 0,
                                 cooldown_ms: 0,
                                 subscribing: Some(tx.clone()),
@@ -433,7 +466,7 @@ impl RoomQChatSessions {
                         );
                         (channel_generation, None, Some(tx))
                     };
-                session.attach(subscriber, deliver);
+                session.attach(subscriber, deliver, read_only);
                 let need_connect = !session.client.is_connected();
                 if need_connect {
                     session.establishing.fetch_add(1, Ordering::Relaxed);
@@ -457,13 +490,16 @@ impl RoomQChatSessions {
                         server_id: server_id.to_string(),
                         channel_id: channel_id.to_string(),
                         generation: fresh_channel_generation,
-                        subscribers: vec![subscriber.to_string()],
+                        subscribers: vec![Subscriber {
+                            label: subscriber.to_string(),
+                            read_only,
+                        }],
                         last_sent_at: 0,
                         cooldown_ms: 0,
                         subscribing: Some(tx.clone()),
                     },
                 );
-                session.attach(subscriber, deliver);
+                session.attach(subscriber, deliver, read_only);
                 session.establishing.fetch_add(1, Ordering::Relaxed);
                 let client = session.client.clone();
                 let session_generation = session.generation;
@@ -776,6 +812,51 @@ impl RoomQChatSessions {
         }
     }
 
+    /// 写操作保护：订阅该频道的调用窗口若处于只读预览，拒绝发言 / 删除 / 送礼。
+    pub fn assert_write_allowed(&self, channel_id: &str, subscriber: &str) -> Result<(), String> {
+        let channel_id = channel_id.trim();
+        if channel_id.is_empty() {
+            return Err("房间频道 ID 无效".to_string());
+        }
+        let guard = self.lock();
+        for session in guard.values() {
+            for channel in session
+                .channels
+                .values()
+                .filter(|channel| channel.channel_id == channel_id)
+            {
+                if channel
+                    .subscribers
+                    .iter()
+                    .any(|item| item.label == subscriber && item.read_only)
+                {
+                    return Err("只读预览不允许此操作".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 是否存在指定频道订阅；`read_only` 为 Some 时同时校验订阅模式。
+    pub fn has_subscription(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        subscriber: &str,
+        read_only: Option<bool>,
+    ) -> bool {
+        let key = key_of(server_id, channel_id);
+        let guard = self.lock();
+        guard.values().any(|session| {
+            session.channels.get(&key).is_some_and(|channel| {
+                channel.subscribers.iter().any(|item| {
+                    item.label == subscriber
+                        && read_only.map_or(true, |mode| item.read_only == mode)
+                })
+            })
+        })
+    }
+
     fn is_registered(
         &self,
         accid: &str,
@@ -788,7 +869,10 @@ impl RoomQChatSessions {
             session.generation == session_generation
                 && session.channels.get(key).is_some_and(|channel| {
                     channel.generation == channel_generation
-                        && channel.subscribers.iter().any(|label| label == subscriber)
+                        && channel
+                            .subscribers
+                            .iter()
+                            .any(|item| item.label == subscriber)
                 })
         })
     }
@@ -839,7 +923,7 @@ impl RoomQChatSessions {
             if let Some(channel) = session.channels.get_mut(key)
                 && channel.generation == channel_generation
             {
-                channel.subscribers.retain(|label| label != subscriber);
+                channel.subscribers.retain(|item| item.label != subscriber);
                 if channel.subscribers.is_empty() {
                     session.channels.remove(key);
                 }
@@ -874,7 +958,7 @@ impl RoomQChatSessions {
             let Some(channel) = session.channels.get_mut(&key) else {
                 return;
             };
-            channel.subscribers.retain(|label| label != subscriber);
+            channel.subscribers.retain(|item| item.label != subscriber);
             let channel_empty = channel.subscribers.is_empty();
             if channel_empty {
                 session.channels.remove(&key);
@@ -917,7 +1001,7 @@ impl RoomQChatSessions {
                 let mut empty_keys = Vec::new();
                 for (key, channel) in session.channels.iter_mut() {
                     let before = channel.subscribers.len();
-                    channel.subscribers.retain(|label| label != subscriber);
+                    channel.subscribers.retain(|item| item.label != subscriber);
                     if channel.subscribers.len() != before && channel.subscribers.is_empty() {
                         empty_keys.push((
                             key.clone(),
@@ -1069,6 +1153,7 @@ mod tests {
                 "dev",
                 false,
                 false,
+                false,
                 reqwest::Client::new(),
                 |_| {},
             )
@@ -1090,6 +1175,7 @@ mod tests {
                 Some(("a".to_string(), "t".to_string())),
                 "pocket48",
                 "dev",
+                false,
                 false,
                 false,
                 reqwest::Client::new(),

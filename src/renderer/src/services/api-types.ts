@@ -102,6 +102,10 @@ export interface LiveListItem {
   duration?: string
   /** 列表接口自带的人气快照（仅进行中直播有；回放列表无此字段） */
   onlineUserNum?: number
+  /** 是否正在连麦（接口可能给布尔 / 0|1 / 字符串，统一按真值判定） */
+  inMicrophoneConnection?: boolean | number | string
+  /** 是否正在连麦 PK */
+  inMicrophonePkConnection?: boolean | number | string
   [key: string]: unknown
 }
 

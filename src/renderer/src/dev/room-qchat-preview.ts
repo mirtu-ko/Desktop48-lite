@@ -1,11 +1,11 @@
 import type { PocketRoomQChatMessage } from '@preload/ipc-contract'
 import type { PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
-import { isDevSmallRoomQChatBypassEnabled } from '@renderer/utils/dev-flags'
+import { isDevSmallRoomQChatPreviewEnabled } from '@renderer/utils/dev-flags'
 import { normalizePocketRoomQChatMessage } from '@renderer/utils/pocket-room-message'
 import type { ComputedRef } from 'vue'
-import { computed, watch } from 'vue'
+import { computed } from 'vue'
 
-export interface RoomQChatBypassChannel {
+export interface RoomQChatPreviewChannel {
   serverId: string
   channelId: string
   closed?: boolean
@@ -17,55 +17,39 @@ export interface RoomQChatHistoryPageViews {
 }
 
 export interface RoomQChatHistoryFetchParams {
-  mode: 'replace' | 'prepend' | 'append'
+  mode: 'replace' | 'prepend'
   cursor: number
   scope: 'member' | 'all'
 }
 
-export interface RoomQChatBypassOptions<Channel extends RoomQChatBypassChannel> {
+export interface RoomQChatPreviewOptions<Channel extends RoomQChatPreviewChannel> {
   getSelectedUserId: () => number | null
-  getViewMode: () => 'room' | 'small'
   getSmallChannel: () => Channel | null
   getMessages: () => PocketRoomMessageView[]
   isOwnMessage: (message: PocketRoomMessageView) => boolean
-  clearChat: () => void
-  resetSmallGate: () => void
-  ensureSmallQuestion: () => Promise<void>
-  openChannel: (userId: number, channel: Channel) => Promise<void>
-  isSmallLocked: () => boolean
 }
 
 /**
- * 开发调试：小房间 QChat 24/16 历史直读（绕过暗号/贡献门禁）。
- * 仅 `isDevSmallRoomQChatBypassEnabled()` 为真时生效；生产构建开关恒为 false。
+ * 开发调试：小房间门禁未通过时用 QChat 24/16 历史做只读预览。
+ * 不解除门禁、不接收实时推送、不参与发言/删除/送礼；仅 DEV 且开关开启时生效。
  */
-export interface RoomQChatBypass {
+export interface RoomQChatPreview {
   enabled: ComputedRef<boolean>
-  isBypassChannel: (channel: { serverId: string, channelId: string }) => boolean
+  isPreviewChannel: (channel: { serverId: string, channelId: string }) => boolean
   fetchPage: (
     channel: { serverId: string, channelId: string },
     params: RoomQChatHistoryFetchParams,
   ) => Promise<RoomQChatHistoryPageViews>
 }
 
-export function createRoomQChatBypass<Channel extends RoomQChatBypassChannel>(
-  options: RoomQChatBypassOptions<Channel>,
-): RoomQChatBypass {
-  const enabled = computed(() => isDevSmallRoomQChatBypassEnabled())
-  let toggleVersion = 0
+export function createRoomQChatPreview<Channel extends RoomQChatPreviewChannel>(
+  options: RoomQChatPreviewOptions<Channel>,
+): RoomQChatPreview {
+  const enabled = computed(() => isDevSmallRoomQChatPreviewEnabled())
 
-  function isBypassChannel(channel: { serverId: string, channelId: string }): boolean {
+  function isPreviewChannel(channel: { serverId: string, channelId: string }): boolean {
     const small = options.getSmallChannel()
     return enabled.value && !!small && small.channelId === channel.channelId
-  }
-
-  function latestHeldMsgTime(): number {
-    let newest = 0
-    for (const message of options.getMessages()) {
-      if (message.msgTime > newest)
-        newest = message.msgTime
-    }
-    return newest
   }
 
   function earliestHeldMsgTime(): number {
@@ -95,18 +79,6 @@ export function createRoomQChatBypass<Channel extends RoomQChatBypassChannel>(
       !memberOnly || view.userId === ownerId || options.isOwnMessage(view)
     const decode = (messages: PocketRoomQChatMessage[]) =>
       decodeMessages(messages).filter(keepMessage)
-
-    if (params.mode === 'append') {
-      const newest = latestHeldMsgTime()
-      const page = await window.mainAPI.devPocketRoomQChatHistory({
-        serverId: channel.serverId,
-        channelId: channel.channelId,
-        beginTime: newest > 1000 ? newest - 1000 : 0,
-        endTime: 0,
-        limit: 100,
-      })
-      return { views: decode(page.messages), nextTime: 0 }
-    }
 
     const maxPages = memberOnly ? 4 : 1
     const targetMemberMsgs = 12
@@ -143,35 +115,5 @@ export function createRoomQChatBypass<Channel extends RoomQChatBypassChannel>(
     return { views: collected, nextTime }
   }
 
-  watch(enabled, async (on) => {
-    const version = ++toggleVersion
-    options.resetSmallGate()
-    const userId = options.getSelectedUserId()
-    const channel = options.getSmallChannel()
-    if (userId === null || !channel || channel.closed)
-      return
-    if (options.getViewMode() !== 'small') {
-      if (!on)
-        void options.ensureSmallQuestion()
-      return
-    }
-    options.clearChat()
-    if (on) {
-      await options.openChannel(userId, channel)
-      return
-    }
-    await options.ensureSmallQuestion()
-    if (toggleVersion !== version)
-      return
-    const currentChannel = options.getSmallChannel()
-    if (
-      options.getViewMode() === 'small'
-      && options.getSelectedUserId() === userId
-      && currentChannel?.channelId === channel.channelId
-      && !options.isSmallLocked()
-    )
-      await options.openChannel(userId, channel)
-  }, { flush: 'sync' })
-
-  return { enabled, isBypassChannel, fetchPage }
+  return { enabled, isPreviewChannel, fetchPage }
 }

@@ -90,6 +90,7 @@ const {
   channelMetaLoading,
   smallRequiresAnswer,
   smallLocked,
+  smallPreviewMode,
   smallQuestion,
   smallQuestionLoading,
   smallGateNotice,
@@ -317,8 +318,10 @@ const dateTarget = computed(() => {
 
 /** 小房间上锁时收起弹层：门禁未通过不该留着房间历史 */
 watch(smallLocked, (locked) => {
-  if (locked)
+  if (locked) {
     dateOpen.value = false
+    essenceOpen.value = false
+  }
 })
 
 /** 顶部精华条展示的那条：最新一条精华（列表已按 msgTime 倒序） */
@@ -731,6 +734,12 @@ const smallGateHint = computed(() => {
 const smallAnswer = ref('')
 const smallSubmitting = ref(false)
 const smallAnswerError = ref('')
+/** 只读预览开启且门禁未通过时，消息区仍展示历史，但工具行仅展示范围页签 */
+const showRoomMessages = computed(() => !smallLocked.value || smallPreviewMode.value)
+/** 小房间加载/提交期间禁切消息范围：避免与门禁/预览初始化竞态 */
+const scopeSwitchDisabled = computed(() =>
+  viewMode.value === 'small' && (smallSubmitting.value || chatStatus.value === 'loading'),
+)
 
 /** 输入即清错误：改一个字的成本应当低于重读一次报错 */
 function onSmallAnswerInput() {
@@ -758,12 +767,17 @@ async function submitSmallAnswer() {
   smallAnswer.value = ''
 }
 
-// 换成员 / 换视图即复位输入层：上一位成员的报错不该留到下一位身上
-watch([selectedUserId, viewMode], () => {
-  pauseAllVideos()
-  smallAnswer.value = ''
-  smallAnswerError.value = ''
-})
+// 换成员 / 换视图 / 换小房间频道或题面 / 换账号即复位输入层，避免旧报错留到下一位身上
+watch(
+  [selectedUserId, viewMode, () => smallChannel.value?.channelId, () => smallQuestion.value?.questionId, () => pocketAccountKey(pocketAuthState.value)],
+  () => {
+    pauseAllVideos()
+    smallAnswer.value = ''
+    smallAnswerError.value = ''
+    smallSubmitting.value = false
+  },
+  { flush: 'sync' },
+)
 
 /** 在直播的房间数：列表头部一句话说明 */
 const liveCount = ref(0)
@@ -2812,11 +2826,11 @@ onMounted(() => {
             <section class="main-chat">
               <!-- 消息范围（只看房主 / 全部消息）：聊天区右上角。
                    与头部的频道页签分两层——频道是导航、范围是次级筛选，故用中性配色 -->
-              <div v-if="!smallLocked" class="chat-tools">
+              <div v-if="showRoomMessages" class="chat-tools">
                 <!-- 精华消息：房间顶部置顶条，展示最新一条精华；点击打开完整列表。
                      房间没有精华时整条不渲染，不占位、不留空壳 -->
                 <button
-                  v-if="newestEssence"
+                  v-if="!smallLocked && newestEssence"
                   type="button"
                   class="essence-bar"
                   :title="essenceBarTitle"
@@ -2831,6 +2845,7 @@ onMounted(() => {
                   <span v-if="essenceMessages.length > 1" class="essence-bar-count">{{ essenceMessages.length }}</span>
                 </button>
                 <button
+                  v-if="!smallLocked"
                   type="button"
                   class="date-jump-btn"
                   aria-label="按日期查看历史消息"
@@ -2885,6 +2900,7 @@ onMounted(() => {
                     class="scope-tab"
                     :class="{ 'is-active': messageScope === 'member' }"
                     :aria-selected="messageScope === 'member'"
+                    :disabled="scopeSwitchDisabled"
                     title="只看房主：仅显示房主 / 成员发言，不含粉丝留言；切换后重新拉取"
                     @click="messageScope = 'member'"
                   >
@@ -2896,6 +2912,7 @@ onMounted(() => {
                     class="scope-tab"
                     :class="{ 'is-active': messageScope === 'all' }"
                     :aria-selected="messageScope === 'all'"
+                    :disabled="scopeSwitchDisabled"
                     title="全部消息：包含粉丝发言、回复与其他成员串门；切换后重新拉取"
                     @click="messageScope = 'all'"
                   >
@@ -2905,7 +2922,7 @@ onMounted(() => {
               </div>
 
               <div
-                v-if="messages.length && !smallLocked"
+                v-if="messages.length && showRoomMessages"
                 ref="listRef"
                 class="msg-scroll detail-scroll"
                 :style="{ '--arrive-flash': `${ARRIVE_FLASH_MS}ms`, '--collapse-lines': COLLAPSE_LINES }"
@@ -2965,21 +2982,55 @@ onMounted(() => {
                 </div>
               </div>
 
-              <!-- 小房间暗号锁定层：不展示消息内容，仅在暗号校验通过后进房 -->
-              <!-- 小房间门禁层：不展示消息内容。两种形态——
-                   暗号门禁给输入框（本地可作答）；赠送鸡腿一类的门槛只说明原因，本地无从解锁，
-                   给输入框只会把人引到「输错了无数遍」的死路 -->
-              <div v-else-if="smallLocked" class="small-lock">
+              <div v-else-if="showRoomMessages && chatStatus === 'error'" class="msg-empty">
+                <el-icon :size="30">
+                  <ChatDotRound />
+                </el-icon>
+                <p>
+                  {{ smallPreviewMode ? '只读预览加载失败，可稍后重试或通过下方入房验证恢复' : (chatStatusText || '房间消息加载失败') }}
+                </p>
+                <p v-if="!smallPreviewMode" class="msg-empty-hint">
+                  点击左侧房间可重试
+                </p>
+              </div>
+
+              <div v-else-if="showRoomMessages" class="msg-empty">
+                <el-icon :size="30">
+                  <ChatDotRound />
+                </el-icon>
+                <template v-if="chatStatus === 'loading'">
+                  <p>{{ smallPreviewMode ? '正在加载历史消息…' : LOADING_TEXT }}</p>
+                </template>
+                <template v-else-if="roomClosed">
+                  <p>该房间已关闭</p>
+                  <p class="msg-empty-hint">
+                    房间关闭后不再有新消息
+                  </p>
+                </template>
+                <template v-else>
+                  <p>{{ smallPreviewMode ? '暂无可预览的历史消息' : '暂无消息' }}</p>
+                  <p class="msg-empty-hint">
+                    {{ smallPreviewMode ? '通过下方入房验证后，可继续接收实时消息并参与发言' : '成员在房间里发送的文字、图片、语音与回复会显示在这里' }}
+                  </p>
+                </template>
+              </div>
+
+              <!-- 小房间门禁层：门禁未通过时展示；只读预览时压缩为底部的一条入房验证栏 -->
+              <div
+                v-if="smallLocked"
+                class="small-lock"
+                :class="{ 'is-compact': smallPreviewMode }"
+              >
                 <div class="small-lock-card">
-                  <span class="small-lock-badge">
+                  <span v-if="!smallPreviewMode" class="small-lock-badge">
                     <el-icon :size="18">
                       <Lock />
                     </el-icon>
                   </span>
                   <p class="small-lock-title">
-                    「{{ smallChannelName || '小房间' }}」{{ smallGateNotice ? '需要权限' : '需要暗号' }}
+                    「{{ smallChannelName || '小房间' }}」{{ smallGateNotice ? (smallPreviewMode ? '入房权限' : '需要权限') : (smallPreviewMode ? '入房暗号' : '需要暗号') }}
                   </p>
-                  <div v-if="smallRoomPreview" class="small-lock-preview">
+                  <div v-if="!smallPreviewMode && smallRoomPreview" class="small-lock-preview">
                     <span class="small-lock-preview-head">
                       <span class="small-lock-preview-tag">最新消息</span>
                       <span v-if="smallRoomPreview.starName" class="small-lock-preview-nick">{{ smallRoomPreview.starName }}</span>
@@ -3030,37 +3081,6 @@ onMounted(() => {
                     </p>
                   </template>
                 </div>
-              </div>
-
-              <div v-else-if="chatStatus === 'error'" class="msg-empty">
-                <el-icon :size="30">
-                  <ChatDotRound />
-                </el-icon>
-                <p>{{ chatStatusText || '房间消息加载失败' }}</p>
-                <p class="msg-empty-hint">
-                  点击左侧房间可重试
-                </p>
-              </div>
-
-              <div v-else class="msg-empty">
-                <el-icon :size="30">
-                  <ChatDotRound />
-                </el-icon>
-                <template v-if="chatStatus === 'loading'">
-                  <p>{{ LOADING_TEXT }}</p>
-                </template>
-                <template v-else-if="roomClosed">
-                  <p>该房间已关闭</p>
-                  <p class="msg-empty-hint">
-                    房间关闭后不再有新消息
-                  </p>
-                </template>
-                <template v-else>
-                  <p>暂无消息</p>
-                  <p class="msg-empty-hint">
-                    成员在房间里发送的文字、图片、语音与回复会显示在这里
-                  </p>
-                </template>
               </div>
 
               <!-- 发言输入条：房间就绪后常驻消息区底部。进房即订阅，未就绪时占位文案即状态 -->
@@ -3683,6 +3703,11 @@ onMounted(() => {
     background: var(--el-bg-color);
     box-shadow: 0 1px 3px rgb(0 0 0 / 10%);
   }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
 }
 
 /* 按日期查看入口：与消息范围同一行的次级控件，用浅底与范围页签区分 */
@@ -4083,6 +4108,49 @@ onMounted(() => {
   line-height: 1.5;
   color: var(--el-color-danger);
   overflow-wrap: anywhere;
+}
+
+/* 只读预览态：门禁层收成消息区下方的一条验证栏，保留题面 / 输入框 */
+.small-lock.is-compact {
+  flex: none;
+  align-items: stretch;
+  padding: 8px 12px;
+  border-top: 1px solid var(--el-border-color-lighter);
+  background: var(--el-bg-color);
+}
+
+.small-lock.is-compact .small-lock-card {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  box-shadow: none;
+  text-align: left;
+}
+
+.small-lock.is-compact .small-lock-title {
+  flex: none;
+  font-size: 12px;
+}
+
+.small-lock.is-compact .small-lock-question,
+.small-lock.is-compact .small-lock-hint {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: 12px;
+}
+
+.small-lock.is-compact .small-lock-form {
+  flex: 1 1 240px;
+  width: auto;
+  min-width: 200px;
+}
+
+.small-lock.is-compact .small-lock-error {
+  flex: 1 1 100%;
 }
 
 .rooms-aside {

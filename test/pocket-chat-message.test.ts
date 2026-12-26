@@ -455,3 +455,32 @@ describe('pocket-chat-message.isSelfEcho', () => {
     expect(isSelfEcho({ uuid: 'other-9', userId: '', text: '666' }, noId)).toBe(false)
   })
 })
+
+describe('pocket-chat-message 连麦贡献榜', () => {
+  it('MICROPHONE_CONNECTION_SCORE 归一为 cohost 并按贡献值降序', () => {
+    const msg = {
+      type: 'custom',
+      custom: JSON.stringify({
+        messageType: 'MICROPHONE_CONNECTION_SCORE',
+        multiMicUserInfoList: [
+          { userId: '2', nickName: '乙', avatar: 'a2', score: '50' },
+          { userId: '1', nickname: '甲', headerUrl: 'a1', score: 120, scoreSwitch: 1 },
+          { userId: '3', userName: '丙', score: 120, multiMicId: 'mic-3' },
+          { userId: '', nickName: '' },
+        ],
+      }),
+    }
+    const result: PocketChatMessage | null = normalizePocketChatMessage(msg)
+    expect(result?.kind).toBe('cohost')
+    expect(result?.cohostUsers).toEqual([
+      { userId: '1', userName: '甲', avatar: 'a1', score: 120, scoreSwitch: 1 },
+      { userId: '3', userName: '丙', avatar: '', score: 120, multiMicId: 'mic-3' },
+      { userId: '2', userName: '乙', avatar: 'a2', score: 50 },
+    ])
+  })
+
+  it('空列表也返回 cohost，便于清空未上榜用户', () => {
+    const msg = { type: 'custom', custom: JSON.stringify({ messageType: 'MICROPHONE_CONNECTION_SCORE', multiMicUserInfoList: [] }) }
+    expect(normalizePocketChatMessage(msg)).toMatchObject({ kind: 'cohost', text: '', nick: '', userId: '', cohostUsers: [] })
+  })
+})
