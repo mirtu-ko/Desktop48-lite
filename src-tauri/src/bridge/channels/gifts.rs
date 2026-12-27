@@ -37,7 +37,7 @@ pub(crate) async fn dispatch(
         }
         "pocketGetRoomGifts" => {
             let channel_id: String = arg(args, 0)?;
-            to_value(&get_room_gifts(&ctx.pocket, &channel_id).await?)
+            to_value(&get_room_gifts(&ctx.room_cache, &ctx.pocket, &channel_id).await?)
         }
         "pocketGetRoomGiftQuantities" => {
             let gift_id: String = arg(args, 0)?;
@@ -47,7 +47,7 @@ pub(crate) async fn dispatch(
             let order: RoomGiftOrder = arg(args, 0)?;
             ctx.room_qchat
                 .assert_write_allowed(&order.channel_id, &caller_label(caller))?;
-            send_room_gift(&ctx.pocket, order).await
+            send_room_gift(&ctx.room_cache, &ctx.pocket, order).await
         }
         "pocketCheckGiftConsumeReminder" => {
             let account: String = arg(args, 0)?;

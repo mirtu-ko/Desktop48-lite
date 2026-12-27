@@ -17,6 +17,8 @@ const props = withDefaults(defineProps<{
   channel: { serverId: string, channelId: string } | null
   scope: 'member' | 'all'
   roomName: string
+  /** 房主 userId：串门成员的消息 isMember 也可能为真，按发送者与房主身份区分「房主」标 */
+  ownerUserId?: number | null
   /** 本房间可查起点（yyyy-MM-dd）：入团日与归档起点取较晚者 */
   archiveStart?: string
   /** 频道不可用的原因：关闭房间没解析到历史频道时由页面给出 */
@@ -24,6 +26,7 @@ const props = withDefaults(defineProps<{
 }>(), {
   archiveStart: ROOM_ARCHIVE_START,
   emptyReason: '',
+  ownerUserId: null,
 })
 
 const emit = defineEmits<{
@@ -63,7 +66,10 @@ const fallbackDate = computed(() => {
   const nearest = messages.value[messages.value.length - 1]
   return nearest ? dayjs(nearest.msgTime).format('YYYY-MM-DD') : ''
 })
-const imageUrls = computed(() => messages.value.filter(item => item.imageUrl).map(item => item.imageUrl))
+const imageItems = computed(() => messages.value.filter(item => item.imageUrl))
+const imageUrls = computed(() => imageItems.value.map(item => item.imageUrl))
+/** 按消息 id 索引：同一 URL 在列表中重复出现时，点后一条不能跳回第一张 */
+const imageIndexById = computed(() => new Map(imageItems.value.map((item, index) => [item.id, index])))
 
 /** 与 imageUrls 严格同序：预览左右切换后按 activeIndex 取当前这张的命名元数据 */
 const imageMetas = computed(() =>
@@ -326,7 +332,7 @@ watch(
             <div class="date-body">
               <div class="date-meta">
                 <span class="date-nick" :class="{ 'is-member': item.isMember }">{{ item.nick }}</span>
-                <span v-if="item.isMember" class="date-owner">房主</span>
+            <span v-if="item.isMember && (ownerUserId == null || item.userId === String(ownerUserId))" class="date-owner">房主</span>
                 <span class="date-time">{{ fullTime(item.msgTime) }}</span>
               </div>
               <p v-if="item.quote" class="date-quote">
@@ -344,7 +350,7 @@ watch(
                 :image-width="item.imageWidth"
                 :image-height="item.imageHeight"
                 :preview-list="imageUrls"
-                :initial-index="imageUrls.indexOf(item.imageUrl)"
+              :initial-index="imageIndexById.get(item.id) ?? 0"
                 :name-metas="imageMetas"
                 :max-width="260"
                 :max-height="220"

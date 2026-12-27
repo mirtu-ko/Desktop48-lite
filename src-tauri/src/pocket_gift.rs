@@ -22,13 +22,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::pocket::{Envelope, PocketAccount, account_key};
+use crate::room::{RoomCache, RoomChannelState, inspect_room_channel};
 
 const LIVE_GIFT_LIST_URL: &str = "https://pocketapi.48.cn/gift/api/v1/gift/list";
 const LIVE_GIFT_STATE_URL: &str = "https://pocketapi.48.cn/gift/api/v1/gift/get_receive_gift_state";
 const LIVE_GIFT_QUANTITY_URL: &str = "https://pocketapi.48.cn/gift/api/v1/gift/quantity_select";
 const LIVE_GIFT_SEND_URL: &str = "https://pocketapi.48.cn/gift/api/v1/gift/send";
 const LIVE_ONE_URL: &str = "https://pocketapi.48.cn/live/api/v1/live/getLiveOne";
-const ROOM_INFO_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/team/room/info";
 const TOKEN_CHECK_URL: &str = "https://pocketapi.48.cn/user/api/v1/user/info/reload";
 const USER_MONEY_URL: &str = "https://pocketapi.48.cn/user/api/v1/user/money";
 const CONSUMPTION_CONFIG_URL: &str = "https://pocketapi.48.cn/user/api/v1/consumption/config";
@@ -827,6 +827,7 @@ struct RoomGiftContext {
 }
 
 async fn load_room_context(
+    cache: &RoomCache,
     pocket: &PocketAccount,
     token: &str,
     channel_id: &str,
@@ -835,36 +836,45 @@ async fn load_room_context(
     if requested.is_empty() {
         return Err("房间频道 ID 无效".to_string());
     }
-    let content = read_content(
-        pocket,
-        token,
-        ROOM_INFO_URL,
-        &json!({ "channelId": requested }),
-        "房间信息加载失败",
-    )
-    .await?;
-    let content = row(Some(&content));
-    let channel_info = row(content.get("channelInfo"));
-    let user_function = row(content.get("userFunction"));
-    let echoed = match channel_info.get("channelId") {
-        Some(Value::Null) | None => requested.clone(),
-        Some(Value::String(s)) if s.is_empty() => requested.clone(),
-        Some(value) => safe_positive_id(Some(value)),
+    require_session(pocket, token)?;
+    // 与房间页 / 直播禁言 / QChat 复核共用统一 room/info 出口：
+    // force=true 每次直读，且只有当前缓存回包才会通知未读门禁真相源。
+    let state = match inspect_room_channel(cache, pocket, &requested, true).await {
+        Ok(state) => state,
+        Err(err) if err.contains("登录已过期") => return Err(auth_expired(pocket)),
+        Err(err) => return Err(err),
     };
+    require_session(pocket, token)?;
+    let permission = match state {
+        RoomChannelState::Ok { permission, .. } => permission,
+        RoomChannelState::Gated { gate, .. } => {
+            return Err(if gate.message.trim().is_empty() {
+                "礼物信息加载失败".to_string()
+            } else {
+                gate.message
+            });
+        }
+        RoomChannelState::Missing { message } => {
+            return Err(if message.trim().is_empty() {
+                "礼物信息加载失败".to_string()
+            } else {
+                message
+            });
+        }
+    };
+    let field = |key: &str| permission.get(key);
+    let echoed = safe_positive_id(field("channelId"));
     if echoed.is_empty() || echoed != requested {
         return Err("房间已变化，请重新打开礼物面板".to_string());
     }
-    let server_id = safe_positive_id(channel_info.get("serverId"));
-    let owner_id = safe_positive_id(channel_info.get("ownerId"));
-    let owner_name = text(channel_info.get("ownerName"));
+    let server_id = safe_positive_id(field("serverId"));
+    let owner_id = safe_positive_id(field("ownerId"));
+    let owner_name = text(field("ownerName"));
     if server_id.is_empty() || owner_id.is_empty() || owner_name.is_empty() {
         return Err("无法确认房主或房间信息，请稍后重试".to_string());
     }
-    let send_gift = user_function.get("sendGift") == Some(&Value::Bool(true));
-    let has_msg_board = channel_info
-        .get("hasMsgBoard")
-        .and_then(Value::as_f64)
-        .map(|n| n > 0.0);
+    let send_gift = field("sendGift") == Some(&Value::Bool(true));
+    let has_msg_board = field("hasMsgBoard").and_then(Value::as_bool);
     Ok(RoomGiftContext {
         channel_id: requested,
         server_id,
@@ -886,11 +896,12 @@ fn assert_room_gift_allowed(context: &RoomGiftContext) -> Result<(), String> {
 }
 
 async fn load_room_catalog(
+    cache: &RoomCache,
     pocket: &PocketAccount,
     token: &str,
     channel_id: &str,
 ) -> Result<(RoomGiftCatalog, RoomGiftContext), String> {
-    let context_future = load_room_context(pocket, token, channel_id);
+    let context_future = load_room_context(cache, pocket, token, channel_id);
     let profile_future = load_gift_profile(pocket, token);
     let (context_result, profile_result) = tokio::join!(context_future, profile_future);
     let context = context_result?;
@@ -920,11 +931,14 @@ async fn load_room_catalog(
 
 /// 房间礼物目录（不回传 serverId / ownerId 等路由字段）。
 pub async fn get_room_gifts(
+    cache: &RoomCache,
     pocket: &PocketAccount,
     channel_id: &str,
 ) -> Result<RoomGiftCatalog, String> {
     let token = pocket.token().unwrap_or_default();
-    Ok(load_room_catalog(pocket, &token, channel_id).await?.0)
+    Ok(load_room_catalog(cache, pocket, &token, channel_id)
+        .await?
+        .0)
 }
 
 fn normalize_gift_id(gift_id: &str) -> Result<String, String> {
@@ -1723,11 +1737,12 @@ pub fn send_live_gift<'a>(
 }
 
 async fn prepare_room_gift(
+    cache: &RoomCache,
     pocket: &PocketAccount,
     token: &str,
     order: &RoomGiftOrder,
 ) -> Result<(GiftPendingReview, Value), String> {
-    let (catalog, context) = load_room_catalog(pocket, token, &order.channel_id).await?;
+    let (catalog, context) = load_room_catalog(cache, pocket, token, &order.channel_id).await?;
     let limits = GiftQuantities {
         choices: ROOM_GIFT_QUANTITIES.to_vec(),
         custom: true,
@@ -1790,6 +1805,7 @@ async fn prepare_room_gift(
 }
 
 pub fn send_room_gift<'a>(
+    cache: &'a RoomCache,
     pocket: &'a PocketAccount,
     order: RoomGiftOrder,
 ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
@@ -1797,7 +1813,7 @@ pub fn send_room_gift<'a>(
     let begun = begin_gift_send(pocket, &order.account, &key);
     Box::pin(async move {
         let (token, owner, guard) = begun?;
-        let (review, body) = prepare_room_gift(pocket, &token, &order).await?;
+        let (review, body) = prepare_room_gift(cache, pocket, &token, &order).await?;
         finish_gift_send(pocket, &owner, &token, &key, review, body, guard).await
     })
 }

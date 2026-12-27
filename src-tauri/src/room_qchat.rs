@@ -22,6 +22,8 @@ use crate::nim_qchat::{
     is_fatal_auth_error,
 };
 use crate::nim_session::SessionError;
+use crate::pocket::PocketAccount;
+use crate::room::{RoomCache, RoomChannelState, RoomGateKind, inspect_room_channel};
 
 /// 房间批次（与 `ipc-contract.d.ts` 的 `PocketRoomBatch` 同形）。
 #[derive(Serialize, Clone, Debug)]
@@ -35,6 +37,24 @@ pub enum PocketRoomBatch {
     Message {
         message: Box<QChatRawMessage>,
     },
+    /// 主进程无法确认当前推送权限（网络 / 未知业务异常）：只让普通订阅窗口先复核权限再 HTTP 补拉，
+    /// 不携带任何消息内容。
+    #[serde(rename = "sync-needed")]
+    SyncNeeded {
+        #[serde(rename = "serverId")]
+        server_id: String,
+        #[serde(rename = "channelId")]
+        channel_id: String,
+    },
+}
+
+/// 调用窗口在一次复核后必须仍然持有的订阅身份：会话 / 频道条目世代 + 当前连接 + 订阅模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubscriptionToken {
+    session_generation: u64,
+    channel_generation: u64,
+    connection: u64,
+    read_only: bool,
 }
 
 #[derive(Clone)]
@@ -59,6 +79,8 @@ struct ChannelState {
 }
 
 type Deliver = Arc<dyn Fn(PocketRoomBatch) + Send + Sync>;
+type AuthExpiredHandler = Arc<dyn Fn() + Send + Sync>;
+type ConnectErrorCallback = Arc<dyn Fn(&SessionError) + Send + Sync>;
 
 /// 在途建连计数守卫：Drop 时递减。多个并发 enter 共享计数，先失败的那一路不会把
 /// 其他仍在建连的尝试抑制位清掉（原布尔标志会被某一路无条件置 false）。
@@ -184,7 +206,15 @@ pub struct RoomQChatSessions {
     sessions: Arc<Mutex<HashMap<String, RoomSession>>>,
     next_generation: AtomicU64,
     /// 致命鉴权错误时回调桥层（通常为 `pocket.expire()`），与原版 onFatalAuthError → expireStoredAuth 对齐
-    auth_expired: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    auth_expired: Arc<Mutex<Option<AuthExpiredHandler>>>,
+    /// 写前 / 推送前权限复核用的只读依赖（集成测试不注入时跳过复核）。
+    room_access: Arc<Mutex<Option<RoomAccess>>>,
+}
+
+#[derive(Clone)]
+struct RoomAccess {
+    cache: Arc<RoomCache>,
+    pocket: Arc<PocketAccount>,
 }
 
 /// 进房结果（与 `PocketRoomQChatEnterResult` 同形）。
@@ -200,6 +230,139 @@ fn key_of(server_id: &str, channel_id: &str) -> String {
     format!("{server_id}:{channel_id}")
 }
 
+fn sessions_lock(
+    sessions: &Arc<Mutex<HashMap<String, RoomSession>>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, RoomSession>> {
+    sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 实时推送投递前的连接 / 订阅 / 权限三重校验（对应上游 `pushMessage`）。
+async fn deliver_pushed_message(
+    sessions: &Arc<Mutex<HashMap<String, RoomSession>>>,
+    access_slot: &Arc<Mutex<Option<RoomAccess>>>,
+    client: &Arc<NimQChatClient>,
+    accid: &str,
+    session_generation: u64,
+    message: QChatRawMessage,
+) {
+    let key = key_of(&message.server_id, &message.channel_id);
+    let (targets, connection, channel_generation) = {
+        let guard = sessions_lock(sessions);
+        let Some(session) = guard
+            .get(accid)
+            .filter(|session| session.generation == session_generation)
+        else {
+            return;
+        };
+        if !Arc::ptr_eq(&session.client, client) {
+            return;
+        }
+        let Some(channel) = session.channels.get(&key) else {
+            return;
+        };
+        if channel.subscribing.is_some() {
+            return;
+        }
+        let Some(connection) = client.confirmed_connection(&message.server_id, &message.channel_id)
+        else {
+            return;
+        };
+        let targets: Vec<String> = channel
+            .subscribers
+            .iter()
+            .filter(|subscriber| !subscriber.read_only)
+            .map(|subscriber| subscriber.label.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        (targets, connection, channel.generation)
+    };
+
+    let access = access_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let mut forward = true;
+    if let Some(access) = access {
+        match inspect_room_channel(&access.cache, &access.pocket, &message.channel_id, false).await
+        {
+            Ok(RoomChannelState::Ok { permission, .. }) => {
+                // room/info 必须确实属于这条消息的频道 / server，避免串台回包放行旧订阅内容。
+                let echoed_channel = permission
+                    .get("channelId")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default();
+                let echoed_server = permission
+                    .get("serverId")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default();
+                if echoed_channel != message.channel_id
+                    || (!echoed_server.is_empty() && echoed_server != message.server_id)
+                {
+                    return;
+                }
+            }
+            Ok(RoomChannelState::Gated { gate, .. }) => {
+                // 明确门禁拒绝（暗号 / 鸡腿 / 贡献等）直接丢弃；unknown 只让前端补拉复核。
+                if gate.kind != RoomGateKind::Unknown {
+                    return;
+                }
+                forward = false;
+            }
+            Ok(RoomChannelState::Missing { .. }) => return,
+            Err(_) => {
+                // 网络异常 / 凭证问题：不携带消息内容，由普通订阅窗口先复核权限再补拉。
+                forward = false;
+            }
+        }
+    }
+
+    let guard = sessions_lock(sessions);
+    let Some(session) = guard
+        .get(accid)
+        .filter(|session| session.generation == session_generation)
+    else {
+        return;
+    };
+    if !Arc::ptr_eq(&session.client, client)
+        || client.confirmed_connection(&message.server_id, &message.channel_id) != Some(connection)
+    {
+        return;
+    }
+    let Some(channel) = session.channels.get(&key) else {
+        return;
+    };
+    if channel.generation != channel_generation || channel.subscribing.is_some() {
+        return;
+    }
+    let batch = if forward {
+        let _ = channel;
+        PocketRoomBatch::Message {
+            message: Box::new(message),
+        }
+    } else {
+        PocketRoomBatch::SyncNeeded {
+            server_id: message.server_id.clone(),
+            channel_id: message.channel_id.clone(),
+        }
+    };
+    for label in targets {
+        let still_subscribed = channel
+            .subscribers
+            .iter()
+            .any(|subscriber| subscriber.label == label && !subscriber.read_only);
+        if !still_subscribed {
+            continue;
+        }
+        if let Some((_, deliver, _)) = session.pumps.get(&label) {
+            deliver(batch.clone());
+        }
+    }
+}
+
 impl RoomQChatSessions {
     pub fn new() -> Self {
         Self::default()
@@ -210,6 +373,14 @@ impl RoomQChatSessions {
             .auth_expired
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handler);
+    }
+
+    /// 注入写前 / 推送前权限复核依赖（由桥层在装配时调用；单测未注入时跳过复核）。
+    pub fn set_room_access(&self, cache: Arc<RoomCache>, pocket: Arc<PocketAccount>) {
+        *self
+            .room_access
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(RoomAccess { cache, pocket });
     }
 
     fn expire_auth(&self) {
@@ -267,6 +438,8 @@ impl RoomQChatSessions {
         let establishing_in_relay = establishing.clone();
         let session_generation = self.next_generation();
         let session_generation_in_relay = session_generation;
+        let access_in_relay = self.room_access.clone();
+        let sessions_for_messages = self.sessions.clone();
 
         // 事件中继：广播给该账号会话下的全部订阅窗口
         let relay = tokio::spawn(async move {
@@ -336,7 +509,24 @@ impl RoomQChatSessions {
                         });
                     }
                     QChatEvent::Message { message } => {
-                        let _ = batches_in_relay.send(PocketRoomBatch::Message { message });
+                        // 实时推送先确认当前连接与订阅，再复核 room/info 访问权限：
+                        // 明确拒绝直接丢弃；网络 / 未知异常只通知普通订阅窗口 sync-needed，
+                        // 由渲染层确认权限后用 HTTP 补拉，不把可能越权的消息内容交给前端。
+                        let sessions = sessions_for_messages.clone();
+                        let access = access_in_relay.clone();
+                        let client = client_in_relay.clone();
+                        let accid = accid_in_relay.clone();
+                        tokio::spawn(async move {
+                            deliver_pushed_message(
+                                &sessions,
+                                &access,
+                                &client,
+                                &accid,
+                                session_generation_in_relay,
+                                *message,
+                            )
+                            .await;
+                        });
                     }
                 }
             }
@@ -467,7 +657,7 @@ impl RoomQChatSessions {
                         (channel_generation, None, Some(tx))
                     };
                 session.attach(subscriber, deliver, read_only);
-                let need_connect = !session.client.is_connected();
+                let need_connect = !session.client.is_connected() || session.client.is_restoring();
                 if need_connect {
                     session.establishing.fetch_add(1, Ordering::Relaxed);
                 }
@@ -569,6 +759,7 @@ impl RoomQChatSessions {
                 });
             }
             if !client.is_connected()
+                || client.is_restoring()
                 || !self.is_registered(
                     &accid,
                     &key,
@@ -654,7 +845,7 @@ impl RoomQChatSessions {
             session_generation,
             channel_generation,
         );
-        if !still_registered {
+        if !still_registered || client.confirmed_connection(server_id, channel_id).is_none() {
             let channel_exists = self
                 .lock()
                 .get(&accid)
@@ -686,6 +877,7 @@ impl RoomQChatSessions {
 
     /// 借用同账号会话执行临时任务（开发调试直读历史消息等）：
     /// 复用已有连接、无频道订阅时也保留会话；任务结束且无订阅/借用者后按 `idle_destroy_ms` 回收。
+    #[allow(clippy::too_many_arguments)]
     pub async fn with_client<T, F, Fut>(
         &self,
         credentials: (String, String),
@@ -693,7 +885,7 @@ impl RoomQChatSessions {
         device_id: &str,
         http: reqwest::Client,
         idle_destroy_ms: u64,
-        on_connect_error: Option<Arc<dyn Fn(&SessionError) + Send + Sync>>,
+        on_connect_error: Option<ConnectErrorCallback>,
         task: F,
     ) -> Result<T, String>
     where
@@ -708,7 +900,7 @@ impl RoomQChatSessions {
                     timer.abort();
                 }
                 session.leases += 1;
-                let need_connect = !session.client.is_connected();
+                let need_connect = !session.client.is_connected() || session.client.is_restoring();
                 if need_connect {
                     session.establishing.fetch_add(1, Ordering::Relaxed);
                 }
@@ -742,7 +934,10 @@ impl RoomQChatSessions {
                     }
                     return Err(err.to_string());
                 }
-                if !client.is_connected() || !self.is_session_current(&accid, session_generation) {
+                if !client.is_connected()
+                    || client.is_restoring()
+                    || !self.is_session_current(&accid, session_generation)
+                {
                     return Err("房间连接已变更，请重试".to_string());
                 }
             }
@@ -837,6 +1032,44 @@ impl RoomQChatSessions {
         Ok(())
     }
 
+    /// 调用窗口在该频道上是否持有当前连接确认有效、且订阅已完成的订阅。
+    ///
+    /// 返回的 token 同时绑定会话 / 频道条目世代与当前连接，异步复核权限后可用它验证
+    /// 等待期间没有切房、退订、重连或切换只读模式。
+    pub fn confirmed_subscription(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        subscriber: &str,
+        read_only: Option<bool>,
+    ) -> Option<SubscriptionToken> {
+        let key = key_of(server_id, channel_id);
+        let guard = self.lock();
+        for session in guard.values() {
+            let Some(channel) = session.channels.get(&key) else {
+                continue;
+            };
+            if channel.subscribing.is_some() {
+                continue;
+            }
+            let Some(connection) = session.client.confirmed_connection(server_id, channel_id)
+            else {
+                continue;
+            };
+            if let Some(item) = channel.subscribers.iter().find(|item| {
+                item.label == subscriber && read_only.is_none_or(|mode| item.read_only == mode)
+            }) {
+                return Some(SubscriptionToken {
+                    session_generation: session.generation,
+                    channel_generation: channel.generation,
+                    connection,
+                    read_only: item.read_only,
+                });
+            }
+        }
+        None
+    }
+
     /// 是否存在指定频道订阅；`read_only` 为 Some 时同时校验订阅模式。
     pub fn has_subscription(
         &self,
@@ -845,16 +1078,8 @@ impl RoomQChatSessions {
         subscriber: &str,
         read_only: Option<bool>,
     ) -> bool {
-        let key = key_of(server_id, channel_id);
-        let guard = self.lock();
-        guard.values().any(|session| {
-            session.channels.get(&key).is_some_and(|channel| {
-                channel.subscribers.iter().any(|item| {
-                    item.label == subscriber
-                        && read_only.map_or(true, |mode| item.read_only == mode)
-                })
-            })
-        })
+        self.confirmed_subscription(server_id, channel_id, subscriber, read_only)
+            .is_some()
     }
 
     fn is_registered(
@@ -909,7 +1134,7 @@ impl RoomQChatSessions {
         session_generation: u64,
         channel_generation: u64,
     ) {
-        let removed = {
+        let (removed, unsubscribe) = {
             let mut guard = self.lock();
             if !guard
                 .get(accid)
@@ -920,23 +1145,41 @@ impl RoomQChatSessions {
             let Some(session) = guard.get_mut(accid) else {
                 return;
             };
+            let client = session.client.clone();
+            let mut removed_channel: Option<(String, String)> = None;
             if let Some(channel) = session.channels.get_mut(key)
                 && channel.generation == channel_generation
             {
                 channel.subscribers.retain(|item| item.label != subscriber);
                 if channel.subscribers.is_empty() {
+                    removed_channel = Some((channel.server_id.clone(), channel.channel_id.clone()));
                     session.channels.remove(key);
                 }
             }
             session.detach_if_unused(subscriber);
-            if session.channels.is_empty() && session.leases == 0 {
+            let removed = if session.channels.is_empty() && session.leases == 0 {
                 guard.remove(accid)
             } else {
                 None
-            }
+            };
+            // 同账号仍有其它频道或临时租约时会话不会销毁：主动退订，避免 NimQChatClient
+            // 的订阅表残留本次失败频道的幽灵订阅。
+            let unsubscribe = if removed.is_none() {
+                removed_channel.map(|(server_id, channel_id)| (client, server_id, channel_id))
+            } else {
+                None
+            };
+            (removed, unsubscribe)
         };
         if let Some(session) = removed {
             session.shutdown();
+        }
+        if let Some((client, server_id, channel_id)) = unsubscribe
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                client.unsubscribe_channel(&server_id, &channel_id).await;
+            });
         }
     }
 
@@ -1060,19 +1303,43 @@ impl RoomQChatSessions {
         &self,
         input: QChatSendInput,
         cooldown_ms: u64,
+        subscriber: &str,
+        expected: SubscriptionToken,
     ) -> Result<QChatSendResult, String> {
+        if expected.read_only {
+            return Err("只读预览不允许此操作".to_string());
+        }
         let key = key_of(&input.server_id, &input.channel_id);
         let client = {
             let mut guard = self.lock();
             let Some((_, session)) = guard
                 .iter_mut()
-                .find(|(_, session)| session.channels.contains_key(&key))
+                .find(|(_, session)| session.generation == expected.session_generation)
             else {
                 return Err("房间连接已失效，请重新进入房间".to_string());
             };
-            let Some(channel) = session.channels.get_mut(&key) else {
+            if session
+                .client
+                .confirmed_connection(&input.server_id, &input.channel_id)
+                != Some(expected.connection)
+            {
+                return Err("房间连接已变更，请重新进入房间".to_string());
+            }
+            let Some(channel) = session
+                .channels
+                .get_mut(&key)
+                .filter(|channel| channel.generation == expected.channel_generation)
+            else {
                 return Err("房间连接已失效，请重新进入房间".to_string());
             };
+            if channel.subscribing.is_some()
+                || !channel
+                    .subscribers
+                    .iter()
+                    .any(|item| item.label == subscriber && !item.read_only)
+            {
+                return Err("房间连接已变更，请重新进入房间".to_string());
+            }
             channel.cooldown_ms = channel.cooldown_ms.max(cooldown_ms);
             let window = channel.cooldown_ms.max(Self::SEND_INTERVAL_MS);
             let now = now_ms();
@@ -1091,8 +1358,15 @@ impl RoomQChatSessions {
                 let mut guard = self.lock();
                 if let Some(session) = guard
                     .values_mut()
-                    .find(|session| session.channels.contains_key(&key))
-                    && let Some(channel) = session.channels.get_mut(&key)
+                    .find(|session| session.generation == expected.session_generation)
+                    && session
+                        .client
+                        .confirmed_connection(&input.server_id, &input.channel_id)
+                        == Some(expected.connection)
+                    && let Some(channel) = session
+                        .channels
+                        .get_mut(&key)
+                        .filter(|channel| channel.generation == expected.channel_generation)
                 {
                     channel.last_sent_at = 0;
                 }
@@ -1245,5 +1519,23 @@ mod tests {
             assert_eq!(count.load(Ordering::Relaxed), 2);
         }
         assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sync_needed_batch_matches_ipc_contract_without_message_content() {
+        let batch = PocketRoomBatch::SyncNeeded {
+            server_id: "100".to_string(),
+            channel_id: "200".to_string(),
+        };
+        let value = serde_json::to_value(batch).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "kind": "sync-needed",
+                "serverId": "100",
+                "channelId": "200",
+            })
+        );
+        assert!(value.get("message").is_none());
     }
 }

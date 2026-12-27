@@ -124,6 +124,8 @@ struct Subscription {
     server_id: String,
     channel_id: String,
     visitor: bool,
+    /// 确认该订阅的那条 QChat 连接（取建立时的连接代际）；旧连接 / 恢复中的订阅不可用。
+    connection: u64,
 }
 
 fn channel_key(server_id: &str, channel_id: &str) -> String {
@@ -589,6 +591,8 @@ pub struct NimQChatClient {
     http: reqwest::Client,
     stopped: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
+    /// 重连已置 connected 但仍在恢复旧订阅：此刻不得对外宣称订阅可用。
+    restoring: AtomicBool,
     ever_connected: Arc<AtomicBool>,
     /// 连接代际：connect / destroy / 会话断开都会推进，在途 establish 据此放弃并清理自己的会话
     generation: AtomicU64,
@@ -617,6 +621,7 @@ impl NimQChatClient {
             http,
             stopped: Arc::new(AtomicBool::new(false)),
             connected: Arc::new(AtomicBool::new(false)),
+            restoring: AtomicBool::new(false),
             ever_connected: Arc::new(AtomicBool::new(false)),
             generation: AtomicU64::new(0),
             reconnect_attempt: AtomicU32::new(0),
@@ -633,6 +638,29 @@ impl NimQChatClient {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
+    }
+
+    /// 仅当前连接上确认过的订阅返回连接标识；重连恢复中 / 旧连接的订阅不算。
+    pub fn confirmed_connection(&self, server_id: &str, channel_id: &str) -> Option<u64> {
+        if !self.is_connected() || self.restoring.load(Ordering::SeqCst) {
+            return None;
+        }
+        let connection = self.generation.load(Ordering::SeqCst);
+        let subscriptions = self.subscriptions_lock();
+        subscriptions
+            .get(&channel_key(server_id, channel_id))
+            .filter(|subscription| subscription.connection == connection)
+            .map(|_| connection)
+    }
+
+    /// 重连后是否仍在恢复旧订阅（connected 已置位，但整体尚未对外就绪）。
+    pub fn is_restoring(&self) -> bool {
+        self.restoring.load(Ordering::SeqCst)
+    }
+
+    fn is_confirmed_connection(&self, connection: u64) -> bool {
+        !self.stopped.load(Ordering::Relaxed)
+            && self.generation.load(Ordering::SeqCst) == connection
     }
 
     fn subscriptions_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Subscription>> {
@@ -684,14 +712,14 @@ impl NimQChatClient {
         if self.stopped.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        if self.connected.load(Ordering::Relaxed) {
+        if self.connected.load(Ordering::Relaxed) && !self.is_restoring() {
             return Ok(true);
         }
         let _gate = self.connect_gate.lock().await;
         if self.stopped.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        if self.connected.load(Ordering::Relaxed) {
+        if self.connected.load(Ordering::Relaxed) && !self.is_restoring() {
             return Ok(true);
         }
         let options = &self.options;
@@ -869,14 +897,18 @@ impl NimQChatClient {
             return Ok(false);
         }
 
-        // 置位必须在恢复订阅之前：subscribe_channel 以 connected 为守卫
+        // 恢复清单会跨连接保留，但只有当前连接确认过的订阅才可用：先置 restoring，
+        // 恢复期间对外的 confirmed_connection 恒为空；全部恢复成功才清 restoring 并广播 connected。
+        let restoring: Vec<Subscription> = self.subscriptions_lock().values().cloned().collect();
+        self.restoring
+            .store(!restoring.is_empty(), Ordering::SeqCst);
+        // 置位必须在恢复订阅之前：恢复逻辑以 connected 为守卫
         self.connected.store(true, Ordering::Relaxed);
         self.ever_connected.store(true, Ordering::Relaxed);
         // 新建会话尚未 enterAsVisitor，清空旧会话记录
         self.visitor_servers_lock().clear();
 
         // 重连后恢复订阅：按上次成功的身份优先恢复，被业务拒绝仍可回退另一种身份
-        let restoring: Vec<Subscription> = self.subscriptions_lock().values().cloned().collect();
         let mut restored = 0usize;
         for subscription in &restoring {
             if self
@@ -885,16 +917,9 @@ impl NimQChatClient {
             {
                 return Ok(false);
             }
-            match self
-                .subscribe_channel(
-                    &subscription.server_id,
-                    &subscription.channel_id,
-                    subscription.visitor,
-                )
-                .await
-            {
+            match self.restore_subscription(subscription, generation).await {
                 Ok(()) => restored += 1,
-                Err(err) => self.report(err),
+                Err(err) => self.report(err.to_string()),
             }
         }
         if self
@@ -910,6 +935,7 @@ impl NimQChatClient {
                 0,
             ));
         }
+        self.restoring.store(false, Ordering::SeqCst);
         self.reconnect_attempt.store(0, Ordering::Relaxed);
         log_line(&format!(
             "[nim-qchat] QChat 已连接：账号={} 订阅恢复={restored}/{}",
@@ -930,7 +956,11 @@ impl NimQChatClient {
         channel_id: &str,
         prefer_visitor: bool,
     ) -> Result<(), String> {
-        if !self.connected.load(Ordering::Relaxed) {
+        if !self.is_connected() || self.is_restoring() {
+            return Err("房间连接已断开".to_string());
+        }
+        let connection = self.generation.load(Ordering::SeqCst);
+        if !self.is_confirmed_connection(connection) {
             return Err("房间连接已断开".to_string());
         }
         let key = channel_key(server_id, channel_id);
@@ -940,9 +970,21 @@ impl NimQChatClient {
                 return Err("云信频道订阅数已达上限".to_string());
             }
         }
+        self.subscribe_with_fallback(server_id, channel_id, prefer_visitor, connection)
+            .await
+            .map_err(|err| err.to_string())
+    }
 
+    async fn subscribe_with_fallback(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        prefer_visitor: bool,
+        connection: u64,
+    ) -> Result<(), SessionError> {
+        let key = channel_key(server_id, channel_id);
         match self
-            .subscribe_with_identity(server_id, channel_id, prefer_visitor)
+            .subscribe_with_identity(server_id, channel_id, prefer_visitor, connection)
             .await
         {
             Ok(()) => {
@@ -953,23 +995,40 @@ impl NimQChatClient {
                 Ok(())
             }
             Err(err) if is_subscribe_rejected(err.code) => {
+                if !self.is_confirmed_connection(connection) {
+                    return Err(protocol_error("房间连接已断开", 0));
+                }
                 let fallback_visitor = !prefer_visitor;
                 log_line(&format!(
                     "[nim-qchat] {}订阅被拒，退{}订阅：{key}",
                     if prefer_visitor { "访客" } else { "成员" },
                     if fallback_visitor { "访客" } else { "成员" }
                 ));
-                self.subscribe_with_identity(server_id, channel_id, fallback_visitor)
-                    .await
-                    .map_err(|err| err.to_string())?;
+                self.subscribe_with_identity(server_id, channel_id, fallback_visitor, connection)
+                    .await?;
                 log_line(&format!(
                     "[nim-qchat] 订阅成功：{key}（{}）",
                     if fallback_visitor { "访客" } else { "成员" }
                 ));
                 Ok(())
             }
-            Err(err) => Err(err.to_string()),
+            Err(err) => Err(err),
         }
+    }
+
+    /// 重连后恢复一条旧订阅：保留上次成功的身份优先顺序，但确认记账绑定新连接。
+    async fn restore_subscription(
+        &self,
+        subscription: &Subscription,
+        connection: u64,
+    ) -> Result<(), SessionError> {
+        self.subscribe_with_fallback(
+            &subscription.server_id,
+            &subscription.channel_id,
+            subscription.visitor,
+            connection,
+        )
+        .await
     }
 
     /// 以指定身份完成请求并把订阅登记进表。访客路径全程持 per-server 门闩：
@@ -980,29 +1039,41 @@ impl NimQChatClient {
         server_id: &str,
         channel_id: &str,
         visitor: bool,
+        connection: u64,
     ) -> Result<(), SessionError> {
         let key = channel_key(server_id, channel_id);
+        let assert_same_connection = || {
+            if self.is_confirmed_connection(connection) {
+                Ok(())
+            } else {
+                Err(protocol_error("房间连接已断开", 0))
+            }
+        };
         if visitor {
             let gate = self.visitor_server_gate(server_id);
             let _guard = gate.lock().await;
             self.request_subscribe(server_id, channel_id, true).await?;
+            assert_same_connection()?;
             self.subscriptions_lock().insert(
                 key,
                 Subscription {
                     server_id: server_id.to_string(),
                     channel_id: channel_id.to_string(),
                     visitor: true,
+                    connection,
                 },
             );
             return Ok(());
         }
         self.request_subscribe(server_id, channel_id, false).await?;
+        assert_same_connection()?;
         self.subscriptions_lock().insert(
             key,
             Subscription {
                 server_id: server_id.to_string(),
                 channel_id: channel_id.to_string(),
                 visitor: false,
+                connection,
             },
         );
         Ok(())
@@ -1137,6 +1208,7 @@ impl NimQChatClient {
     pub fn destroy(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.connected.store(false, Ordering::Relaxed);
+        self.restoring.store(false, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.reconnect_attempt.store(0, Ordering::Relaxed);
         self.subscriptions_lock().clear();
@@ -1176,6 +1248,7 @@ impl NimQChatClient {
 
     async fn destroy_sessions(&self) {
         self.connected.store(false, Ordering::Relaxed);
+        self.restoring.store(false, Ordering::SeqCst);
         self.visitor_servers_lock().clear();
         if let Some(session) = self.nim_session.lock().await.take() {
             session.destroy();
@@ -1798,5 +1871,32 @@ mod tests {
         empty_json.extend_from_slice(b"[]");
         assert!(decode_visitor_server_failures(&empty_json).is_empty());
         assert!(decode_visitor_server_failures(&[]).is_empty());
+    }
+
+    #[test]
+    fn confirmed_subscription_is_bound_to_current_connection_and_not_restoring() {
+        let client = test_qchat_client();
+        let key = channel_key("1001", "2002");
+        let current = client.generation.load(Ordering::SeqCst);
+        client.subscriptions_lock().insert(
+            key,
+            Subscription {
+                server_id: "1001".to_string(),
+                channel_id: "2002".to_string(),
+                visitor: false,
+                connection: current,
+            },
+        );
+        // 未连接 / 恢复中都不得暴露确认过的订阅。
+        assert_eq!(client.confirmed_connection("1001", "2002"), None);
+        client.connected.store(true, Ordering::Relaxed);
+        assert_eq!(client.confirmed_connection("1001", "2002"), Some(current));
+        client.restoring.store(true, Ordering::SeqCst);
+        assert!(client.is_restoring());
+        assert_eq!(client.confirmed_connection("1001", "2002"), None);
+        client.restoring.store(false, Ordering::SeqCst);
+        // 新的连接代际让旧连接确认的订阅立即失效，即便旧表项还在。
+        client.generation.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(client.confirmed_connection("1001", "2002"), None);
     }
 }

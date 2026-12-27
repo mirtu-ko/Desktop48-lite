@@ -303,6 +303,7 @@ function timeText(): string {
     <div
       v-if="playbackRates.length > 0"
       class="mini-rate"
+      @dblclick.stop
       @pointerenter="openRate"
       @pointerleave="scheduleCloseRate"
     >

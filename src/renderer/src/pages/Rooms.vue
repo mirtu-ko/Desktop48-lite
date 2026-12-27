@@ -89,6 +89,7 @@ const {
   selectedServerMeta,
   channelMetaLoading,
   smallRequiresAnswer,
+  smallGateConfirmed,
   smallLocked,
   smallPreviewMode,
   smallQuestion,
@@ -122,6 +123,7 @@ const {
 
   qchatStatus,
   qchatHint,
+  roomSyncPending,
   retryQChatConnection,
   canSpeak,
   canSendGift,
@@ -610,9 +612,10 @@ async function onViewModeChange(mode: 'room' | 'small') {
   const userId = selectedUserId.value
   if (mode !== 'room') {
     // 小房间未读同样在清零前截（两个频道各有自己的水位与条数）：
-    // 1. 门禁锁定态：点过来即清零（避免没有门禁权限的用户永远消不掉角标），
+    // 1. 已确认门禁（待答暗号 / 明确不可作答门槛）：点过来即清零（避免没有权限的用户永远消不掉角标），
     //    同时保留截下的水位锚点——若用户随后输入暗号解锁，加载完消息仍能画出未读分割线；
-    // 2. 已解锁态：等首屏消息就绪后再标已读并回底（加载失败不清，保留角标待重试）。
+    // 2. 已放行：等首屏消息就绪后再标已读并回底（加载失败不清，保留角标待重试）；
+    // 3. 查询中 / unknown / 403 尚未确认：不吞未读角标。
     const hadUnread = userId !== null ? unreadChannelOf(userId).small : 0
     unreadAnchor.value = null
     unreadJumped.value = false
@@ -620,10 +623,10 @@ async function onViewModeChange(mode: 'room' | 'small') {
     try {
       await setViewMode(mode)
       if (userId !== null && hadUnread > 0) {
-        if (smallLocked.value) {
+        if (smallGateConfirmed.value) {
           await markRoomReadCapturing(userId, 'small', hadUnread)
         }
-        else if (chatStatus.value === 'ready') {
+        else if (!smallLocked.value && chatStatus.value === 'ready') {
           const hasContent = messages.value.length > 0
           if (hasContent || messageScope.value === 'all') {
             await markRoomReadCapturing(userId, 'small', hasContent ? hadUnread : 0)
@@ -674,7 +677,7 @@ const roomTabs = computed<Array<{ mode: 'room' | 'small', name: string, icon: st
       icon: smallChannelIcon.value,
       unread: unread.small,
       // 暗号或鸡腿 / 贡献等不可作答门禁都挂锁：与当前视图无关，页签上始终提示
-      locked: smallRequiresAnswer.value || smallGateNotice.value !== null,
+      locked: smallGateConfirmed.value,
       closed: smallRoomClosed.value,
     })
   }
@@ -2609,6 +2612,8 @@ const statusText = computed(() => {
     return LOADING_TEXT
   if (chatStatus.value === 'error')
     return chatStatusText.value || '房间消息加载失败'
+  if (roomSyncPending.value)
+    return '实时消息可能有延迟，正在重新同步…'
   return ''
 })
 
@@ -3271,6 +3276,7 @@ onMounted(() => {
           <RoomEssenceDialog
             v-model="essenceOpen"
             :room-name="selectedRoom?.nickname ?? ''"
+            :owner-user-id="selectedRoom?.userId"
             :messages="essenceMessages"
             :loading="essenceLoading"
             :exhausted="essenceExhausted"
@@ -3283,6 +3289,7 @@ onMounted(() => {
             :channel="dateTarget.channel"
             :scope="messageScope"
             :room-name="selectedRoom?.nickname ?? ''"
+            :owner-user-id="selectedRoom?.userId"
             :archive-start="roomArchiveStart"
             :empty-reason="dateTarget.missing ? '该房间已关闭，暂未取到关闭前的留言频道' : ''"
           />

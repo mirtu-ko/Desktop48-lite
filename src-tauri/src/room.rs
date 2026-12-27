@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 use crate::identity;
 use crate::pocket::{Envelope, PocketAccount};
 
+/// `room/info` 统一出口的观察者：只在回包仍是该频道当前缓存时通知（供未读门禁真相源同步）。
+type RoomInspectListener = Arc<dyn Fn(&str, &RoomChannelState) + Send + Sync>;
+
 const ORIGIN: &str = "https://pocketapi.48.cn";
 const SERVER_JUMP_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/server/jump";
 /// 删除自己发出的房间消息（走 HTTP，不走 QChat）。
@@ -38,8 +41,6 @@ const ROOM_LAST_MESSAGE_URL: &str =
 
 /// 消息分页条数（与前端 `ROOM_MESSAGE_LIMIT` 同值，供列表拉取与未读计数共用）
 pub const ROOM_MESSAGE_LIMIT: i64 = 50;
-/// 发言权限缓存
-const ROOM_PERMISSION_TTL: Duration = Duration::from_secs(30);
 /// `room/info` 原始回包短缓存：权限 / 门禁 / 题面 / 房主反查共用 5 秒，避免进房链路重复探测同一频道
 const ROOM_INFO_TTL: Duration = Duration::from_secs(5);
 /// 频道与 server 详情缓存（server/detail，渲染层与未读枚举共用）
@@ -187,11 +188,12 @@ type RoomChannelKey = (u64, i64);
 type RoomChannelInflightMap = HashMap<RoomChannelKey, Arc<RoomChannelInflight>>;
 
 pub struct RoomCache {
-    permissions: Mutex<HashMap<String, (Instant, Value)>>,
     /// `room/info` 原始回包短缓存（channelId 为键）与同频道在途请求串行合并
     room_info: Mutex<HashMap<String, (Instant, Envelope)>>,
     room_info_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     room_info_generation: AtomicU64,
+    /// 统一状态查询观察者（桥层注入 -> 未读小房间门禁 / 冷却同步）。
+    inspect_listener: Mutex<Option<RoomInspectListener>>,
     /// `userId → 房间频道` 缓存（批量解析用）；空频道按 TTL 重试
     channels: Mutex<HashMap<i64, ChannelEntry>>,
     /// 落盘路径；`None` = 不持久化（单测 / 探针隔离目录）
@@ -224,10 +226,10 @@ impl Default for RoomCache {
 impl RoomCache {
     pub fn new() -> Self {
         Self {
-            permissions: Mutex::new(HashMap::new()),
             room_info: Mutex::new(HashMap::new()),
             room_info_locks: Mutex::new(HashMap::new()),
             room_info_generation: AtomicU64::new(0),
+            inspect_listener: Mutex::new(None),
             channels: Mutex::new(HashMap::new()),
             path: None,
             server_details: Mutex::new(HashMap::new()),
@@ -404,26 +406,6 @@ impl RoomCache {
         }
     }
 
-    fn cached(
-        map: &Mutex<HashMap<String, (Instant, Value)>>,
-        key: &str,
-        ttl: Duration,
-    ) -> Option<Value> {
-        let guard = map.lock().ok()?;
-        let (at, value) = guard.get(key)?;
-        (at.elapsed() < ttl).then(|| value.clone())
-    }
-
-    fn store(map: &Mutex<HashMap<String, (Instant, Value)>>, key: String, value: Value) {
-        if let Ok(mut guard) = map.lock() {
-            guard.insert(key, (Instant::now(), value));
-        }
-    }
-
-    fn store_permission(&self, key: String, value: Value) {
-        Self::store(&self.permissions, key, value);
-    }
-
     fn server_detail_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self
             .server_detail_locks
@@ -561,6 +543,42 @@ impl RoomCache {
         (at.elapsed() < ROOM_INFO_TTL).then(|| envelope.clone())
     }
 
+    /// 设置 / 清除统一状态查询观察者。
+    pub fn set_inspect_listener(&self, listener: Option<RoomInspectListener>) {
+        *self
+            .inspect_listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = listener;
+    }
+
+    /// 回包是否仍是该频道缓存中的当前结果：force 刷新 / 失效作废的旧在途回包为 false，
+    /// 不得用它改写门禁、冷却等进程级真相源。
+    fn room_info_is_current(&self, channel_id: &str, envelope: &Envelope) -> bool {
+        self.room_info
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get(channel_id)
+                    .map(|(_, current)| current == envelope)
+            })
+            .unwrap_or(false)
+    }
+
+    fn notify_inspect(&self, channel_id: &str, envelope: &Envelope, state: &RoomChannelState) {
+        if !self.room_info_is_current(channel_id, envelope) {
+            return;
+        }
+        let listener = self
+            .inspect_listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(listener) = listener {
+            listener(channel_id, state);
+        }
+    }
+
     /// 失效 `room/info` 短缓存：传 channelId 只清该频道，不传清全部。
     /// 同时推进世代号，使失效前发起、尚未返回的在途请求不得写回缓存。
     pub fn invalidate_room_info(&self, channel_id: Option<&str>) {
@@ -575,11 +593,8 @@ impl RoomCache {
         }
     }
 
-    /// 登出 / 切号时清空账号维度的房间权限、服务器详情与图标缓存。
+    /// 登出 / 切号时清空账号维度的 room/info、服务器详情与图标缓存。
     pub fn clear_account_cache(&self) {
-        if let Ok(mut guard) = self.permissions.lock() {
-            guard.clear();
-        }
         self.invalidate_room_info(None);
         if let Ok(mut guard) = self.server_details.lock() {
             guard.clear();
@@ -1415,29 +1430,35 @@ pub async fn room_channel_owner(
     pocket: &PocketAccount,
     channel_id: &str,
 ) -> Result<Value, RoomInfoError> {
-    let Some(envelope) = post_room_info(cache, pocket, channel_id, false)
-        .await
-        .map_err(RoomInfoError::from)?
-    else {
-        return Ok(json!({ "channelId": channel_id, "serverId": "", "ownerId": 0 }));
-    };
-    if envelope.success == Some(false) {
-        // 业务失败带上定性结果：调用方要靠它区分「门禁」与「真的打不开」
-        let message = envelope.message_or("获取房间归属失败");
-        let gate = classify_room_gate(envelope.status, &message);
-        return Err(RoomInfoError { message, gate });
+    // 归属反查 / 未读自愈 / 小房间主动发现全部复用统一 room/info 出口：
+    // 当前缓存回包会通过观察者同步门禁与 403 冷却，不再另走一条不会更新真相源的路径。
+    match inspect_room_channel(cache, pocket, channel_id, false).await {
+        Ok(RoomChannelState::Ok { meta, .. }) => {
+            let mut meta = meta.as_object().cloned().unwrap_or_default();
+            meta.entry("serverId".to_string())
+                .or_insert_with(|| json!(""));
+            meta.entry("ownerId".to_string())
+                .or_insert_with(|| json!(0));
+            Ok(Value::Object(meta))
+        }
+        // 未登录沿用旧反查的零归属占位；其余 Missing / Gated 都是可辨识错误。
+        Ok(RoomChannelState::Missing { message }) if message == "未登录口袋48账号" => {
+            Ok(json!({ "channelId": channel_id, "serverId": "", "ownerId": 0 }))
+        }
+        Ok(RoomChannelState::Missing { message }) => {
+            let gate = classify_room_gate(None, &message);
+            Err(RoomInfoError { message, gate })
+        }
+        Ok(RoomChannelState::Gated { gate, question }) => {
+            let message = if gate.message.is_empty() && !question.is_null() {
+                question.to_string()
+            } else {
+                gate.message.clone()
+            };
+            Err(RoomInfoError { message, gate })
+        }
+        Err(message) => Err(RoomInfoError::from(message)),
     }
-    let content = envelope.content.unwrap_or_else(|| json!({}));
-    let channel_info = content
-        .get("channelInfo")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let mut meta = parse_room_info_channel_meta(channel_id, &channel_info, &content);
-    meta.entry("serverId".to_string())
-        .or_insert_with(|| json!(""));
-    meta.entry("ownerId".to_string())
-        .or_insert_with(|| json!(0));
-    Ok(Value::Object(meta))
 }
 
 /// 小房间的暗号问题（`room/info` 被暗号拦下时，回包 message 内嵌 JSON 信封）。
@@ -1455,7 +1476,7 @@ pub async fn room_question(
     let Some(envelope) = post_room_info(cache, pocket, channel_id, force).await? else {
         return Ok(Value::Null);
     };
-    if envelope.success != Some(false) {
+    if !room_info_failed(&envelope) {
         return Ok(Value::Null);
     }
     let message = envelope.message.unwrap_or_default();
@@ -1613,7 +1634,7 @@ pub async fn room_gate(
     let Some(envelope) = post_room_info(cache, pocket, channel_id, force).await? else {
         return Ok(Value::Null);
     };
-    if envelope.success != Some(false) {
+    if !room_info_failed(&envelope) {
         return Ok(Value::Null);
     }
     let message = envelope.message.unwrap_or_default();
@@ -1678,66 +1699,93 @@ pub async fn check_room_answer(
     ))
 }
 
-/// 房间发言权限（`room/info` 的 `userFunction`）。
+/// `room/info` 的失败判定：旧接口看 `success=false`，v2 信封只要带非 200 的 `status` 也算失败。
+fn room_info_failed(envelope: &Envelope) -> bool {
+    envelope.success == Some(false) || envelope.status.is_some_and(|status| status != 200)
+}
+
+/// `room/info` 统一状态契约（对照上游 `PocketRoomChannelState`）：
+/// - `Ok`：频道可访问，携带通用元数据、发言/送礼权限与是否已关闭；
+/// - `Gated`：被门禁或业务原因拦下（暗号 / 鸡腿 / 贡献 / 未知）；
+/// - `Missing`：未登录、频道 ID 无效或服务端明确回「频道不存在」。
 ///
-/// 判据只取 `sendText`：账号等级、身份组、房间设置、个人禁言都已被服务端合并进这个布尔值。
-/// `hasMsgBoard` 是「房间是否已关闭」的唯一判据（关闭后 jump 会退到该 server 的直播频道）。
-pub async fn room_permissions(
-    cache: &RoomCache,
-    pocket: &PocketAccount,
-    channel_id: &str,
-) -> Result<Value, String> {
-    if channel_id.is_empty() {
-        return Ok(Value::Null);
-    }
-    if let Some(cached) = RoomCache::cached(&cache.permissions, channel_id, ROOM_PERMISSION_TTL) {
-        return Ok(cached);
-    }
-    let Some(envelope) = post_room_info(cache, pocket, channel_id, false).await? else {
-        return Ok(Value::Null);
-    };
-    if envelope.success == Some(false) {
-        return Err(envelope.message_or("获取房间发言权限失败"));
-    }
-    let content = envelope.content.unwrap_or_else(|| json!({}));
-    let user_function = content
-        .get("userFunction")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let channel_info = content
-        .get("channelInfo")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let room_role = {
-        let role = loose_text(content.get("roomRole"));
-        if role.is_empty() {
-            "0".to_string()
-        } else {
-            role
+/// 权限、门禁、题面、房主反查与写前/推送前复核都经 [`inspect_room_channel`]，
+/// 共用同一份 5 秒 `room/info` 短缓存，不再维护独立的权限缓存。
+#[derive(Debug, Clone)]
+pub enum RoomChannelState {
+    Ok {
+        meta: Value,
+        permission: Value,
+        closed: bool,
+    },
+    Gated {
+        gate: RoomGate,
+        question: Value,
+    },
+    Missing {
+        message: String,
+    },
+}
+
+impl RoomChannelState {
+    pub fn to_value(&self) -> Value {
+        match self {
+            Self::Ok {
+                meta,
+                permission,
+                closed,
+            } => json!({
+                "status": "ok",
+                "meta": meta,
+                "permission": permission,
+                "closed": closed,
+            }),
+            Self::Gated { gate, question } => json!({
+                "status": "gated",
+                "gate": gate.to_value(),
+                "question": question,
+            }),
+            Self::Missing { message } => json!({
+                "status": "missing",
+                "message": message,
+            }),
         }
-    };
-    let mut meta = parse_room_info_channel_meta(channel_id, &channel_info, &content);
-    meta.insert(
+    }
+
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok { .. })
+    }
+}
+
+fn build_room_permission(meta: &serde_json::Map<String, Value>, content: &Value) -> Value {
+    let mut permission = meta.clone();
+    let user_function = content.get("userFunction").and_then(Value::as_object);
+    let user_get = |key: &str| user_function.and_then(|object| object.get(key));
+    permission.insert(
         "sendText".to_string(),
         // 字段缺失（协议变动）时按可发言处理：宁可让服务端拒绝，也不要误判成禁言把用户锁在外面
         json!(
-            user_function
-                .get("sendText")
+            user_get("sendText")
                 .and_then(Value::as_bool)
                 .unwrap_or(true)
         ),
     );
-    meta.insert(
+    permission.insert(
         "sendGift".to_string(),
         // 送礼涉及扣费，口径相反：只有明确的 true 才展示入口，缺失 / 非布尔按不可送处理。
-        json!(user_function.get("sendGift") == Some(&Value::Bool(true))),
+        json!(user_get("sendGift") == Some(&Value::Bool(true))),
     );
-    meta.insert(
-        "cdTime".to_string(),
-        json!(number_of(user_function.get("cdTime"))),
+    permission.insert("cdTime".to_string(), json!(number_of(user_get("cdTime"))));
+    let room_role = loose_text(content.get("roomRole"));
+    permission.insert(
+        "roomRole".to_string(),
+        json!(if room_role.is_empty() {
+            "0".to_string()
+        } else {
+            room_role
+        }),
     );
-    meta.insert("roomRole".to_string(), json!(room_role));
-    meta.insert(
+    permission.insert(
         "followFlag".to_string(),
         json!(
             content
@@ -1746,9 +1794,96 @@ pub async fn room_permissions(
                 .unwrap_or(false)
         ),
     );
-    let value = Value::Object(meta);
-    cache.store_permission(channel_id.to_string(), value.clone());
-    Ok(value)
+    Value::Object(permission)
+}
+
+/// 房间频道统一状态查询（`room/info` 单出口）。
+///
+/// `force=true` 先失效短缓存与世代号再直读，旧的在途回包可返回给原调用方但不会写回；
+/// 仅网络异常 / 凭证失效上抛，业务门禁与频道不存在以结构化联合态返回。
+pub async fn inspect_room_channel(
+    cache: &RoomCache,
+    pocket: &PocketAccount,
+    channel_id: &str,
+    force: bool,
+) -> Result<RoomChannelState, String> {
+    let channel_id = channel_id.trim();
+    if channel_id.is_empty() {
+        return Ok(RoomChannelState::Missing {
+            message: "频道 ID 无效".to_string(),
+        });
+    }
+    let Some(envelope) = post_room_info(cache, pocket, channel_id, force).await? else {
+        return Ok(RoomChannelState::Missing {
+            message: "未登录口袋48账号".to_string(),
+        });
+    };
+    if room_info_failed(&envelope) {
+        let raw = envelope.message.clone().unwrap_or_default();
+        let raw_trimmed = raw.trim();
+        let state = if raw_trimmed.contains("频道不存在") {
+            RoomChannelState::Missing {
+                message: if raw_trimmed.is_empty() {
+                    "频道不存在".to_string()
+                } else {
+                    raw_trimmed.to_string()
+                },
+            }
+        } else {
+            let gate = classify_room_gate(envelope.status, &raw);
+            let question = if gate.kind == RoomGateKind::Question {
+                parse_question_envelope(&raw).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            RoomChannelState::Gated { gate, question }
+        };
+        cache.notify_inspect(channel_id, &envelope, &state);
+        return Ok(state);
+    }
+    let content = envelope.content.clone().unwrap_or_else(|| json!({}));
+    let channel_info = content
+        .get("channelInfo")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let meta = parse_room_info_channel_meta(channel_id, &channel_info, &content);
+    let closed = meta.get("hasMsgBoard") == Some(&Value::Bool(false));
+    let permission = build_room_permission(&meta, &content);
+    let state = RoomChannelState::Ok {
+        meta: Value::Object(meta),
+        permission,
+        closed,
+    };
+    cache.notify_inspect(channel_id, &envelope, &state);
+    Ok(state)
+}
+
+/// 房间发言权限（`room/info` 的 `userFunction`）。
+///
+/// 判据只取 `sendText`：账号等级、身份组、房间设置、个人禁言都已被服务端合并进这个布尔值。
+/// `hasMsgBoard` 是「房间是否已关闭」的唯一判据（关闭后 jump 会退到该 server 的直播频道）。
+/// 与统一查询共用 5 秒短缓存；业务门禁 / 不存在以错误上抛，调用方按「未知」处理。
+pub async fn room_permissions(
+    cache: &RoomCache,
+    pocket: &PocketAccount,
+    channel_id: &str,
+) -> Result<Value, String> {
+    if channel_id.is_empty() {
+        return Ok(Value::Null);
+    }
+    match inspect_room_channel(cache, pocket, channel_id, false).await? {
+        RoomChannelState::Ok { permission, .. } => Ok(permission),
+        RoomChannelState::Gated { gate, .. } => Err(if gate.message.is_empty() {
+            "获取房间发言权限失败".to_string()
+        } else {
+            gate.message
+        }),
+        // 未登录沿用旧权限 IPC 的 null 语义；频道不存在 / 业务失败才上抛。
+        RoomChannelState::Missing { message } if message == "未登录口袋48账号" => {
+            Ok(Value::Null)
+        }
+        RoomChannelState::Missing { message } => Err(message),
+    }
 }
 
 /// 房间消息接口的权限拒绝文案（与 Electron 侧 `ROOM_ACCESS_DENIED_CODE` 同口径，
@@ -1761,8 +1896,8 @@ pub fn is_room_access_denied_message(message: &str) -> bool {
         || message.contains("HTTP 403")
 }
 
-fn room_message_error(message: &str, fallback: &str) -> String {
-    if is_room_access_denied_message(message) {
+fn room_message_error(message: &str, fallback: &str, status: Option<i64>) -> String {
+    if status == Some(403) || is_room_access_denied_message(message) {
         return "暂无权限访问该频道".to_string();
     }
     if message.trim().is_empty() {
@@ -1798,12 +1933,13 @@ pub async fn room_messages(
     {
         Ok(Some(envelope)) => envelope,
         Ok(None) => return Err("未登录口袋48账号".to_string()),
-        Err(err) => return Err(room_message_error(&err, "获取房间消息失败")),
+        Err(err) => return Err(room_message_error(&err, "获取房间消息失败", None)),
     };
-    if envelope.success == Some(false) {
+    if room_info_failed(&envelope) {
         return Err(room_message_error(
             &envelope.message_or("获取房间消息失败"),
             "获取房间消息失败",
+            envelope.status,
         ));
     }
     Ok(room_messages_payload(
@@ -1832,12 +1968,13 @@ pub async fn room_essence_messages(
     {
         Ok(Some(envelope)) => envelope,
         Ok(None) => return Err("未登录口袋48账号".to_string()),
-        Err(err) => return Err(room_message_error(&err, "获取精华消息失败")),
+        Err(err) => return Err(room_message_error(&err, "获取精华消息失败", None)),
     };
-    if envelope.success == Some(false) {
+    if room_info_failed(&envelope) {
         return Err(room_message_error(
             &envelope.message_or("获取精华消息失败"),
             "获取精华消息失败",
+            envelope.status,
         ));
     }
     let content = envelope.content.unwrap_or_else(|| json!({}));
@@ -2456,5 +2593,56 @@ mod tests {
             "普通空占位按 30 分钟 TTL"
         );
         assert_eq!(cache.cached_channel(3).unwrap().channel_id, "c3");
+    }
+
+    #[test]
+    fn inspect_listener_only_observes_current_cached_envelope() {
+        let cache = RoomCache::new();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        cache.set_inspect_listener(Some(Arc::new(move |channel_id, state| {
+            let status = match state {
+                RoomChannelState::Ok { .. } => "ok",
+                RoomChannelState::Gated { .. } => "gated",
+                RoomChannelState::Missing { .. } => "missing",
+            };
+            sink.lock().unwrap().push(format!("{channel_id}:{status}"));
+        })));
+        let old = Envelope {
+            status: Some(200),
+            success: Some(true),
+            message: None,
+            content: Some(json!({ "channelInfo": { "channelName": "旧" } })),
+        };
+        let new = Envelope {
+            content: Some(json!({ "channelInfo": { "channelName": "新" } })),
+            ..old.clone()
+        };
+        {
+            let mut guard = cache.room_info.lock().unwrap();
+            guard.insert("c1".to_string(), (Instant::now(), old.clone()));
+        }
+        let state = RoomChannelState::Ok {
+            meta: json!({}),
+            permission: json!({}),
+            closed: false,
+        };
+        cache.notify_inspect("c1", &old, &state);
+        assert_eq!(*seen.lock().unwrap(), vec!["c1:ok"]);
+
+        // 被 force 刷新替换后，旧在途回包不再是当前缓存：不得通知门禁真相源。
+        {
+            let mut guard = cache.room_info.lock().unwrap();
+            guard.insert("c1".to_string(), (Instant::now(), new.clone()));
+        }
+        cache.notify_inspect("c1", &old, &state);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        cache.notify_inspect("c1", &new, &state);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // 失效缓存后任何在途回包都不得再改写门禁 / 冷却。
+        cache.invalidate_room_info(Some("c1"));
+        cache.notify_inspect("c1", &new, &state);
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 }

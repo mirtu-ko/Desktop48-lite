@@ -478,6 +478,30 @@ impl UnreadTracker {
             .unwrap_or(0)
     }
 
+    /// 频道失效 / 换房 / 注销归属时同时清理仅活在内存里的运行时状态：
+    /// 探测时刻、403 冷却与已读世代。世代号推进而非简单删除，使失效前已在途的旧探测回包必然作废。
+    fn forget_channel_runtime(&self, channel_id: &str) {
+        if channel_id.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.probe_at.lock() {
+            map.remove(channel_id);
+        }
+        if let Ok(mut map) = self.access_denied_until.lock() {
+            map.remove(channel_id);
+        }
+        if let Ok(mut map) = self.mark_epoch.lock() {
+            let epoch = map.entry(channel_id.to_string()).or_insert(0);
+            *epoch = epoch.wrapping_add(1);
+        }
+    }
+
+    /// 清掉某频道持久化运行时 + 对应内存态（频道失效 / 换成新频道时共用）。
+    fn clear_channel_runtime_with_maps(&self, state: &mut StoredUnread, channel_id: &str) {
+        clear_channel_runtime(state, channel_id);
+        self.forget_channel_runtime(channel_id);
+    }
+
     /// 快照：只有 count > 0 的成员出现。
     pub fn snapshot(&self) -> PocketUnreadBatch {
         let guard = self.lock();
@@ -855,7 +879,7 @@ impl UnreadTracker {
             if stored.channel_id.is_empty() {
                 return false;
             }
-            clear_channel_runtime(&mut guard, &stored.channel_id);
+            self.clear_channel_runtime_with_maps(&mut guard, &stored.channel_id);
             guard.channels.insert(
                 key,
                 StoredChannel {
@@ -881,7 +905,7 @@ impl UnreadTracker {
             return false;
         }
         if !stored.channel_id.is_empty() {
-            clear_channel_runtime(&mut guard, &stored.channel_id);
+            self.clear_channel_runtime_with_maps(&mut guard, &stored.channel_id);
         }
         guard.channels.insert(
             key,
@@ -994,7 +1018,7 @@ impl UnreadTracker {
             return true;
         }
         // 作废重解析：置空占位且 resolved_at = 0，下一轮立即重解析，不必等占位 TTL
-        clear_channel_runtime(&mut guard, &channel.channel_id);
+        self.clear_channel_runtime_with_maps(&mut guard, &channel.channel_id);
         guard.channels.insert(
             user_id.clone(),
             StoredChannel {
@@ -1068,7 +1092,7 @@ impl UnreadTracker {
             let mut guard = self.lock();
             let removed = guard.small_channels.remove(&user_id.to_string());
             if let Some(channel) = &removed {
-                clear_channel_runtime(&mut guard, &channel.channel_id);
+                self.clear_channel_runtime_with_maps(&mut guard, &channel.channel_id);
                 guard.small_discover_at.remove(&channel.server_id);
             }
             removed
@@ -1678,7 +1702,7 @@ impl UnreadTracker {
                         .map(|item| item.channel_id)
                         .filter(|channel_id| !channel_id.is_empty());
                     if let Some(previous) = previous {
-                        clear_channel_runtime(&mut guard, &previous);
+                        self.clear_channel_runtime_with_maps(&mut guard, &previous);
                     }
                     guard.small_channels.insert(
                         owner_key.clone(),
@@ -1721,7 +1745,7 @@ impl UnreadTracker {
                     }
                     if !list_ids.contains(stale.as_str()) {
                         guard.small_channels.remove(owner_key);
-                        clear_channel_runtime(&mut guard, &stale);
+                        self.clear_channel_runtime_with_maps(&mut guard, &stale);
                         dirty = true;
                         invalidated = true;
                         log_line(&format!(
@@ -1732,7 +1756,7 @@ impl UnreadTracker {
                     {
                         // 频道还在列表里但 room/info 正常回包且不是可归属聊天频道 = 不再是小房间，旧归属一并作废
                         guard.small_channels.remove(owner_key);
-                        clear_channel_runtime(&mut guard, &stale);
+                        self.clear_channel_runtime_with_maps(&mut guard, &stale);
                         dirty = true;
                         invalidated = true;
                         log_line(&format!(
@@ -1937,7 +1961,7 @@ impl UnreadTracker {
                 Some(key) => {
                     let channel = guard.small_channels.remove(&key);
                     if let Some(channel) = &channel {
-                        clear_channel_runtime(&mut guard, &channel.channel_id);
+                        self.clear_channel_runtime_with_maps(&mut guard, &channel.channel_id);
                         guard.small_discover_at.remove(&channel.server_id);
                     }
                     channel
@@ -2104,7 +2128,7 @@ impl UnreadTracker {
                     if guard.unread_channels.contains_key(&ch.channel_id) {
                         changed = true;
                     }
-                    clear_channel_runtime(&mut guard, &ch.channel_id);
+                    self.clear_channel_runtime_with_maps(&mut guard, &ch.channel_id);
                 }
                 dirty = true;
             }
@@ -2113,7 +2137,7 @@ impl UnreadTracker {
                     if guard.unread_channels.contains_key(&ch.channel_id) {
                         changed = true;
                     }
-                    clear_channel_runtime(&mut guard, &ch.channel_id);
+                    self.clear_channel_runtime_with_maps(&mut guard, &ch.channel_id);
                 }
                 dirty = true;
             }
@@ -4504,5 +4528,107 @@ mod tests {
         apply_read_alignment(&mut state, "ch", None);
         assert!(!state.seen_keys.contains_key("ch"));
         assert!(state.read_marks["ch"].msg_time > 0);
+    }
+
+    #[test]
+    fn invalidating_small_channel_clears_runtime_probe_cooldown_and_advances_epoch() {
+        let dir = std::env::temp_dir().join(format!(
+            "d48-unread-runtime-{}-{}",
+            std::process::id(),
+            rand::random::<u16>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracker = UnreadTracker::load(&dir);
+        {
+            let mut guard = tracker.lock();
+            guard.small_channels.insert(
+                "9".to_string(),
+                StoredChannel {
+                    server_id: "srv".to_string(),
+                    channel_id: "ch".to_string(),
+                    resolved_at: 1,
+                    fail_count: None,
+                    negative_source: None,
+                    gate: Some("question".to_string()),
+
+                    ..Default::default()
+                },
+            );
+            guard.unread_channels.insert(
+                "ch".to_string(),
+                ChannelUnread {
+                    count: 3,
+                    latest_time: 10,
+                },
+            );
+        }
+        tracker
+            .probe_at
+            .lock()
+            .unwrap()
+            .insert("ch".to_string(), Instant::now());
+        tracker
+            .access_denied_until
+            .lock()
+            .unwrap()
+            .insert("ch".to_string(), Instant::now() + Duration::from_secs(600));
+        tracker
+            .mark_epoch
+            .lock()
+            .unwrap()
+            .insert("ch".to_string(), 0);
+        assert!(tracker.access_denied("ch"));
+
+        assert!(tracker.invalidate_small_channel(9));
+        assert!(tracker.snapshot().rooms.is_empty());
+        assert!(!tracker.probe_at.lock().unwrap().contains_key("ch"));
+        assert!(
+            !tracker
+                .access_denied_until
+                .lock()
+                .unwrap()
+                .contains_key("ch")
+        );
+        assert!(!tracker.access_denied("ch"));
+        assert_eq!(tracker.current_epoch("ch"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_sync_updates_small_channel_and_clearing_gate_releases_access_cooldown() {
+        let dir = std::env::temp_dir().join(format!(
+            "d48-unread-gate-sync-{}-{}",
+            std::process::id(),
+            rand::random::<u16>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracker = UnreadTracker::load(&dir);
+        {
+            let mut guard = tracker.lock();
+            guard.small_channels.insert(
+                "9".to_string(),
+                StoredChannel {
+                    server_id: "srv".to_string(),
+                    channel_id: "ch".to_string(),
+                    closed: Some(false),
+                    ..Default::default()
+                },
+            );
+        }
+        tracker.mark_small_channel_access_denied("ch");
+        assert!(tracker.access_denied("ch"));
+
+        tracker.sync_small_channel_gate("ch", Some("chicken-leg"));
+        assert_eq!(
+            tracker.lock().small_channels["9"].gate.as_deref(),
+            Some("chicken-leg")
+        );
+        // 仍是明确门禁：不清权限拒绝冷却。
+        assert!(tracker.access_denied("ch"));
+
+        tracker.sync_small_channel_gate("ch", None);
+        assert!(tracker.lock().small_channels["9"].gate.is_none());
+        assert!(!tracker.access_denied("ch"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

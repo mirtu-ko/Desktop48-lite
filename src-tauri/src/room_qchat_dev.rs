@@ -91,9 +91,7 @@ fn normalize_query(raw: &Value) -> Result<NormalizedQuery, String> {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(value)) => {
             let trimmed = value.trim();
-            if trimmed == "0" {
-                String::new()
-            } else if trimmed.is_empty() {
+            if trimmed == "0" || trimmed.is_empty() {
                 String::new()
             } else if is_positive_id(trimmed) {
                 trimmed.to_string()

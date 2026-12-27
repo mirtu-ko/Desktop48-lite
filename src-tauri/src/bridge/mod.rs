@@ -137,6 +137,7 @@ pub const CHANNELS: &[&str] = &[
     "pocketGetServerDetail",
     "pocketGetRoomServerIcons",
     "pocketGetRoomPermissions",
+    "pocketInspectRoomChannel",
     "pocketGetRoomMessages",
     "pocketGetRoomEssenceMessages",
     "pocketGetRoomLastMessages",
@@ -220,6 +221,7 @@ const FLOAT_WINDOW_CHANNELS: &[&str] = &[
     // 直播弹幕发送前的成员房间禁言检测（channel 解析 + room/info 权限）
     "pocketGetRoomChannel",
     "pocketGetRoomPermissions",
+    "pocketInspectRoomChannel",
     "pocketDanmakuStart",
     "pocketDanmakuSend",
     "pocketDanmakuStop",
@@ -278,11 +280,11 @@ pub struct BridgeContext {
     /// 聊天室弹幕会话：按 chatroomId 复用连接，窗口只是订阅者。
     danmaku: crate::danmaku::DanmakuSessions,
     /// 房间域 HTTP 缓存（发言权限 30s / server 频道列表 5min）。
-    room_cache: crate::room::RoomCache,
+    room_cache: Arc<crate::room::RoomCache>,
     /// 房间 QChat 会话表（账号维度，按频道订阅）。
     room_qchat: crate::room_qchat::RoomQChatSessions,
     /// 房间未读检测（Rust 是唯一真相，渲染层只做镜像）。
-    unread: crate::unread::UnreadStore,
+    unread: Arc<crate::unread::UnreadStore>,
     /// B 站弹幕会话（按房间复用一条 WSS 连接）。
     danmaku_sessions: crate::bilibili_danmaku::DanmakuSessions,
     /// 下载 / 录制任务（内置 HLS / RTMP，事件广播给全部窗口）。
@@ -355,17 +357,33 @@ impl BridgeContext {
         // 未读按账号分文件：启动时挂载当前激活账号（旧版单文件会在这里迁入）。
         let active_account = pocket.active_account_id();
         let pocket = Arc::new(pocket);
+        let room_cache = Arc::new(crate::room::RoomCache::load(data_dir));
         let room_qchat = crate::room_qchat::RoomQChatSessions::new();
         {
-            let pocket = pocket.clone();
-            room_qchat.set_auth_expired_handler(Arc::new(move || pocket.expire()));
+            let auth_pocket = pocket.clone();
+            room_qchat.set_auth_expired_handler(Arc::new(move || auth_pocket.expire()));
+            room_qchat.set_room_access(room_cache.clone(), pocket.clone());
         }
-        let unread = crate::unread::UnreadStore::load(data_dir);
+        let unread = Arc::new(crate::unread::UnreadStore::load(data_dir));
         unread.set_active_account(
             (!active_account.is_empty()).then_some(active_account),
             true,
             false,
         );
+        {
+            // room/info 单一出口观察者：只有当前缓存回包才改门禁真相源；旧在途回包不得清掉新门禁 / 冷却。
+            let unread_for_inspect = unread.clone();
+            room_cache.set_inspect_listener(Some(Arc::new(move |channel_id, state| match state {
+                crate::room::RoomChannelState::Ok { .. } => {
+                    unread_for_inspect.sync_small_channel_gate(channel_id, None);
+                }
+                crate::room::RoomChannelState::Gated { gate, .. } => {
+                    unread_for_inspect
+                        .sync_small_channel_gate(channel_id, Some(gate.kind.as_str()));
+                }
+                crate::room::RoomChannelState::Missing { .. } => {}
+            })));
+        }
         // 出口闸门被任务下载器共用，先落地再分发
         let gate = Arc::new(net::NetGate::new());
         let bilibili_live = crate::bilibili_live::BilibiliLive::new(data_dir, bilibili_vault);
@@ -387,7 +405,7 @@ impl BridgeContext {
             bilibili_live,
             floats: crate::float_window::FloatWindows::new(),
             danmaku: crate::danmaku::DanmakuSessions::new(),
-            room_cache: crate::room::RoomCache::load(data_dir),
+            room_cache,
             room_qchat,
             unread,
             danmaku_sessions: crate::bilibili_danmaku::DanmakuSessions::new(),
@@ -808,6 +826,7 @@ impl BridgeContext {
             | "pocketGetServerDetail"
             | "pocketGetRoomServerIcons"
             | "pocketGetRoomPermissions"
+            | "pocketInspectRoomChannel"
             | "pocketGetRoomMessages"
             | "pocketGetRoomEssenceMessages"
             | "pocketGetRoomLastMessages"

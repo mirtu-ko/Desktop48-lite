@@ -18,6 +18,8 @@ const props = defineProps<{
   exhausted: boolean
   /** 房主名，仅用于图片预览/下载埋点 */
   roomName?: string
+  /** 房主 userId：串门成员 isMember 也可能为真，只有房主本人显示「房主」标 */
+  ownerUserId?: number | null
 }>()
 
 const emit = defineEmits<{
@@ -41,10 +43,14 @@ function shortTime(msgTime: number) {
 }
 
 /** 精华图片列表（保持列表序）：点开任一张后可在精华图片范围内左右切换 */
-const essenceImageUrls = computed(() =>
+const essenceImageItems = computed(() =>
   props.messages
     .filter(item => item.imageUrl)
-    .map(item => item.imageUrl as string),
+)
+const essenceImageUrls = computed(() => essenceImageItems.value.map(item => item.imageUrl as string))
+/** 按消息 id 索引：同一 URL 重复出现时各消息仍定位到自己的位置与命名元数据 */
+const essenceImageIndexById = computed(() =>
+  new Map(essenceImageItems.value.map((item, index) => [item.id, index])),
 )
 
 /** 与 essenceImageUrls 严格同序：预览左右切换后按 activeIndex 取当前这张的命名元数据 */
@@ -92,7 +98,7 @@ const essenceImageMetas = computed(() =>
             <div class="essence-body">
               <div class="essence-meta">
                 <span class="essence-nick" :class="{ 'is-member': item.isMember }">{{ item.nick }}</span>
-                <span v-if="item.isMember" class="essence-owner">房主</span>
+                <span v-if="item.isMember && (ownerUserId == null || item.userId === String(ownerUserId))" class="essence-owner">房主</span>
                 <span class="essence-time">
                   {{ shortTime(item.msgTime) }}
                 </span>
@@ -112,7 +118,7 @@ const essenceImageMetas = computed(() =>
                 :image-width="item.imageWidth"
                 :image-height="item.imageHeight"
                 :preview-list="essenceImageUrls"
-                :initial-index="essenceImageUrls.indexOf(item.imageUrl)"
+                :initial-index="essenceImageIndexById.get(item.id) ?? 0"
                 :name-metas="essenceImageMetas"
                 :max-width="300"
                 :max-height="260"

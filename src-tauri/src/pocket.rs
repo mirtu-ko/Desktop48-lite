@@ -2203,7 +2203,7 @@ fn build_account_list(content: &Value, state: &PocketAuthState) -> PocketAccount
 
 // ===== 回包与字段解析 =====
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Deserialize, Default, Clone, PartialEq)]
 pub struct Envelope {
     #[serde(default)]
     pub status: Option<i64>,

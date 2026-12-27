@@ -6,14 +6,16 @@
  */
 import type { BilibiliRoomHint } from '@common/bilibili-rooms'
 import type { LiveResultView } from '@renderer/services/live-result'
-import type { LoadFailureKind } from '@renderer/utils/live-stream'
-import type { LiveAnnouncement, PocketCohostUser, PocketDisableNotice, PocketRankUser } from '@renderer/utils/pocket-chat-message'
+import type { LiveAnnouncement, PocketCohostUser, PocketRankUser } from '@renderer/utils/pocket-chat-message'
 import type { PropType } from 'vue'
 import { formatBilibiliQnLabel } from '@common/bilibili-rooms'
 import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
 import { useBilibiliRoom } from '@renderer/composables/use-bilibili-room'
 import { useDanmakuLayer } from '@renderer/composables/use-danmaku-layer'
 import { useLiveDanmaku } from '@renderer/composables/use-live-danmaku'
+import { useLiveDanmakuCompose } from '@renderer/composables/live/use-live-danmaku-compose'
+import { useLiveRecovery } from '@renderer/composables/live/use-live-recovery'
+import type { LiveRecoverySource } from '@renderer/composables/live/use-live-recovery'
 import { useLivePanelExpansion, useLivePanelVisibility } from '@renderer/composables/use-live-panel-visibility'
 import { useLivePlayer } from '@renderer/composables/use-live-player'
 import { useLiveSession } from '@renderer/composables/use-live-session'
@@ -21,19 +23,15 @@ import useMediaDownload from '@renderer/composables/use-media-download'
 import { useMediaShortcuts } from '@renderer/composables/use-media-shortcuts'
 import { useOnlinePoll } from '@renderer/composables/use-online-poll'
 import { usePlayerControlsVisibility } from '@renderer/composables/use-player-controls-visibility'
-import { isShowLive } from '@renderer/composables/use-show-actions'
 import { useSleepBlocker } from '@renderer/composables/use-sleep-blocker'
-import { useStreamRetry } from '@renderer/composables/use-stream-retry'
 import { useVideoRotation } from '@renderer/composables/use-video-rotation'
-import Apis from '@renderer/services/apis'
 import EventBus from '@renderer/services/event-bus'
 import { loadLiveResult } from '@renderer/services/live-result'
-import { resolveMemberRoomChannel } from '@renderer/services/room-channel'
 import { danmakuPlacement, ensureDanmakuPlacement, setDanmakuPlacement } from '@renderer/stores/danmaku-placement'
 import { useLiveStatusStore } from '@renderer/stores/live-status'
 import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { debugLog, perfLog } from '@renderer/utils/debug'
-import { describeLoadFailure, getStreamRetryDelay, isEndedLiveDetail, isLiveEndedMessage, isLiveRemovedMessage, isRetryableStreamError, isRiskCooldownError, resolveRecordSourceUrl } from '@renderer/utils/live-stream'
+import { isLiveEndedMessage, isLiveRemovedMessage, resolveRecordSourceUrl } from '@renderer/utils/live-stream'
 import { startPerfSampler } from '@renderer/utils/perf-sampler'
 import { flushPlayDuration, markPlayDurationStarted } from '@renderer/utils/play-duration'
 import { formatMediaTime } from '@renderer/utils/time-format'
@@ -42,10 +40,10 @@ import { trackEvent } from '@renderer/utils/umami'
 import { formatViewNum } from '@renderer/utils/view-num'
 import { POCKET_DANMAKU_MAX_LENGTH } from '@common/live-danmaku'
 
-import { useDocumentVisibility, useIntervalFn, useOnline } from '@vueuse/core'
+import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
 
 import { ElMessage } from 'element-plus'
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import DanmakuBubbles from './DanmakuBubbles.vue'
 import LiveGiftPanel from './LiveGiftPanel.vue'
 import MiniControls from './MiniControls.vue'
@@ -85,13 +83,6 @@ const videoBoxRef = ref<HTMLElement | null>(null)
 const mediaLoading = ref(true)
 // 下播结束态：停流后画面切复盘卡片（官方 LiveCloseFragment 同构），用户点关闭才关窗
 const liveEnded = ref(false)
-/** 加载失败的唯一状态源：所有失败路径都走 markLoadFailed，按来源决定文案与恢复方式 */
-const loadFailureKind = ref<LoadFailureKind | null>(null)
-const loadFailed = computed(() => loadFailureKind.value !== null)
-const loadFailure = computed(() => loadFailureKind.value ? describeLoadFailure(loadFailureKind.value) : null)
-const isOnline = useOnline()
-/** 耗尽后的状态查询只跑一次：查询在途时拦住新到的 ERROR 事件 */
-let confirmingEnding = false
 /** 复盘数据（live/result）；null = 没拉到（未登录 / 接口失败），结束卡降级简版 */
 const liveResult = ref<LiveResultView | null>(null)
 /** 结束卡头像加载失败记账（按 userId）：回退用户名首字母 */
@@ -100,12 +91,14 @@ const failedEndAvatars = reactive(new Set<string>())
 const isManuallyUnmounted = ref(false)
 
 let livePlayTracked = false
-/** 当前本地播放地址对应的流是否已出过首帧（用于仅首帧前切 HLS 兜底） */
-let liveFrameSeen = false
 /** 本次播放会话起点（performance.now）：量首帧/恢复耗时 */
 let sessionStartedAt = 0
 /** 一次播放会话只报一条 live:end（下架等关窗路径不走 finishLiveEnded，需单独去重） */
 let liveEndTracked = false
+/** 前置句柄解除 session / player 回调对恢复状态机的初始化环引用；shallowRef 保证后置赋值能触发依赖刷新 */
+const recoveryHandle = shallowRef<ReturnType<typeof useLiveRecovery> | null>(null)
+/** 前向只读镜像：useLiveDanmakuCompose / 礼物入口在恢复状态机定义前就要读取加载失败态 */
+const loadFailed = computed(() => recoveryHandle.value?.loadFailed.value ?? false)
 
 /** live:end 归因：结束卡 / 下架 / 推送，不合并 */
 type LiveEndBy = 'detail' | 'error' | 'list' | 'push' | 'removed'
@@ -197,12 +190,8 @@ const danmakuRoomId = computed(() => (props.source === 'bilibili' ? props.bilibi
  * 重新打开也无需重连。
  */
 const danmakuEnabled = ref(true)
-// ── 弹幕输入（仅个人直播的已登录用户）────────────────────────────
-// 浮窗空间小，发送收成「胶囊按钮 + 底部输入条」，展开时把气泡层抬起（见下方 extraBottom）
-const composing = ref(false)
-const draft = ref('')
-const sending = ref(false)
-const inputRef = ref<HTMLInputElement | null>(null)
+// 弹幕输入（草稿 / 发送 / 禁言门控）见下方 useLiveDanmakuCompose：
+// 浮窗空间小，发送收成「胶囊按钮 + 底部输入条」，展开时把气泡层抬起（见下方 extraBottom）。
 // 摆放偏好是全局单例，读一次即可（两个播放器并发调用共用同一次 IPC）
 void ensureDanmakuPlacement()
 
@@ -244,13 +233,13 @@ const session = useLiveSession({
     debugLog('live', `①直播:首次详情获取失败 ${error}`)
     // B 站关注源多为接口风控/网络抖动，交给统一重试链；重试耗尽再进失败卡
     if (props.source === 'bilibili') {
-      scheduleSessionRetry(error)
+      recoveryHandle.value?.scheduleSessionRetry(error)
       return
     }
-    markLoadFailed('detail')
+    recoveryHandle.value?.markLoadFailed('detail')
   },
   // 回调依赖 retry/player，创建顺序成环，统一走提升的函数声明（见文件末尾）
-  onBeforeRebuild: rebuildMedia,
+  onBeforeRebuild: () => recoveryHandle.value?.rebuildMedia(),
   onSessionStart: beginSession,
 })
 
@@ -262,58 +251,6 @@ const { activeStreamSource, activeBilibiliQn } = session
 // 公告入口已提升到浮窗标题栏；播放器只上报状态，不再在画面上渲染公告面板。
 watch(announcement, (value: LiveAnnouncement | undefined) => emit('announcement', value ?? null), { immediate: true })
 const { activeBilibiliQualities, activeBilibiliMaxQn, preferredBilibiliQn, switchBilibiliQuality } = session
-
-// ── 成员房间禁言检测（限制直播弹幕发送）──────────────────────────
-// 与房间页（Rooms.vue）同一判据：room/info 的 userFunction.sendText === false 表示当前账号
-// 在该成员房间被禁言（房间级或个人禁言都被服务端合并进这个布尔值）。未知（未取到 / 接口失败 /
-// 没有成员房间）一律按可发言处理，交给服务端兜底——不能把「没查到」当成「被禁言」。
-const roomMuted = ref(false)
-/** 检测序号：换场 / 换号 / 重复检测时旧回包作废，不能覆盖新的禁言态 */
-let roomMuteToken = 0
-
-/**
- * 检测当前账号是否在（当前直播对应的）成员房间被禁言。
- * 仅个人直播有口袋弹幕与成员房间：房主 userId 来自直播详情，经 room-channel（与房间页 / 成员详情卡
- * 共用缓存的频道解析）拿到大房间频道后再拉 room/info 权限。
- */
-async function detectMemberRoomMute(): Promise<boolean | null> {
-  const token = ++roomMuteToken
-  const ownerId = ownerUserId.value
-  const account = pocketAccountKey(pocketAuthState.value)
-  if (props.source !== 'user' || !pocketAuthState.value.loggedIn || !ownerId) {
-    roomMuted.value = false
-    return false
-  }
-  let muted = false
-  try {
-    const channel = await resolveMemberRoomChannel(ownerId)
-    if (channel) {
-      const permission = await window.mainAPI.pocketGetRoomPermissions(channel.channelId)
-      // 房间关闭后 jump 退到直播频道（hasMsgBoard=false、userFunction 不可作禁言判据），
-      // 那不是成员房间本身，不能据此拦弹幕；正常房间只认 sendText === false
-      muted = permission?.hasMsgBoard !== false && permission?.sendText === false
-    }
-  }
-  catch (error) {
-    debugLog('live', `①直播:成员房间禁言检测失败，按可发言处理 ${error}`)
-  }
-  // 回包期间切场 / 换号 / 又发起了一轮检测：旧结论既不写回状态，也不作为发送拦截依据返回
-  if (token !== roomMuteToken || ownerUserId.value !== ownerId || pocketAccountKey(pocketAuthState.value) !== account)
-    return null
-  roomMuted.value = muted
-  return muted
-}
-
-// 房主 / 登录账号 / 直播来源变化即重检：登录态异步到达时也能从「未知」补成准确结论
-watch(
-  [ownerUserId, () => pocketAccountKey(pocketAuthState.value), () => props.source],
-  () => {
-    // 换身份 / 换场先回到「未知 = 可发言」，等新回包再落结论，避免旧禁言态残留
-    roomMuted.value = false
-    void detectMemberRoomMute()
-  },
-  { immediate: true },
-)
 
 /** 源角标：公演显示 48 源 / B 站源；B 站关注直播固定显示 B 站源；个人直播不显示 */
 const streamSourceLabel = computed(() => {
@@ -505,52 +442,8 @@ const endGift = computed(() => liveResult.value?.totalMoney || liveAllMoney.valu
 /** 榜单前三：与互动榜同构，头像/昵称/贡献值 */
 const endTopUsers = computed(() => liveResult.value?.topUsers.slice(0, 3) ?? [])
 
-/**
- * 被禁言/拉黑/踢出（DISABLE_SPEAK，官方 LiveStreamV2Fragment 同构）：
- * 踢出（官方消息版唯一动作）——targetId==本人才关播，非本人（含自己 ID 缺失）不动；
- * 禁言/拉黑（官方通知版语义，服务端若双发则经消息版到达）——门控后提示，
- * 禁言重取详情（刷新失败静默，不影响播放），拉黑关浮窗（不重取）
- */
-async function handleDisableSpeak(notice: PocketDisableNotice) {
-  const myId = pocketAuthState.value.userId
-  if (notice.op === 3) {
-    if (!myId || !notice.targetId || notice.targetId !== myId)
-      return
-    ElMessage.warning('你已经被踢出直播间')
-    emit('close')
-    return
-  }
-  // 通知版禁言/拉黑带 targetId 时只对本人生效（他人操作与我们无关）
-  if (notice.targetId && (!myId || notice.targetId !== myId))
-    return
-  // 门控：成员操作直接放行，管理员须是房主本人，其余不放行
-  if (notice.operatorType === 2) {
-    if (!ownerUserId.value || notice.operatorId !== ownerUserId.value)
-      return
-  }
-  else if (notice.operatorType !== 1) {
-    return
-  }
-  if (notice.op === 2) {
-    ElMessage.warning('你已被拉黑')
-    emit('close')
-    return
-  }
-  // 先收起输入并标记禁言，避免 watch(roomMuted) 再补一条同义提示
-  composing.value = false
-  roomMuted.value = true
-  ElMessage.warning('你已被禁言')
-  try {
-    const data = await session.fetchLiveDetail()
-    if (isManuallyUnmounted.value || liveEnded.value)
-      return
-    session.applyLiveDetail(data)
-  }
-  catch (error) {
-    debugLog('live', `①直播:禁言后重取详情失败 ${error}`)
-  }
-}
-
+// 前置句柄解除 useLiveDanmaku 回调对 compose（禁言 / 发送）的初始化环引用
+let composeHandle: ReturnType<typeof useLiveDanmakuCompose> | null = null
 const { danmakuItems, stop: stopDanmaku, sendBarrage, pocketStatus } = useLiveDanmaku({
   roomId: () => danmakuRoomId.value,
   liveId: () => props.liveId,
@@ -584,9 +477,9 @@ const { danmakuItems, stop: stopDanmaku, sendBarrage, pocketStatus } = useLiveDa
     if (allMoney !== undefined)
       liveAllMoney.value = allMoney
   },
-  onDisableSpeak: handleDisableSpeak,
+  onDisableSpeak: notice => void composeHandle?.handleDisableSpeak(notice),
   onLiveEnd: closeLiveEnded,
-  onLiveRestream: handleLiveRestream,
+  onLiveRestream: () => { void recoveryHandle.value?.handleLiveRestream() },
   onAnnouncement: session.notice.fromChat,
   onPocketReconnected: session.refreshLiveRoom,
 })
@@ -595,36 +488,6 @@ const { danmakuItems, stop: stopDanmaku, sendBarrage, pocketStatus } = useLiveDa
 function getDanmakuItems() {
   return danmakuItems.value
 }
-
-// ── 弹幕发送 ────────────────────────────────────────────────────
-// 发送走播放器已建立的同一条聊天室会话（13/6），因此入口只在「个人直播 + 已登录 +
-// 已拿到聊天室 ID」时出现；公演用的是 B 站弹幕，没有可写通道。隐藏消息不影响发送：
-// 会话一直在，按钮常驻，发出去的消息照样送达
-const canSendDanmaku = computed(() => props.source === 'user'
-  && pocketAuthState.value.loggedIn
-  && !!pocketChatroomId.value
-  && !liveEnded.value
-  && !loadFailed.value)
-/** 输入条展开态：隐藏消息时收起（气泡层已收，输入条没有落点）；禁言态同样不展开 */
-const danmakuComposeOpen = computed(() => canSendDanmaku.value && danmakuEnabled.value && composing.value && !roomMuted.value)
-
-/** 禁言提示节流：连点发送入口时只每 3s 提示一次，不堆一屏 toast */
-let roomMuteToastAt = 0
-function notifyRoomMuted(): void {
-  const now = Date.now()
-  if (now - roomMuteToastAt < 3000)
-    return
-  roomMuteToastAt = now
-  ElMessage.warning('你已被禁言，暂时不能发送弹幕')
-}
-
-// 检测到禁言时收起已展开的输入条并告知原因（例如输入到一半被禁言）
-watch(roomMuted, (muted) => {
-  if (!muted || !composing.value)
-    return
-  composing.value = false
-  notifyRoomMuted()
-})
 
 // 礼物面板仅在登录后的个人直播和电台中提供，账号或场次变化时丢弃旧选择。
 const canGift = computed(() => props.source === 'user' && pocketAuthState.value.loggedIn && !liveEnded.value && !loadFailed.value)
@@ -638,6 +501,48 @@ watch(canGift, (allowed) => {
   if (!allowed && !giftPanel.value?.hasOrder)
     giftOpen.value = false
 }, { flush: 'sync' })
+
+// ── 弹幕输入与禁言门控（独立 composable，可直接单测）───────────────
+const compose = useLiveDanmakuCompose({
+  source: () => props.source,
+  ownerUserId,
+  pocketChatroomId,
+  realName,
+  danmakuEnabled,
+  liveEnded,
+  loadFailed,
+  isDisposed: isManuallyUnmounted,
+  pocketStatus,
+  sendBarrage,
+  isGiftSending: () => !!giftPanel.value?.sending,
+  closeGiftPanel: () => { giftOpen.value = false },
+  refreshDetailAfterMute: async () => {
+    const data = await session.fetchLiveDetail()
+    if (isManuallyUnmounted.value || liveEnded.value)
+      return
+    session.applyLiveDetail(data)
+  },
+  onCloseWindow: () => emit('close'),
+})
+composeHandle = compose
+
+const {
+  composing,
+  draft,
+  sending,
+  inputRef,
+  roomMuted,
+  canSendDanmaku,
+  danmakuComposeOpen,
+  toggleDanmakuCompose,
+  onComposeEnter,
+  submitDanmaku,
+} = compose
+
+/** 模板函数式 ref：解构出的 inputRef 不是模板编译器识别的顶层 ref，显式回写元素。 */
+function setDanmakuInputRef(el: unknown) {
+  inputRef.value = el instanceof HTMLInputElement ? el : null
+}
 
 function toggleGiftPanel() {
   if (giftPanel.value?.sending)
@@ -706,89 +611,6 @@ function onVideoPointerDown(event: PointerEvent) {
   composing.value = false
 }
 
-/** 展开/收起输入条；若房间消息当前处于隐藏态，点发送时一并开启消息层并聚焦 */
-function toggleDanmakuCompose() {
-  // 成员房间禁言：入口保留（点击给出原因），但不展开输入条；顺带后台复核一次，
-  // 禁言解除后按钮自动恢复可点，不会一直卡在旧的禁言态
-  if (roomMuted.value) {
-    composing.value = false
-    notifyRoomMuted()
-    void detectMemberRoomMute()
-    return
-  }
-  if (giftPanel.value?.sending)
-    return
-  giftOpen.value = false
-  const willOpen = !danmakuComposeOpen.value
-  composing.value = willOpen
-  if (willOpen) {
-    if (!danmakuEnabled.value)
-      danmakuEnabled.value = true
-    // 展开时后台复核一次：进房时的结论可能已过缓存窗口，期间新加的禁言不应等发送才被拦
-    void detectMemberRoomMute()
-    void nextTick(() => inputRef.value?.focus())
-  }
-}
-
-/**
- * 回车发送：输入法组词中的回车只用于选词，不能当发送。
- * 不用模板的 .prevent：组词态下 preventDefault 会让部分输入法无法上屏候选词。
- */
-function onComposeEnter(event: KeyboardEvent) {
-  if (event.isComposing)
-    return
-  event.preventDefault()
-  void submitDanmaku()
-}
-
-/** 发弹幕上报：starName 是唯一业务维度，reason 仅失败时带 */
-function trackDanmakuSend(result: 'ok' | 'fail', reason?: 'not-connected' | 'error') {
-  trackEvent('danmaku:send', { starName: realName.value, result, ...(reason ? { reason } : {}) })
-}
-
-/**
- * 发送：成功后清空输入但不收起（便于连发）。气泡在发送成功时即上屏（见 sendBarrage），
- * 不等 13/7 回推。失败提示交 Rust 的文案（未连接 / 超长 / 服务端拒绝各有明确说法）。
- */
-async function submitDanmaku() {
-  const content = draft.value.trim()
-  if (!content || sending.value)
-    return
-  if (pocketStatus.value !== 'connected') {
-    trackDanmakuSend('fail', 'not-connected')
-    ElMessage.warning('互动消息尚未连接，请稍后再试')
-    return
-  }
-  if (roomMuted.value) {
-    composing.value = false
-    notifyRoomMuted()
-    return
-  }
-  sending.value = true
-  try {
-    // 发言时再检测一次：既拦住「知道禁言后仍点击」，也捕获输入期间刚被禁言的情况；
-    // 返回 null 表示检测在途时已切场 / 换号 / 发起新检测，直接跳过本次发送且不误弹禁言提示
-    const muted = await detectMemberRoomMute()
-    if (muted === null)
-      return
-    if (muted) {
-      composing.value = false
-      notifyRoomMuted()
-      return
-    }
-    await sendBarrage(content)
-    draft.value = ''
-    trackDanmakuSend('ok')
-  }
-  catch (error) {
-    trackDanmakuSend('fail', 'error')
-    ElMessage.error(error instanceof Error ? error.message : String(error))
-  }
-  finally {
-    sending.value = false
-  }
-}
-
 watch(shortcutHint, (hint) => {
   if (hint)
     revealControls()
@@ -825,228 +647,65 @@ const player = useLivePlayer({
   mediaLoading,
   onCanPlay: onPlayerCanPlay,
   onLoadedMetadata: () => updateVideoDimensions(),
-  onError: handleStreamError,
+  onError: (reason, isNetwork) => recoveryHandle.value?.handleStreamError(reason, isNetwork),
 })
 
-// ── 断流重试状态机 ───────────────────────────────────────────────
+// ── 直播恢复状态机（独立 composable，适配 lite 的 HLS 兜底 / 电台 / 防休眠）──
 const { refreshLiveStatus } = useLiveStatusStore()
-const retry = useStreamRetry({
-  // 结束态后不再安排任何重试：停流触发的错误事件与在途 attempt 都必须失效
-  isDisposed: () => isManuallyUnmounted.value || liveEnded.value,
+const recovery = useLiveRecovery({
+  liveId: () => props.liveId,
+  source: () => props.source as LiveRecoverySource,
+  bilibiliRoomId: () => props.bilibiliRoomId,
+  realName,
+  isRadio,
+  chatroomId,
+  activeRtmpUrl,
+  hlsPlaybackUrl: () => hlsPlaybackUrl.value,
+  preferredBilibiliQn,
+  activeStreamSource,
   mediaLoading,
-  attempt: recoverStream,
-  onExhausted: handleRetryExhausted,
-  // 下播/不存在直接终止；风控/网络按退避时长重试
-  shouldRetry: isRetryableStreamError,
-  getDelayMs: (attempt, error) => getStreamRetryDelay(error, attempt),
+  liveEnded,
+  isDisposed: isManuallyUnmounted,
+  session: {
+    fetchLiveDetail: opts => session.fetchLiveDetail(opts),
+    applyLiveDetail: view => session.applyLiveDetail(view),
+    refreshLiveRoom: () => session.refreshLiveRoom(),
+    restartLiveStream: rtmpUrl => session.restartLiveStream(rtmpUrl),
+    stopStreamNow: () => session.stopStreamNow(),
+  },
+  player: {
+    setupPlayer: (path, format = 'flv') => player.setupPlayer(path, format),
+    destroyPlayer: () => player.destroyPlayer(),
+    resetMediaElement: () => player.resetMediaElement(),
+  },
+  refreshLiveStatus,
+  onEnded: by => finishLiveEnded(by),
+  onUnavailable: closeUnavailableLive,
+  releaseSleepBlocker,
+  acquireSleepBlocker: () => { void acquireSleepBlocker() },
 })
+recoveryHandle.value = recovery
 
-/** 首次会话失败时让重试链接手（B 站源网络/风控错误）；函数声明提升，供 session 回调调用 */
-function scheduleSessionRetry(error?: unknown) {
-  retry.schedule(error)
-}
+const {
+  retry,
+  loadFailure,
+  loadingView,
+  retryAfterStall,
+  mountPlayer,
+  usingHlsFallback,
+  resetStreamFormat,
+  stopStallTimer,
+} = recovery
 
-// ── B 站风控冷却倒计时 ──────────────────────────────────────────
-// 风控重试会等待主进程返回的冷却剩余时长（60s 级），等待期间每秒刷新剩余秒数，
-// 让加载提示明确展示「B 站风控冷却中，约 xx 秒后重试」。
-const retryCountdownNow = ref(Date.now())
-const retryCountdown = useIntervalFn(() => {
-  retryCountdownNow.value = Date.now()
-}, 1000, { immediate: false, immediateCallback: true })
-const riskRetryAt = computed(() => isRiskCooldownError(retry.lastError.value) ? retry.nextRetryAt.value : null)
-
-watch(riskRetryAt, (retryAt) => {
-  retryCountdown.pause()
-  if (retryAt === null)
-    return
-  stopStallTimer()
-  retryCountdown.resume()
-}, { immediate: true })
-
-const riskRetrySeconds = computed(() => {
-  const retryAt = riskRetryAt.value
-  if (retryAt === null)
-    return null
-  return Math.max(1, Math.ceil((retryAt - retryCountdownNow.value) / 1000))
-})
-
-// ── 加载失败态（唯一入口） ──────────────────────────────────────
-/** 离线时任何来源都归一为 offline，等网络恢复自动重建；同一来源重复进入不重复上报 */
-function markLoadFailed(kind: LoadFailureKind) {
-  if (liveEnded.value || isManuallyUnmounted.value)
-    return
-  const resolved: LoadFailureKind = isOnline.value ? kind : 'offline'
-  if (loadFailureKind.value === resolved)
-    return
-  loadFailureKind.value = resolved
-  stopStallTimer()
-  retry.clearTimer()
-  releaseSleepBlocker()
-  trackEvent('live:load-failed', { by: resolved })
-  debugLog('live', `①直播:加载失败（${resolved}），交出失败卡`)
-}
-
-function clearLoadFailure() {
-  loadFailureKind.value = null
-}
-
-/** 离线时的恢复尝试与状态查询都注定失败：直接进离线卡，省掉必然失败的请求 */
-function shortCircuitIfOffline(): boolean {
-  if (isOnline.value)
-    return false
-  markLoadFailed('offline')
-  return true
-}
-
-watch(isOnline, (online) => {
-  if (liveEnded.value || isManuallyUnmounted.value)
-    return
-  if (!online)
-    markLoadFailed('offline')
-  else if (loadFailureKind.value === 'offline')
-    void retryAfterStall()
-})
-
-// ── 起播看门狗 ──────────────────────────────────────────────────
-// mpegts 遇到异常流可能既不 canplay 也不派发 ERROR，mediaLoading 会一直转下去。
-// 15s 未出画自动重建一次（给上游推流恢复的机会），仍失败则交出可重试的失败卡。
-const STALL_TIMEOUT_MS = 15000
-const stallRecovering = ref(false)
-let stallRetries = 0
-let stallTimer: ReturnType<typeof setTimeout> | null = null
-
-function stopStallTimer() {
-  if (stallTimer) {
-    clearTimeout(stallTimer)
-    stallTimer = null
-  }
-}
-
-/** 每次挂载播放器都重新计时（首播 / 重建），出画即撤销 */
-function armStallWatchdog() {
-  stopStallTimer()
-  if (isManuallyUnmounted.value || liveEnded.value || loadFailed.value || riskRetryAt.value !== null)
-    return
-  stallTimer = setTimeout(() => {
-    stallTimer = null
-    // ERROR 重试链的每次重建都会重新计时，正常出画则直接撤销；
-    // 这里只兜住「既没出画也没任何错误事件」的静默卡顿
-    if (!mediaLoading.value || liveEnded.value || loadFailed.value || isManuallyUnmounted.value)
-      return
-    trackEvent('live:stall', { starName: realName.value, phase: stallRetries === 0 ? 'first' : 'after-rebuild' })
-    if (stallRetries >= 1) {
-      markLoadFailed('stream')
-      return
-    }
-    stallRetries += 1
-    stallRecovering.value = true
-    debugLog('live', '①直播:起播超时，自动重建直播流')
-    void recoverStream().catch((error) => {
-      debugLog('live', `①直播:起播重建失败 ${error}`)
-      if (isRiskCooldownError(error))
-        scheduleSessionRetry(error)
-      else
-        markLoadFailed('stream')
-    })
-  }, STALL_TIMEOUT_MS)
-}
-
-// ── 加载态文案 ──────────────────────────────────────────────────
-/**
- * 首播 / 断流重连 / 起播慢三档，模板不拼字符串。
- * 判据用 retryCount 而非 isRecoveringStream：后者在 attempt 成功后即复位，
- * 覆盖不到「已重建、等 canplay」那段，用户会在画面回来前又看到「正在加载直播」。
- */
-const loadingView = computed(() => {
-  if (riskRetrySeconds.value !== null)
-    return { label: '正在重新连接', hint: `B 站风控冷却中，约 ${riskRetrySeconds.value} 秒后重试` }
-  if (retry.retryCount.value > 0)
-    return { label: '正在重新连接', hint: '直播画面中断，正在恢复…' }
-  if (stallRecovering.value)
-    return { label: '加载较慢', hint: '正在重新连接直播源…' }
-  return { label: '正在加载直播', hint: '连接直播源中，请稍候' }
-})
-
-/** 失败卡上的手动重试：清状态后完整重建一次，看门狗随之重新计时 */
-async function retryAfterStall() {
-  clearLoadFailure()
-  stallRecovering.value = false
-  stallRetries = 0
-  // 耗尽后的重试预算要归零，否则下一次 ERROR 一进 schedule() 就又耗尽
-  retry.reset()
-  mediaLoading.value = true
-  void acquireSleepBlocker()
-  try {
-    await recoverStream()
-  }
-  catch (error) {
-    debugLog('live', `①直播:手动重试失败 ${error}`)
-    if (isRiskCooldownError(error))
-      scheduleSessionRetry(error)
-    else
-      markLoadFailed('stream')
-  }
-}
-
-/** 单次恢复尝试：拉详情 → 判状态 → 重建流（节奏由重试状态机安排） */
-async function recoverStream() {
-  // 详情请求和流解析期间由恢复链负责，旧播放器的起播计时器到此结束。
-  stopStallTimer()
-  if (shortCircuitIfOffline())
-    return
-  debugLog('live', `①直播:重试恢复尝试（第 ${retry.retryCount.value + 1} 次）`)
-  try {
-    const data = await session.fetchLiveDetail({ syncAnnouncement: true })
-    // 拉详情期间可能已进结束态（CLOSELIVE 与断流常结伴而来）：此时再重建就是把停掉的流拉回来
-    if (isManuallyUnmounted.value || liveEnded.value)
-      return
-    // 详情已转回放态：不能再把 VOD 地址喂给直播转流链
-    if (isEndedLiveDetail(data, props.source)) {
-      debugLog('live', '①直播:详情已转为回放，判定本场下播')
-      finishLiveEnded('detail')
-      return
-    }
-    session.applyLiveDetail(data)
-    if (!data.playStreamPath && props.source === 'user') {
-      debugLog('live', '①直播:重试时未返回可用播放地址')
-      throw new Error('未获取到直播播放地址')
-    }
-    if (props.source === 'user' && !chatroomId.value)
-      void session.refreshLiveRoom()
-    // 公演 B 站源可能没有 48 源地址（空串），仍交给会话按配置尝试 B 站后再回落
-    const started = await session.restartLiveStream(data.playStreamPath)
-    if (!started && !data.playStreamPath)
-      throw new Error('未获取到直播播放地址')
-  }
-  catch (error) {
-    // 下播瞬间回放尚未生成：进结束卡；内容被删除才关窗
-    if (error instanceof Error && isLiveEndedMessage(error.message)) {
-      debugLog('live', `①直播:重试时详情反馈「${error.message}」，判定本场下播`)
-      finishLiveEnded('error')
-      return
-    }
-    if (error instanceof Error && isLiveRemovedMessage(error.message)) {
-      debugLog('live', `①直播:重试时详情反馈「${error.message}」，关闭直播窗口`)
-      session.stopStreamNow()
-      closeUnavailableLive()
-      return
-    }
-    throw error
-  }
-}
-
-/** 会话启动（getLiveOne 开始）：复位 loading 与重试计数 */
+/** 会话启动（getLiveOne 开始）：复位 loading、重试预算与本轮流首帧标记 */
 function beginSession() {
   debugLog('live', `①直播会话开始（liveId=${props.liveId}, source=${props.source}），复位 loading 与重试计数`)
   sessionStartedAt = performance.now()
-  liveFrameSeen = false
-  mediaLoading.value = true
-  retry.reset()
-  // 换场 / 重开允许新会话重新上报终态
   liveEndTracked = false
+  recovery.beginSession()
 }
 
-/** canplay：加载完成，复位恢复态与重试预算并刷新视频尺寸 */
+/** canplay：加载恢复态复位由恢复链负责；这里保留首帧计时 / 播放埋点与媒体尺寸同步 */
 function onPlayerCanPlay() {
   debugLog('live', '①直播:播放就绪（canplay），复位恢复态与重试预算')
   perfLog('live-canplay', {
@@ -1058,12 +717,7 @@ function onPlayerCanPlay() {
     retries: retry.retryCount.value,
     streamSource: activeStreamSource.value,
   })
-  stopStallTimer()
-  stallRecovering.value = false
-  clearLoadFailure()
-  stallRetries = 0
-  retry.markRecovered()
-  liveFrameSeen = true
+  recovery.resetOnCanPlay()
   // 首次出画才算成功播放；断流重连后的 canplay 不重复计数
   if (!livePlayTracked) {
     livePlayTracked = true
@@ -1078,62 +732,6 @@ function onPlayerCanPlay() {
   if (!isRadio.value)
     updateVideoDimensions()
 }
-
-/** 重建流之前：清重试计时器、销毁播放器、复位媒体元素 */
-function rebuildMedia() {
-  debugLog('live', '①直播:重建流前清理（重试计时器/播放器实例/媒体元素）')
-  stopStallTimer()
-  retry.clearTimer()
-  player.destroyPlayer()
-  player.resetMediaElement()
-}
-
-/** B 站 FLV 首帧/网络失败后是否已切到 HLS 兜底（新会话地址变化时复位） */
-const usingHlsFallback = ref(false)
-
-/** 尝试切到 B 站 HLS 兜底；当前无 HLS 地址或已切过则返回 false 走原重试链 */
-function tryFallbackHls(): boolean {
-  // 仅首帧前失败才切 HLS；已出画后的网络/冻结/解码错误走原重试链，
-  // 避免播放中途把 FLV 静默换成 HLS（进度/缓冲行为不一致）。
-  if (liveFrameSeen || usingHlsFallback.value || !hlsPlaybackUrl.value)
-    return false
-  usingHlsFallback.value = true
-  debugLog('live', 'FLV 播放失败，切换 HLS 兜底')
-  mediaLoading.value = true
-  player.destroyPlayer()
-  mountPlayer(hlsPlaybackUrl.value, 'hls')
-  return true
-}
-
-/** 媒体元素/FLV 错误统一处理：网络错误保持 loading 重试，致命错误先销毁播放器 */
-function handleStreamError(reason: string, isNetwork: boolean) {
-  // 结束态、失败卡、状态查询在途都不再驱动自动重试：前两者已有明确归属，
-  // 查询在途时重复 schedule 会重复触发 onExhausted
-  if (liveEnded.value || loadFailed.value || confirmingEnding)
-    return
-  // 网络类错误随后会自动重试，这里只记发生频率
-  trackEvent('player:error', {
-    type: 'live',
-    network: isNetwork ? 'net' : 'other',
-    starName: realName.value,
-    liveId: props.liveId,
-  })
-  // B 站 FLV 候选全挂（媒体响应 404/超时）：先试 HLS 兜底，不消耗重试预算；
-  // HLS 也失败时 usingHlsFallback 已为 true，自然回到原重试链重新解析 FLV。
-  if (tryFallbackHls())
-    return
-  if (isNetwork) {
-    debugLog('live', `①直播:网络错误（${reason}），保持 loading 并重试`)
-    mediaLoading.value = true
-  }
-  else {
-    debugLog('live', `①直播:致命错误（${reason}），先销毁播放器再重试`)
-    player.destroyPlayer()
-    mediaLoading.value = false
-  }
-  retry.schedule()
-}
-
 /**
  * 进入下播结束态（官方 LiveCloseFragment 同构：停流后画面切结束卡，用户点关闭才关窗）。
  * 入口：CLOSELIVE 推送（仅登录用户）、详情/列表状态确认（游客同样可用）。
@@ -1172,125 +770,11 @@ async function enterLiveEnded() {
   }
 }
 
-/** 重试耗尽：查全站进行中列表确认是否下播，否则只报告加载失败 */
-function handleRetryExhausted() {
-  // 已进失败卡（如离线短路）就不必再查状态
-  if (confirmingEnding || loadFailed.value)
-    return
-  confirmingEnding = true
-  void confirmExhaustedEnding()
-}
-
-async function confirmExhaustedEnding() {
-  // 查询跨网络；期间网络恢复或手动重试会 reset 计数，旧结论须作废
-  const epoch = retry.retryCount.value
-  const isStale = () => retry.retryCount.value !== epoch || liveEnded.value || isManuallyUnmounted.value
-  try {
-    if (shortCircuitIfOffline())
-      return
-    debugLog('live', `①直播:重试耗尽（${retry.retryCount.value} 次），核对直播状态`)
-    if (props.source === 'user') {
-      try {
-        const ongoing = await refreshLiveStatus(true)
-        if (isStale())
-          return
-        if (!ongoing.some(item => String(item.liveId) === String(props.liveId))) {
-          debugLog('live', '①直播:进行中列表已无本场，判定下播')
-          finishLiveEnded('list')
-          return
-        }
-        debugLog('live', '①直播:本场仍在进行中列表，按加载失败处理')
-      }
-      catch (error) {
-        debugLog('live', `①直播:直播状态查询失败，按加载失败处理 ${error}`)
-      }
-    }
-    else if (props.source === 'open') {
-      try {
-        const content = await Apis.openLives(0, '0', false, { silent: true })
-        if (isStale())
-          return
-        const matched = (content.liveList || []).find(item => String(item.liveId) === String(props.liveId))
-        if (!matched || !isShowLive(matched)) {
-          debugLog('live', '①直播:公演排期列表已无本场进行中，判定下播')
-          finishLiveEnded('list')
-          return
-        }
-        debugLog('live', '①直播:本场公演仍在进行中，按加载失败处理')
-      }
-      catch (error) {
-        debugLog('live', `①直播:公演状态查询失败，按加载失败处理 ${error}`)
-      }
-    }
-    if (isStale())
-      return
-    markLoadFailed('stream')
-  }
-  finally {
-    confirmingEnding = false
-  }
-}
-
 /** 主播下播（CLOSELIVE，官方收到即切结束态）：进结束态展示复盘，不再直接关窗 */
 function closeLiveEnded() {
   debugLog('live', `①直播:收到 CLOSELIVE，直播结束（liveId=${props.liveId}）`)
   // 走统一入口，避免推送路径漏报 live:end
   finishLiveEnded('push')
-}
-
-/**
- * 连麦/PK 换流信号（INFORM_PULL_STREAM）：推流地址主体不变、token 变，
- * 拉详情拿新 token 重建本地会话；地址没变则跳过（服务端推了信号但详情未变）。
- * 不走重试计数——重建失败才转重试链兜底；下播判决归 CLOSELIVE 与详情/列表状态确认
- */
-async function handleLiveRestream() {
-  debugLog('live', '①直播:收到换流信号（连麦/PK），拉详情换 token 重建流')
-  mediaLoading.value = true
-  try {
-    const data = await session.fetchLiveDetail({ syncAnnouncement: true })
-    if (isManuallyUnmounted.value || liveEnded.value)
-      return
-    // 换流期间若已转回放态，直接进下播结束卡，不把 VOD 地址喂给直播转流链
-    if (isEndedLiveDetail(data, props.source)) {
-      debugLog('live', '①直播:换流时详情已转为回放，判定本场下播')
-      finishLiveEnded('detail')
-      return
-    }
-    session.applyLiveDetail(data)
-    if (!data.playStreamPath && props.source === 'user') {
-      debugLog('live', '①直播:换流时未返回可用播放地址，转重试链兜底')
-      retry.schedule()
-      return
-    }
-    if (props.source === 'user' && !chatroomId.value)
-      void session.refreshLiveRoom()
-    if (props.source !== 'bilibili' && data.playStreamPath && data.playStreamPath === activeRtmpUrl.value) {
-      debugLog('live', '①直播:换流信号但详情地址未变，跳过重建')
-      mediaLoading.value = false
-      return
-    }
-    const started = await session.restartLiveStream(data.playStreamPath)
-    if (!started && !data.playStreamPath) {
-      debugLog('live', '①直播:换流时未返回可用播放地址，转重试链兜底')
-      retry.schedule()
-    }
-  }
-  catch (error) {
-    if (error instanceof Error && isLiveEndedMessage(error.message)) {
-      debugLog('live', `①直播:换流时详情反馈「${error.message}」，判定本场下播`)
-      finishLiveEnded('error')
-      return
-    }
-    if (error instanceof Error && isLiveRemovedMessage(error.message)) {
-      debugLog('live', `①直播:换流时详情反馈「${error.message}」，关闭直播窗口`)
-      session.stopStreamNow()
-      closeUnavailableLive()
-      return
-    }
-    // 换流期间详情失败不关窗（可能是瞬时抖动）：交给断流重试链兜底
-    debugLog('live', `①直播:换流重建失败，转重试链兜底 ${error}`)
-    retry.schedule()
-  }
 }
 
 // ── 录制 ─────────────────────────────────────────────────────────
@@ -1351,20 +835,6 @@ useMediaShortcuts({
   },
 })
 
-/** 挂载播放器；环境不支持所选格式时统一在此提示 */
-function mountPlayer(path: string, format: 'flv' | 'hls' = 'flv') {
-  if (!player.setupPlayer(path, format)) {
-    // 环境不支持 HTTP-FLV 时同样尝试 HLS 兜底（仅一次，避免循环）
-    if (format === 'flv' && tryFallbackHls())
-      return
-    ElMessage.error(format === 'hls' ? '当前环境不支持 HLS 直播播放' : '当前环境不支持 HTTP-FLV 直播播放')
-    return
-  }
-  // 空地址时播放器并未挂载，等真正拿到本地地址再开始计时
-  if (path)
-    armStallWatchdog()
-}
-
 /** 续播：浮窗回到前台 / 重新挂载时按播放器现存状态恢复 */
 async function resumeLive() {
   if (isManuallyUnmounted.value)
@@ -1424,8 +894,7 @@ onMounted(() => {
     (newPath) => {
       if (isManuallyUnmounted.value)
         return
-      usingHlsFallback.value = false
-      liveFrameSeen = false
+      resetStreamFormat()
       mountPlayer(newPath)
     },
     { immediate: true },
@@ -1440,8 +909,7 @@ onUnmounted(() => {
   livePerfSampler = null
   // 先 dispose：所有在途异步回包（详情响应、开会话响应）立即失效
   session.dispose()
-  stopStallTimer()
-  retry.clearTimer()
+  recovery.disposeRecovery()
   clearQualityMenuTimer()
   elapsedTimer.pause()
   if (playerWatchStopHandle) {
@@ -1506,7 +974,7 @@ onUnmounted(() => {
            回车发送、Esc 收起；正文长度上限与 Rust 侧校验同源 -->
       <div v-if="danmakuComposeOpen" class="danmaku-compose">
         <input
-          ref="inputRef"
+          :ref="setDanmakuInputRef"
           v-model="draft"
           class="danmaku-compose__input"
           type="text"

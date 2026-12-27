@@ -9,8 +9,9 @@ import MemberDetailCard from '@renderer/components/ui/MemberDetailCard.vue'
 import ShowCard from '@renderer/components/ui/ShowCard.vue'
 import CardSkeletonGrid from '@renderer/components/ui/skeleton/CardSkeletonGrid.vue'
 import { useLiveIdle } from '@renderer/composables/use-live-idle'
+import { createLiveMemberInfoCache } from '@renderer/composables/use-live-member-info-cache'
 import { useMemberDetail } from '@renderer/composables/use-member-detail'
-import { enrichLiveItem, usePagedLiveList } from '@renderer/composables/use-paged-live-list'
+import { enrichLiveItem } from '@renderer/composables/use-paged-live-list'
 import {
   isShowLive,
   MAX_ONGOING_SHOWS,
@@ -23,7 +24,8 @@ import useFloatPlayersStore from '@renderer/stores/float-players'
 import { LIVE_STATUS_POLL_MS, useLiveStatusStore } from '@renderer/stores/live-status'
 import { useBlockedMembersStore, useFollowedMembersStore } from '@renderer/stores/member-flags'
 import { debugLog } from '@renderer/utils/debug'
-import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import Tools from '@renderer/utils/tools'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 const route = useRoute()
@@ -38,7 +40,7 @@ const { onShowClick } = useShowActions()
 // 关注与屏蔽名单：模块级共享状态（与成员页共用同一份），页面被 keep-alive 缓存，
 // 屏蔽与关注变更均直接驱动当前列表就地响应，无需等下次翻页或手动刷新
 const { followedMembers, refreshFollowedMembers, isFollowed } = useFollowedMembersStore()
-const { isBlocked } = useBlockedMembersStore()
+const { ensureBlockedLoaded, isBlocked } = useBlockedMembersStore()
 const { lastFetchedAt, refreshLiveStatus, removeLive, acquireLiveStatusPolling } = useLiveStatusStore()
 
 // 成员详情卡片：点卡片上的成员名打开，详情按 userId 反查（数据源见 stores/member-directory）
@@ -52,17 +54,20 @@ const {
   toggleBlockMember,
 } = useMemberDetail()
 
-// 列表滚动容器：绑给模板，并交给 usePagedLiveList 做回顶与触底判定
+// 列表滚动容器：手动刷新 / 空态唤醒回到顶部；全量列表一次取完，不再分页触底
 const liveScrollRef = ref<any>(null)
 
-/** 下一次首页加载是否强制刷新共享直播状态，以及是否静默（后台切回/空态唤醒不弹错误提示） */
-let pendingForceRefresh = false
-let pendingSilentRefresh = false
 /** 本页最近一次成功同步到共享 store 的时刻：onActivated 用来判断切回时是否过期 */
 let lastSyncedAt = 0
 /** 页面可见时持有共享直播轮询（列表与空态共用一套 180s 定时）。 */
 const pageActive = ref(false)
 let releaseLiveStatusPolling: (() => void) | null = null
+
+/** 会话级成员信息缓存：刷新 / 软刷新复用同批在播成员，成员库更新或换号时清空。 */
+const memberInfoCache = createLiveMemberInfoCache()
+function onMembersUpdated(): void {
+  memberInfoCache.clear()
+}
 
 function syncLiveStatusPolling() {
   if (pageActive.value) {
@@ -75,31 +80,11 @@ function syncLiveStatusPolling() {
   }
 }
 
-// 分页状态与触底加载：复用 useLiveStatusStore 全量拉取，避免手动刷新或空态唤醒重复打 Apis.lives
-const {
-  list: liveList,
-  loading,
-  noMore,
-  loadFailed,
-  onInfiniteScroll,
-  getList: getLiveList,
-  refreshFromTop,
-} = usePagedLiveList({
-  scrollbarRef: liveScrollRef,
-  loadPage: async () => {
-    const force = pendingForceRefresh
-    const silent = pendingSilentRefresh
-    pendingForceRefresh = false
-    pendingSilentRefresh = false
-    const items = await refreshLiveStatus(force, { silent })
-    lastSyncedAt = lastFetchedAt.value || Date.now()
-    return { next: '0', liveList: items }
-  },
-  // 封面/日期/成员信息补全：与回放页共用 enrichLiveItem，成员查询失败逐条容错
-  processItem: item => enrichLiveItem(item, 'fallback'),
-  stopOnError: false,
-})
-
+/** 直播列表全量数据：shallowRef 避免为不可变快照逐项创建深层代理 */
+const liveList = shallowRef<LiveListItemView[]>([])
+const loading = ref(false)
+const loadFailed = ref(false)
+let liveListRequestSeq = 0
 /** 手动刷新递增，让同一封面的失败图也强制重新请求 */
 const imageVersion = ref(0)
 /** 列表是否已至少完成一次加载：首屏骨架与空态 / 错误态的分界 */
@@ -111,14 +96,44 @@ const listSettled = ref(false)
  */
 const lastLoadFailed = ref(false)
 
-// loading 只会被最新一次请求收回（见 use-paged-list），过期请求不会误触这里。
-// flush: 'sync'：即便请求在同一 tick 内 true → false，也不会被调度合并成「没变化」而漏记
-watch(loading, (isLoading) => {
-  if (isLoading)
-    return
-  listSettled.value = true
-  lastLoadFailed.value = loadFailed.value
-}, { flush: 'sync' })
+/** 拉取全量在播列表并补全展示信息；序号拦截乱序回包，软刷新失败保留旧列表 */
+async function loadLiveList({ force = false, silent = false }: { force?: boolean, silent?: boolean } = {}): Promise<void> {
+  const seq = ++liveListRequestSeq
+  loading.value = true
+  loadFailed.value = false
+  try {
+    const [items] = await Promise.all([
+      refreshLiveStatus(force, { silent }),
+      ensureBlockedLoaded(),
+    ])
+    if (seq !== liveListRequestSeq)
+      return
+    lastSyncedAt = lastFetchedAt.value || Date.now()
+    const unblocked = items.filter(item => !isBlocked(item.userInfo?.userId))
+    // 封面 / 日期 / 成员信息补全：与回放页共用 enrichLiveItem；成员信息走本页会话缓存，失败逐条容错不写缓存
+    const enriched = await Promise.all(unblocked.map(item =>
+      enrichLiveItem(item, 'fallback', () => memberInfoCache.get(Tools.normalizeUserId(item.userInfo.userId))),
+    ))
+    if (seq !== liveListRequestSeq)
+      return
+    liveList.value = enriched
+  }
+  catch (e: any) {
+    if (seq !== liveListRequestSeq)
+      return
+    loadFailed.value = true
+    debugLog('list', `直播列表加载失败: ${e?.message || e}`)
+  }
+  finally {
+    if (seq === liveListRequestSeq) {
+      loading.value = false
+      listSettled.value = true
+      lastLoadFailed.value = loadFailed.value
+    }
+  }
+}
+/** 全量列表一次取完：落定且不在刷新时展示「没有更多直播了」 */
+const noMore = computed(() => listSettled.value && !loading.value)
 
 /** 已过滤本地屏蔽成员的可见直播列表：在详情卡内屏蔽/取消屏蔽成员时就地生效 */
 const visibleLiveList = computed(() => liveList.value.filter(item => !isBlocked(item.userInfo?.userId)))
@@ -283,9 +298,8 @@ function onLiveUnavailable(liveId: string) {
 // forceLiveStatus=false 用于空态唤醒或切回同步，直接复用共享 store 缓存，零重复请求。
 function refreshList(forceLiveStatus = true, silent = false) {
   imageVersion.value += 1
-  pendingForceRefresh = forceLiveStatus
-  pendingSilentRefresh = silent
-  void refreshFromTop({ keepList: true })
+  liveScrollRef.value?.setScrollTop?.(0)
+  void loadLiveList({ force: forceLiveStatus, silent })
   // 空态或列表态少直播时同步刷新公演排期，手动刷新可立即感知公演开演/结束
   if (viewState.value === 'idle' || needOngoingShows.value) {
     void refreshShows(forceLiveStatus)
@@ -315,10 +329,11 @@ watch(lastFetchedAt, (at) => {
 
 onMounted(() => {
   activatePage()
-  // getLiveList 内部收敛了所有异常（失败也 resolve）；首屏落定由上方 watch(loading) 标记
-  void getLiveList()
+  // loadLiveList 内部收敛所有异常；首屏落定由 finally 标记
+  void loadLiveList()
   refreshFollowedMembers()
   EventBus.on('live-unavailable', onLiveUnavailable)
+  EventBus.on('members-updated', onMembersUpdated)
   // 双击底部 Dock 的直播项（根组件广播）：回顶由根组件做，这里只负责刷新当前可见的列表
   EventBus.on('lives-refresh', onLivesRefresh)
 })
@@ -342,6 +357,7 @@ onDeactivated(deactivatePage)
 onUnmounted(() => {
   deactivatePage()
   EventBus.off('live-unavailable', onLiveUnavailable)
+  EventBus.off('members-updated', onMembersUpdated)
   EventBus.off('lives-refresh', onLivesRefresh)
 })
 </script>
@@ -507,7 +523,6 @@ onUnmounted(() => {
         ref="liveScrollRef"
         class="scrollbar-wrapper"
         :distance="10"
-        @end-reached="onInfiniteScroll"
       >
         <div class="card-grid">
           <div

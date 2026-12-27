@@ -1,4 +1,5 @@
 import type { LiveListContent, LiveListItem, LiveListItemView } from '@renderer/services/api-types'
+import type { MemberInfo } from '@preload/ipc-contract'
 import type { Ref } from 'vue'
 import type { UsePagedListOptions } from './use-paged-list'
 import { useBlockedMembersStore } from '@renderer/stores/member-flags'
@@ -74,11 +75,17 @@ export function usePagedLiveList({
  * memberError 决定成员查询失败时的行为：
  * - 'fallback'：成员置 null 并打错误日志（直播页逐条容错）
  * - 'throw'：向上抛出，交由 usePagedList 的 stopOnError 接管（回放页整批停止）
+ *
+ * 可选 resolveMember 允许调用方注入缓存 / 批量数据源；缺省直接走 getMemberInfo IPC。
  */
 export async function enrichLiveItem(
   item: LiveListItem,
   memberError: 'fallback' | 'throw' = 'throw',
+  resolveMember?: () => Promise<MemberInfo | null | undefined> | MemberInfo | null | undefined,
 ): Promise<LiveListItemView> {
+  const memberUserId = Tools.normalizeUserId(item.userInfo.userId)
+  const loadMember = resolveMember
+    ?? (() => window.mainAPI.getMemberInfo(memberUserId))
   const view: LiveListItemView = {
     ...item,
     cover: Tools.pictureUrls(item.coverPath),
@@ -87,7 +94,7 @@ export async function enrichLiveItem(
   }
   if (memberError === 'fallback') {
     try {
-      view.member = await window.mainAPI.getMemberInfo(Tools.normalizeUserId(view.userInfo.userId)) ?? null
+      view.member = await loadMember() ?? null
     }
     catch (e) {
       view.member = null
@@ -96,7 +103,7 @@ export async function enrichLiveItem(
     }
     return view
   }
-  view.member = await window.mainAPI.getMemberInfo(Tools.normalizeUserId(view.userInfo.userId)) ?? null
+  view.member = await loadMember() ?? null
   return view
 }
 

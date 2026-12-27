@@ -168,18 +168,17 @@ pub(crate) async fn dispatch(
         }
         "pocketGetRoomPermissions" => {
             let channel_id: String = arg(args, 0)?;
-            match crate::room::room_permissions(&ctx.room_cache, &ctx.pocket, &channel_id).await {
-                Ok(value) => {
-                    if !value.is_null() {
-                        ctx.unread.sync_small_channel_gate(&channel_id, None);
-                    }
-                    Ok(value)
-                }
-                Err(err) => {
-                    sync_small_gate_from_error(ctx, &channel_id, &err);
-                    Err(err)
-                }
-            }
+            crate::room::room_permissions(&ctx.room_cache, &ctx.pocket, &channel_id).await
+        }
+        // 房间频道统一状态查询（room/info）：权限 / 门禁 / 暗号题面 / 关闭态单出口。
+        // force=true 绕过 5 秒短缓存；门禁真相源由统一出口观察者同步（旧在途回包不会改写）。
+        "pocketInspectRoomChannel" => {
+            let channel_id: String = arg(args, 0)?;
+            let force: bool = arg(args, 1).unwrap_or(false);
+            let state =
+                crate::room::inspect_room_channel(&ctx.room_cache, &ctx.pocket, &channel_id, force)
+                    .await?;
+            Ok(state.to_value())
         }
         "pocketGetRoomMessages" => {
             let channel_id: String = arg(args, 0)?;
@@ -303,8 +302,18 @@ pub(crate) async fn dispatch(
         "pocketSendRoomMessage" => {
             let server_id: String = arg(args, 0)?;
             let channel_id: String = arg(args, 1)?;
+            let subscriber = caller_label(caller);
             ctx.room_qchat
-                .assert_write_allowed(&channel_id, &caller_label(caller))?;
+                .assert_write_allowed(&channel_id, &subscriber)?;
+            // 只允许发起窗口自己的普通、已确认订阅；只读预览或未订阅窗口不能借用同频道权限。
+            let Some(subscription) = ctx.room_qchat.confirmed_subscription(
+                &server_id,
+                &channel_id,
+                &subscriber,
+                Some(false),
+            ) else {
+                return Err("房间连接已失效，请重新进入房间".to_string());
+            };
             let text: String = arg(args, 2)?;
             let reply: Option<ReplyArgs> = arg(args, 3)?;
             let request_token = ctx
@@ -325,18 +334,73 @@ pub(crate) async fn dispatch(
                 reply.as_ref(),
                 &profile,
             )?;
-            let permissions =
-                crate::room::room_permissions(&ctx.room_cache, &ctx.pocket, &channel_id)
-                    .await
-                    .unwrap_or(Value::Null);
-            let cooldown = permissions
-                .get("cdTime")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
             // 等资料 / 权限期间若切换账号，旧会话已被 reset：不要拿旧输入继续发到新账号。
             if ctx.pocket.token().as_deref() != Some(request_token.as_str()) {
                 return Err("登录状态已变更，请重新进入房间".to_string());
             }
+            if ctx.room_qchat.confirmed_subscription(
+                &server_id,
+                &channel_id,
+                &subscriber,
+                Some(false),
+            ) != Some(subscription)
+            {
+                return Err("房间连接已变更，请重新进入房间".to_string());
+            }
+            // 发出前强制复核 room/info：门禁 / 关闭 / 禁言 / 频道归属变化都不能继续发。
+            let state =
+                crate::room::inspect_room_channel(&ctx.room_cache, &ctx.pocket, &channel_id, true)
+                    .await?;
+            if ctx.pocket.token().as_deref() != Some(request_token.as_str()) {
+                return Err("登录状态已变更，请重新进入房间".to_string());
+            }
+            if ctx.room_qchat.confirmed_subscription(
+                &server_id,
+                &channel_id,
+                &subscriber,
+                Some(false),
+            ) != Some(subscription)
+            {
+                return Err("房间连接已变更，请重新进入房间".to_string());
+            }
+            let (permission, closed) = match state {
+                crate::room::RoomChannelState::Ok {
+                    permission, closed, ..
+                } => (permission, closed),
+                crate::room::RoomChannelState::Gated { gate, .. } => {
+                    return Err(if gate.message.trim().is_empty() {
+                        "房间访问权限已变更".to_string()
+                    } else {
+                        gate.message
+                    });
+                }
+                crate::room::RoomChannelState::Missing { message } => return Err(message),
+            };
+            let echoed_channel = permission
+                .get("channelId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let echoed_server = permission
+                .get("serverId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if echoed_channel != channel_id
+                || (!echoed_server.is_empty() && echoed_server != server_id)
+            {
+                return Err("房间访问权限已变更".to_string());
+            }
+            if closed {
+                return Err("房间已关闭，不能发言".to_string());
+            }
+            if permission.get("sendText").and_then(Value::as_bool) != Some(true) {
+                return Err("当前房间禁止发言".to_string());
+            }
+            let cooldown = permission
+                .get("cdTime")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .map(|value| value as u64)
+                .unwrap_or(0);
             let accid = ctx
                 .room_qchat
                 .accid_for(&server_id, &channel_id)
@@ -346,7 +410,10 @@ pub(crate) async fn dispatch(
             let echo_ext = input.ext.clone();
             let msg_type = input.msg_type;
             let msg_id_client = input.msg_id_client.clone();
-            let result = ctx.room_qchat.send(input, cooldown).await?;
+            let result = ctx
+                .room_qchat
+                .send(input, cooldown, &subscriber, subscription)
+                .await?;
             // 回显一条本地消息：界面不用等服务端推送就能看到自己发的话。
             let message = json!({
                 "serverId": server_id,
@@ -376,8 +443,9 @@ pub(crate) async fn dispatch(
         }
         "pocketDeleteRoomMessage" => {
             let channel_id: String = arg(args, 0)?;
+            let subscriber = caller_label(caller);
             ctx.room_qchat
-                .assert_write_allowed(&channel_id, &caller_label(caller))?;
+                .assert_write_allowed(&channel_id, &subscriber)?;
             let msg_id_client: String = arg(args, 1)?;
             let msg_time: i64 = arg(args, 2)?;
             let request_token = ctx
@@ -389,6 +457,34 @@ pub(crate) async fn dispatch(
             if ctx.pocket.token().as_deref() != Some(request_token.as_str()) {
                 return Err("登录状态已变更，请重试".to_string());
             }
+            // 删除同样在等待凭证后复核权限、频道归属与账号代际；结果回来后再确认仍有写权限。
+            let state =
+                crate::room::inspect_room_channel(&ctx.room_cache, &ctx.pocket, &channel_id, true)
+                    .await?;
+            if ctx.pocket.token().as_deref() != Some(request_token.as_str()) {
+                return Err("登录状态已变更，请重试".to_string());
+            }
+            let permission = match state {
+                crate::room::RoomChannelState::Ok { permission, .. } => permission,
+                crate::room::RoomChannelState::Gated { gate, .. } => {
+                    return Err(if gate.message.trim().is_empty() {
+                        "房间访问权限已变更".to_string()
+                    } else {
+                        gate.message
+                    });
+                }
+                crate::room::RoomChannelState::Missing { message } => return Err(message),
+            };
+            if permission
+                .get("channelId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                != channel_id
+            {
+                return Err("房间访问权限已变更".to_string());
+            }
+            ctx.room_qchat
+                .assert_write_allowed(&channel_id, &subscriber)?;
             let envelope = ctx
                 .pocket
                 .post_room(

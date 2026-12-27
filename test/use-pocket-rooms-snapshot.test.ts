@@ -85,6 +85,8 @@ async function setup(options: SetupOptions = {}) {
     userId: id,
     channel: { serverId: `srv-${id}`, channelId: `ch-${id}` },
   })))
+  let roomBatchHandler: ((batch: any) => void) | undefined
+  const emptyMessages = async () => ({ messages: [], nextTime: 0 })
   const mainAPI = {
     pocketAuthExpired: vi.fn(() => () => {}),
     pocketAuthChanged: vi.fn(() => () => {}),
@@ -96,10 +98,47 @@ async function setup(options: SetupOptions = {}) {
     pocketGetRoomChannels: vi.fn(channels),
     pocketGetRoomLastMessages: vi.fn(async () => []),
     pocketGetRoomServerIcons: vi.fn(async () => []),
+    pocketGetRoomMessages: vi.fn(emptyMessages),
+    pocketGetRoomEssenceMessages: vi.fn(emptyMessages),
+    pocketGetRoomChannel: vi.fn(async (id: number) => ({ serverId: `srv-${id}`, channelId: `ch-${id}` })),
+    pocketRefreshSmallChannel: vi.fn(async () => null),
+    pocketCheckRoomAnswer: vi.fn(async () => ({ ok: true as const, via: 'server' as const })),
+    pocketGetServerDetail: vi.fn(async (serverId: string) => ({ serverId, channels: [] })),
+    pocketGetRoomPermissions: vi.fn(async (channelId: string) => ({
+      sendText: true,
+      sendGift: true,
+      cdTime: 0,
+      roomRole: '0',
+      followFlag: false,
+      hasMsgBoard: true,
+      channelId,
+      serverId: `srv-${channelId.replace(/^ch-/, '')}`,
+    })),
+    pocketInspectRoomChannel: vi.fn(async (channelId: string) => ({
+      status: 'ok' as const,
+      meta: { channelId, hasMsgBoard: true },
+      permission: {
+        sendText: true,
+        sendGift: true,
+        cdTime: 0,
+        roomRole: '0',
+        followFlag: false,
+        hasMsgBoard: true,
+        channelId,
+        serverId: `srv-${channelId.replace(/^ch-/, '')}`,
+      },
+      closed: false,
+    })),
     getRoomPreviews: vi.fn(async () => []),
     pocketRoomQChatEnter: vi.fn(async () => ({ ok: true })),
     pocketRoomQChatLeave: vi.fn(async () => {}),
-    pocketRoomBatch: vi.fn(() => () => {}),
+    pocketRoomBatch: vi.fn((handler: (batch: any) => void) => {
+      roomBatchHandler = handler
+      return () => {
+        if (roomBatchHandler === handler)
+          roomBatchHandler = undefined
+      }
+    }),
   }
   Object.defineProperty(window, 'mainAPI', { value: mainAPI, configurable: true, writable: true })
   vi.stubGlobal('localStorage', storageStub)
@@ -123,6 +162,7 @@ async function setup(options: SetupOptions = {}) {
     authStore,
     snapshotUtil,
     mainAPI,
+    emitRoomBatch: (batch: any) => roomBatchHandler?.(batch),
     owner,
     seedSnapshot,
     storage,
@@ -274,5 +314,432 @@ describe('use-pocket-rooms / 首屏快照生命周期', () => {
     expect(parsed).toHaveLength(1)
     expect(parsed[0].userId).toBe(10001)
     expect(parsed[0].preview).toBe('最新预览')
+  })
+})
+
+describe('use-pocket-rooms / 实时推送无法确认权限后的补拉', () => {
+  it('非当前频道的 sync-needed 被忽略；当前频道先复核 room/info，失败保持待同步，恢复后补拉并清除', async () => {
+    const ctx = await setup({ follows: async () => [10001] })
+    activeScope = ctx.scope
+    await ctx.api.load()
+    await ctx.api.selectRoom(10001)
+    await vi.waitFor(() => expect(ctx.api.qchatStatus.value).toBe('connected'))
+
+    const fetches = ctx.mainAPI.pocketGetRoomMessages
+    const inspections = ctx.mainAPI.pocketInspectRoomChannel
+    const before = fetches.mock.calls.length
+    const inspectionsBefore = inspections.mock.calls.length
+    const gap = { kind: 'sync-needed', serverId: 'srv-10001', channelId: 'ch-10001' } as const
+
+    // 别的频道 / server 的补拉信号不得触发当前房间请求。
+    ctx.emitRoomBatch({ ...gap, channelId: 'ch-other' })
+    ctx.emitRoomBatch({ ...gap, serverId: 'srv-other' })
+    await flush()
+    expect(inspections).toHaveBeenCalledTimes(inspectionsBefore)
+    expect(fetches).toHaveBeenCalledTimes(before)
+
+    // 复核网络异常：不把推送当消息显示，也不直接拉取；保持待同步。
+    inspections.mockRejectedValueOnce(new Error('请求超时'))
+    ctx.emitRoomBatch(gap)
+    await flush()
+    expect(inspections).toHaveBeenCalledTimes(inspectionsBefore + 1)
+    expect(inspections).toHaveBeenLastCalledWith('ch-10001', true)
+    expect(fetches).toHaveBeenCalledTimes(before)
+    expect(ctx.api.roomSyncPending.value).toBe(true)
+
+    // 下一轮复核确认 room/info ok 且归属正确，才 HTTP 补拉；成功后清 pending。
+    ctx.emitRoomBatch(gap)
+    await vi.waitFor(() => expect(fetches).toHaveBeenCalledTimes(before + 1))
+    expect(inspections).toHaveBeenCalledTimes(inspectionsBefore + 2)
+    expect(inspections).toHaveBeenLastCalledWith('ch-10001', true)
+    expect(ctx.api.roomSyncPending.value).toBe(false)
+  })
+
+  it('复核发现门禁 / 频道归属变化：拒绝补拉并保持待同步', async () => {
+    const ctx = await setup({ follows: async () => [10001] })
+    activeScope = ctx.scope
+    await ctx.api.load()
+    await ctx.api.selectRoom(10001)
+    await vi.waitFor(() => expect(ctx.api.qchatStatus.value).toBe('connected'))
+
+    const fetches = ctx.mainAPI.pocketGetRoomMessages
+    const before = fetches.mock.calls.length
+    ctx.mainAPI.pocketInspectRoomChannel.mockResolvedValueOnce({
+      status: 'ok',
+      meta: { channelId: 'ch-other', hasMsgBoard: true },
+      permission: {
+        sendText: true,
+        cdTime: 0,
+        roomRole: '0',
+        followFlag: false,
+        hasMsgBoard: true,
+        channelId: 'ch-other',
+        serverId: 'srv-10001',
+      },
+      closed: false,
+    } as any)
+    ctx.emitRoomBatch({ kind: 'sync-needed', serverId: 'srv-10001', channelId: 'ch-10001' })
+    await flush()
+    expect(fetches).toHaveBeenCalledTimes(before)
+    expect(ctx.api.roomSyncPending.value).toBe(true)
+  })
+
+  it('复核发现房间已关闭：不补拉消息，标记关闭并清除待同步', async () => {
+    const ctx = await setup({ follows: async () => [10001] })
+    activeScope = ctx.scope
+    await ctx.api.load()
+    await ctx.api.selectRoom(10001)
+    await vi.waitFor(() => expect(ctx.api.qchatStatus.value).toBe('connected'))
+    await flush()
+
+    const base = ctx.mainAPI.pocketInspectRoomChannel.getMockImplementation()!
+    ctx.mainAPI.pocketInspectRoomChannel.mockImplementation(async (channelId: string) => {
+      if (channelId !== 'ch-10001')
+        return base(channelId)
+      return {
+        status: 'ok' as const,
+        meta: { channelId, hasMsgBoard: false, serverId: 'srv-10001' },
+        permission: {
+          sendText: true,
+          sendGift: true,
+          cdTime: 0,
+          roomRole: '0',
+          followFlag: false,
+          hasMsgBoard: false,
+          channelId,
+          serverId: 'srv-10001',
+        },
+        closed: true,
+      }
+    })
+
+    const fetches = ctx.mainAPI.pocketGetRoomMessages
+    const before = fetches.mock.calls.length
+    ctx.emitRoomBatch({ kind: 'sync-needed', serverId: 'srv-10001', channelId: 'ch-10001' })
+    await flush()
+    expect(fetches).toHaveBeenCalledTimes(before)
+    expect(ctx.api.roomSyncPending.value).toBe(false)
+    expect(ctx.api.roomClosed.value).toBe(true)
+  })
+})
+
+describe('use-pocket-rooms / 小房间门禁原子状态机', () => {
+  const SMALL = 'ch-10001-small'
+
+  function okState(channelId: string, closed = false) {
+    return {
+      status: 'ok' as const,
+      meta: { channelId, hasMsgBoard: !closed, serverId: 'srv-10001' },
+      permission: {
+        sendText: true,
+        sendGift: true,
+        cdTime: 0,
+        roomRole: '0',
+        followFlag: false,
+        hasMsgBoard: !closed,
+        channelId,
+        serverId: 'srv-10001',
+      },
+      closed,
+    }
+  }
+
+  async function setupSmall() {
+    const ctx = await setup({ follows: async () => [10001] })
+    activeScope = ctx.scope
+    ctx.mainAPI.pocketRefreshSmallChannel.mockResolvedValue({
+      serverId: 'srv-10001',
+      channelId: SMALL,
+      closed: false,
+    })
+    return ctx
+  }
+
+  it('room/info 首次失败：unknown 阻塞普通进房，不拉小房间消息也不订阅 QChat；恢复后自动放行', async () => {
+    const ctx = await setupSmall()
+    const original = ctx.mainAPI.pocketInspectRoomChannel.getMockImplementation()!
+    let smallAvailable = false
+    ctx.mainAPI.pocketInspectRoomChannel.mockImplementation(async (channelId: string) => {
+      if (channelId === SMALL && !smallAvailable)
+        throw new Error('请求超时')
+      return okState(channelId)
+    })
+    await ctx.api.load()
+    await ctx.api.selectRoom(10001)
+    await flush()
+    await ctx.api.setViewMode('small')
+
+    expect(ctx.api.smallLocked.value).toBe(true)
+    expect(ctx.api.smallGateNotice.value?.kind).toBe('unknown')
+    expect(ctx.api.smallGateConfirmed.value).toBe(false)
+    expect(ctx.api.smallGateNotice.value?.message).toContain('无法确认')
+    expect(ctx.mainAPI.pocketGetRoomMessages.mock.calls.some(args => args[0] === SMALL)).toBe(false)
+    expect(ctx.mainAPI.pocketRoomQChatEnter.mock.calls.some(args => args[1] === SMALL)).toBe(false)
+
+    // 网络恢复：切走再回到小房间时重新查询；ok 快照解除未知锁并正常打开。之前失败不产生长期缓存。
+    smallAvailable = true
+    await ctx.api.setViewMode('room')
+    await ctx.api.setViewMode('small')
+    await vi.waitFor(() => expect(ctx.mainAPI.pocketGetRoomMessages.mock.calls.some(args => args[0] === SMALL)).toBe(true))
+    expect(ctx.api.smallLocked.value).toBe(false)
+    expect(ctx.api.smallGateNotice.value).toBeNull()
+    await vi.waitFor(() => expect(ctx.mainAPI.pocketRoomQChatEnter.mock.calls.some(args => args[1] === SMALL)).toBe(true))
+    expect(original).toBeDefined()
+  })
+
+  it('明确暗号问题：锁定等待作答，通过 force inspect 确认后才记录解锁并打开频道', async () => {
+    const ctx = await setupSmall()
+    let unlocked = false
+    const base = ctx.mainAPI.pocketInspectRoomChannel.getMockImplementation()!
+    ctx.mainAPI.pocketInspectRoomChannel.mockImplementation(async (channelId: string, force?: boolean) => {
+      if (channelId === SMALL && !unlocked) {
+        return {
+          status: 'gated' as const,
+          gate: { kind: 'question' as const, status: 2001, message: '' },
+          question: { questionId: 'q1', question: '暗号是什么？' },
+        }
+      }
+      return base(channelId, force)
+    })
+    ctx.mainAPI.pocketCheckRoomAnswer.mockImplementation(async () => {
+      unlocked = true
+      return { ok: true as const, via: 'server' as const }
+    })
+    await ctx.api.load()
+    await ctx.api.selectRoom(10001)
+    await flush()
+    await ctx.api.setViewMode('small')
+
+    expect(ctx.api.smallRequiresAnswer.value).toBe(true)
+    expect(ctx.api.smallGateConfirmed.value).toBe(true)
+    expect(ctx.api.smallQuestion.value).toEqual({ questionId: 'q1', question: '暗号是什么？' })
+    expect(ctx.mainAPI.pocketGetRoomMessages.mock.calls.some(args => args[0] === SMALL)).toBe(false)
+    expect(ctx.mainAPI.pocketRoomQChatEnter.mock.calls.some(args => args[1] === SMALL)).toBe(false)
+
+    const result = await ctx.api.unlockSmall('正确暗号')
+    expect(result).toEqual({ ok: true })
+    expect(ctx.api.smallLocked.value).toBe(false)
+    expect(ctx.api.smallQuestion.value).toBeNull()
+    expect(ctx.mainAPI.pocketCheckRoomAnswer).toHaveBeenCalledWith(SMALL, 'q1', '正确暗号')
+    expect(ctx.mainAPI.pocketInspectRoomChannel.mock.calls.some(args => args[0] === SMALL && args[1] === true)).toBe(true)
+    await vi.waitFor(() => expect(ctx.mainAPI.pocketGetRoomMessages.mock.calls.some(args => args[0] === SMALL)).toBe(true))
+  })
+
+  it('room/info ok + closed：显示关闭空态，不拉消息、不订阅 QChat', async () => {
+    const ctx = await setupSmall()
+    const base = ctx.mainAPI.pocketInspectRoomChannel.getMockImplementation()!
+    ctx.mainAPI.pocketInspectRoomChannel.mockImplementation(async (channelId: string, force?: boolean) => {
+      if (channelId === SMALL)
+        return okState(channelId, true)
+      return base(channelId, force)
+    })
+    await ctx.api.load()
+    await ctx.api.selectRoom(10001)
+    await flush()
+    await ctx.api.setViewMode('small')
+    await flush()
+
+    expect(ctx.api.smallRoomClosed.value).toBe(true)
+    expect(ctx.api.chatStatus.value).toBe('ready')
+    expect(ctx.api.messages.value).toEqual([])
+    expect(ctx.api.smallGateConfirmed.value).toBe(false)
+    expect(ctx.mainAPI.pocketGetRoomMessages.mock.calls.some(args => args[0] === SMALL)).toBe(false)
+    expect(ctx.mainAPI.pocketRoomQChatEnter.mock.calls.some(args => args[1] === SMALL)).toBe(false)
+  })
+
+  it('门禁复查发现房间已关闭：进入关闭空态，不拉消息也不再打开频道', async () => {
+    const ctx = await setupSmall()
+    let closed = false
+    const base = ctx.mainAPI.pocketInspectRoomChannel.getMockImplementation()!
+    ctx.mainAPI.pocketInspectRoomChannel.mockImplementation(async (channelId: string, force?: boolean) => {
+      if (channelId !== SMALL)
+        return base(channelId, force)
+      if (closed)
+        return okState(channelId, true)
+      return {
+        status: 'gated' as const,
+        gate: { kind: 'chicken-leg' as const, status: 2002, message: '最近30天内赠送过鸡腿礼物' },
+        question: null,
+      }
+    })
+    await ctx.api.load()
+    await ctx.api.selectRoom(10001)
+    await flush()
+    await ctx.api.setViewMode('small')
+    await flush()
+    expect(ctx.api.smallGateNotice.value?.kind).toBe('chicken-leg')
+
+    closed = true
+    window.dispatchEvent(new Event('focus'))
+    await vi.waitFor(() => expect(ctx.api.smallRoomClosed.value).toBe(true))
+    await flush()
+    expect(ctx.api.chatStatus.value).toBe('ready')
+    expect(ctx.api.messages.value).toEqual([])
+    expect(ctx.mainAPI.pocketGetRoomMessages.mock.calls.some(args => args[0] === SMALL)).toBe(false)
+    expect(ctx.mainAPI.pocketRoomQChatEnter.mock.calls.some(args => args[1] === SMALL)).toBe(false)
+  })
+
+  it('旧频道失效自动切到新频道时仍先过门禁：新频道需暗号则锁定且不拉消息', async () => {
+    const OLD = 'ch-10001-small-old'
+    const NEW = 'ch-10001-small-new'
+    const ctx = await setupSmall()
+    activeScope = ctx.scope
+    Object.assign(ctx.mainAPI, { pocketInvalidateSmallChannel: vi.fn(async () => {}) })
+    ctx.mainAPI.pocketRefreshSmallChannel.mockImplementation(async (_userId: number, force?: boolean) => ({
+      serverId: 'srv-10001',
+      channelId: force ? NEW : OLD,
+      closed: false,
+    }))
+    const base = ctx.mainAPI.pocketInspectRoomChannel.getMockImplementation()!
+    ctx.mainAPI.pocketInspectRoomChannel.mockImplementation(async (channelId: string, force?: boolean) => {
+      if (channelId === OLD)
+        return okState(OLD)
+      if (channelId === NEW) {
+        return {
+          status: 'gated' as const,
+          gate: { kind: 'question' as const, status: 2001, message: '' },
+          question: { questionId: 'q2', question: '新暗号是什么？' },
+        }
+      }
+      return base(channelId, force)
+    })
+    ctx.mainAPI.pocketGetRoomMessages.mockImplementation(async (channelId: string) => {
+      if (channelId === OLD)
+        throw new Error('频道不存在')
+      return { messages: [], nextTime: 0 }
+    })
+
+    await ctx.api.load()
+    await ctx.api.selectRoom(10001)
+    await flush()
+    await ctx.api.setViewMode('small')
+    await flush()
+
+    expect(ctx.api.smallChannel.value?.channelId).toBe(NEW)
+    expect(ctx.api.smallLocked.value).toBe(true)
+    expect(ctx.api.smallRequiresAnswer.value).toBe(true)
+    expect(ctx.api.smallQuestion.value).toEqual({ questionId: 'q2', question: '新暗号是什么？' })
+    expect(ctx.mainAPI.pocketGetRoomMessages.mock.calls.some(args => args[0] === NEW)).toBe(false)
+    expect(ctx.mainAPI.pocketRoomQChatEnter.mock.calls.some(args => args[1] === NEW)).toBe(false)
+  })
+
+  it('暗号确认期间换题：失败回写使用最新题面，不保留旧 questionId', async () => {
+    const ctx = await setupSmall()
+    let phase: 'initial' | 'confirm' = 'initial'
+    const base = ctx.mainAPI.pocketInspectRoomChannel.getMockImplementation()!
+    ctx.mainAPI.pocketInspectRoomChannel.mockImplementation(async (channelId: string, force?: boolean) => {
+      if (channelId !== SMALL)
+        return base(channelId, force)
+      const question = phase === 'confirm'
+        ? { questionId: 'q2', question: '新的暗号是什么？' }
+        : { questionId: 'q1', question: '旧暗号是什么？' }
+      return {
+        status: 'gated' as const,
+        gate: { kind: 'question' as const, status: 2001, message: '' },
+        question,
+      }
+    })
+    ctx.mainAPI.pocketCheckRoomAnswer.mockImplementation(async () => {
+      phase = 'confirm'
+      return { ok: true as const, via: 'server' as const }
+    })
+    await ctx.api.load()
+    await ctx.api.selectRoom(10001)
+    await flush()
+    await ctx.api.setViewMode('small')
+    expect(ctx.api.smallQuestion.value?.questionId).toBe('q1')
+
+    vi.useFakeTimers()
+    try {
+      const pending = ctx.api.unlockSmall('旧答案')
+      await vi.advanceTimersByTimeAsync(2_000)
+      const result = await pending
+      expect(result.ok).toBe(false)
+    }
+    finally {
+      vi.useRealTimers()
+    }
+    expect(ctx.api.smallQuestion.value).toEqual({ questionId: 'q2', question: '新的暗号是什么？' })
+  })
+
+  it('暗号确认期间房间关闭：返回失败并展示关闭态，不打开频道', async () => {
+    const ctx = await setupSmall()
+    let phase: 'initial' | 'confirm' = 'initial'
+    const base = ctx.mainAPI.pocketInspectRoomChannel.getMockImplementation()!
+    ctx.mainAPI.pocketInspectRoomChannel.mockImplementation(async (channelId: string, force?: boolean) => {
+      if (channelId !== SMALL)
+        return base(channelId, force)
+      if (phase === 'confirm')
+        return okState(channelId, true)
+      return {
+        status: 'gated' as const,
+        gate: { kind: 'question' as const, status: 2001, message: '' },
+        question: { questionId: 'q1', question: '暗号是什么？' },
+      }
+    })
+    ctx.mainAPI.pocketCheckRoomAnswer.mockImplementation(async () => {
+      phase = 'confirm'
+      return { ok: true as const, via: 'server' as const }
+    })
+    await ctx.api.load()
+    await ctx.api.selectRoom(10001)
+    await flush()
+    await ctx.api.setViewMode('small')
+    expect(ctx.api.smallRequiresAnswer.value).toBe(true)
+
+    const result = await ctx.api.unlockSmall('答案')
+    expect(result).toEqual({ ok: false, message: '房间已关闭' })
+    await flush()
+    expect(ctx.api.smallRoomClosed.value).toBe(true)
+    expect(ctx.api.chatStatus.value).toBe('ready')
+    expect(ctx.mainAPI.pocketGetRoomMessages.mock.calls.some(args => args[0] === SMALL)).toBe(false)
+    expect(ctx.mainAPI.pocketRoomQChatEnter.mock.calls.some(args => args[1] === SMALL)).toBe(false)
+  })
+})
+
+describe('use-pocket-rooms / 频道资料并发', () => {
+  it('同一 server 的迟到详情不得覆盖较新的结果或回写缓存', async () => {
+    const ctx = await setup({
+      follows: async () => [10001, 10002],
+      channels: async ids => ids.map(id => ({
+        userId: id,
+        channel: { serverId: 'srv-shared', channelId: `ch-${id}` },
+      })),
+    })
+    activeScope = ctx.scope
+    await ctx.api.load()
+    let resolveOld!: (value: any) => void
+    let resolveNew!: (value: any) => void
+    ctx.mainAPI.pocketGetServerDetail.mockImplementation((serverId: string) => {
+      if (serverId !== 'srv-shared')
+        return Promise.resolve({ serverId, channels: [] })
+      return new Promise((resolve) => {
+        if (!resolveOld)
+          resolveOld = resolve
+        else
+          resolveNew = resolve
+      })
+    })
+    const first = ctx.api.selectRoom(10001)
+    await flush()
+    const second = ctx.api.selectRoom(10002)
+    await flush()
+    resolveNew({
+      serverId: 'srv-shared',
+      channels: [{ channelId: 'ch-10002', channelName: '较新的详情' }],
+    })
+    await second
+    await flush()
+    expect(ctx.api.selectedServerMeta.value?.channels[0]?.channelName).toBe('较新的详情')
+
+    // 后完成但属于旧请求的回包必须被序号丢弃：既不替换当前展示，也不污染渲染层缓存。
+    resolveOld({
+      serverId: 'srv-shared',
+      channels: [{ channelId: 'ch-10001', channelName: '过期详情' }],
+    })
+    await first
+    await flush()
+    expect(ctx.api.selectedServerMeta.value?.channels[0]?.channelName).toBe('较新的详情')
+    expect(ctx.api.channelMetaLoading.value).toBe(false)
   })
 })

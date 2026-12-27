@@ -506,6 +506,29 @@ export interface PocketRoomGate {
   message: string
 }
 
+/** room/info channelInfo + userChatConfig 的通用频道元数据 */
+export interface PocketRoomChannelMeta {
+  channelId: string
+  channelName?: string
+  serverId?: string
+  ownerId?: number
+  ownerName?: string
+  bgImg?: string
+  channelPocketType?: number
+  pocketAccessMode?: number
+  hasMsgBoard: boolean | null
+  functionType?: string
+  serverType?: number
+  userChatConfigBgImg?: string
+  bubbleId?: string
+}
+
+/** room/info 统一状态契约（权限 / 门禁 / 暗号题面 / 关闭态单出口） */
+export type PocketRoomChannelState
+  = | { status: 'ok', meta: PocketRoomChannelMeta, permission: PocketRoomPermission, closed: boolean }
+    | { status: 'gated', gate: PocketRoomGate, question: PocketRoomQuestion | null }
+    | { status: 'missing', message: string }
+
 /** 暗号提交结果（主进程对端：pocket-auth.checkRoomAnswer） */
 export interface PocketRoomAnswerResult {
   ok: boolean
@@ -574,6 +597,7 @@ export type PocketRoomQChatStatus = 'connecting' | 'connected' | 'reconnecting' 
 /** 房间 QChat 事件批次（对端：pocket-room-qchat.ts，发给订阅了该账号房间会话的窗口） */
 export type PocketRoomBatch
   = | { kind: 'status', status: PocketRoomQChatStatus, message?: string }
+    | { kind: 'sync-needed', serverId: string, channelId: string }
     | { kind: 'message', message: PocketRoomQChatMessage }
 
 /** 回复态入参：被回复消息的摘要（msgIdClient 必填，服务端据此关联原消息） */
@@ -886,6 +910,8 @@ interface StaticIpcInvokeMap {
    * 未登录返回 null；小房间暗号未通过（status 2001）等失败 reject，调用方按「未知」处理。
    */
   pocketGetRoomPermissions: InvokeSpec<[channelId: string], PocketRoomPermission | null>
+  /** 房间频道状态统一查询（room/info：权限 / 门禁 / 暗号题面 / 关闭态）；force=true 绕过 5s 短缓存 */
+  pocketInspectRoomChannel: InvokeSpec<[channelId: string, force?: boolean], PocketRoomChannelState>
   /** 拉取房间频道消息（msgTime 倒序最新在前；nextTime 为更早历史游标，轮询传 0 拉最新） */
   pocketGetRoomMessages: InvokeSpec<[channelId: string, serverId: string, nextTime?: number, scope?: 'member' | 'all'], PocketRoomMessages>
   /** 拉取房间精华消息（房主/管理员置顶的那批；与消息范围无关，nextTime 0 = 没有更多） */
