@@ -1377,18 +1377,27 @@ mod tests {
             .dispatch("pocketBubbleSkin", &[json!("")])
             .await
             .unwrap_err();
-        assert!(err.contains("白名单"), "pocketBubbleSkin 应已路由到 danmaku: {err}");
+        assert!(
+            err.contains("白名单"),
+            "pocketBubbleSkin 应已路由到 danmaku: {err}"
+        );
 
         let err = ctx
             .dispatch("pocketEntryEffect", &[json!("")])
             .await
             .unwrap_err();
-        assert!(err.contains("白名单"), "pocketEntryEffect 应已路由到 danmaku: {err}");
+        assert!(
+            err.contains("白名单"),
+            "pocketEntryEffect 应已路由到 danmaku: {err}"
+        );
 
         let err = ctx
             .dispatch("pocketGiftEffect", &[json!({ "zipPath": "" })])
             .await
             .unwrap_err();
-        assert!(err.contains("白名单"), "pocketGiftEffect 应已路由到 danmaku: {err}");
+        assert!(
+            err.contains("白名单"),
+            "pocketGiftEffect 应已路由到 danmaku: {err}"
+        );
     }
 }
