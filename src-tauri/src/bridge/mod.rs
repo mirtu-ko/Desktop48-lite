@@ -130,6 +130,9 @@ pub const CHANNELS: &[&str] = &[
     "pocketDanmakuStart",
     "pocketDanmakuSend",
     "pocketDanmakuStop",
+    "pocketBubbleSkin",
+    "pocketEntryEffect",
+    "pocketGiftEffect",
     // 房间域（频道解析 / 状态统一查询 / 历史 / 精华 / 末条 / 发言删帖 + QChat 订阅）
     "pocketGetRoomChannel",
     "pocketGetRoomChannels",
@@ -224,6 +227,9 @@ const FLOAT_WINDOW_CHANNELS: &[&str] = &[
     "pocketDanmakuStart",
     "pocketDanmakuSend",
     "pocketDanmakuStop",
+    "pocketBubbleSkin",
+    "pocketEntryEffect",
+    "pocketGiftEffect",
     "danmakuStart",
     "danmakuStop",
     "bilibiliRoomInfos",
@@ -829,6 +835,9 @@ impl BridgeContext {
             | "pocketGetLiveRoom"
             | "pocketGetLiveResult"
             | "pocketDanmakuStop"
+            | "pocketBubbleSkin"
+            | "pocketEntryEffect"
+            | "pocketGiftEffect"
             | "roomAlbumDownload" => channels::danmaku::dispatch(self, channel, args, caller).await,
             // 房间域
             "pocketRefreshSmallChannel"
@@ -1359,5 +1368,27 @@ mod tests {
                 "播放窗白名单里的通道未注册: {channel}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn danmaku_rich_asset_channels_are_routed_to_danmaku_dispatcher() {
+        let ctx = context();
+        let err = ctx
+            .dispatch("pocketBubbleSkin", &[json!("")])
+            .await
+            .unwrap_err();
+        assert!(err.contains("白名单"), "pocketBubbleSkin 应已路由到 danmaku: {err}");
+
+        let err = ctx
+            .dispatch("pocketEntryEffect", &[json!("")])
+            .await
+            .unwrap_err();
+        assert!(err.contains("白名单"), "pocketEntryEffect 应已路由到 danmaku: {err}");
+
+        let err = ctx
+            .dispatch("pocketGiftEffect", &[json!({ "zipPath": "" })])
+            .await
+            .unwrap_err();
+        assert!(err.contains("白名单"), "pocketGiftEffect 应已路由到 danmaku: {err}");
     }
 }

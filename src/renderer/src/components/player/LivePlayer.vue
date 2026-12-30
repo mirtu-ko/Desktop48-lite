@@ -27,6 +27,7 @@ import { useSleepBlocker } from '@renderer/composables/use-sleep-blocker'
 import { useVideoRotation } from '@renderer/composables/use-video-rotation'
 import EventBus from '@renderer/services/event-bus'
 import { loadLiveResult } from '@renderer/services/live-result'
+import { danmakuDisplay, ensureDanmakuDisplay } from '@renderer/stores/danmaku-display'
 import { danmakuPlacement, ensureDanmakuPlacement, setDanmakuPlacement } from '@renderer/stores/danmaku-placement'
 import { useLiveStatusStore } from '@renderer/stores/live-status'
 import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
@@ -40,11 +41,13 @@ import { trackEvent } from '@renderer/utils/umami'
 import { formatViewNum } from '@renderer/utils/view-num'
 import { POCKET_DANMAKU_MAX_LENGTH } from '@common/live-danmaku'
 
-import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
+import { useDocumentVisibility, useEventListener, useIntervalFn } from '@vueuse/core'
 
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
-import DanmakuBubbles from './DanmakuBubbles.vue'
+import LiveDanmakuStream from './LiveDanmakuStream.vue'
+import LiveEntryEffectBanner from './LiveEntryEffectBanner.vue'
+import LiveGiftEffectOverlay from './LiveGiftEffectOverlay.vue'
 import LiveGiftPanel from './LiveGiftPanel.vue'
 import MiniControls from './MiniControls.vue'
 import PlayerLoading from './PlayerLoading.vue'
@@ -194,6 +197,7 @@ const danmakuEnabled = ref(true)
 // 浮窗空间小，发送收成「胶囊按钮 + 底部输入条」，展开时把气泡层抬起（见下方 extraBottom）。
 // 摆放偏好是全局单例，读一次即可（两个播放器并发调用共用同一次 IPC）
 void ensureDanmakuPlacement()
+void ensureDanmakuDisplay()
 
 // ── 已播时长（在线人数不走轮询，见下方 LIVEUPDATE）──────────────
 const elapsedTime = ref(0)
@@ -357,6 +361,8 @@ const danmakuRoomMissing = computed(() =>
 /** 弹幕开关：只切气泡层显隐，不断开连接 */
 function toggleDanmaku() {
   danmakuEnabled.value = !danmakuEnabled.value
+  if (!danmakuEnabled.value)
+    danmakuExpanded.value = false
 }
 
 // ── 互动榜单（口袋 LIVEUPDATE 消息）─────────────────────────────
@@ -444,7 +450,10 @@ const endTopUsers = computed(() => liveResult.value?.topUsers.slice(0, 3) ?? [])
 
 // 前置句柄解除 useLiveDanmaku 回调对 compose（禁言 / 发送）的初始化环引用
 let composeHandle: ReturnType<typeof useLiveDanmakuCompose> | null = null
-const { danmakuItems, stop: stopDanmaku, sendBarrage, pocketStatus } = useLiveDanmaku({
+/** 全屏礼物特效层与进场特效横幅层：由 useLiveDanmaku 回调入队，组件内串行播放。 */
+const giftEffectRef = ref<InstanceType<typeof LiveGiftEffectOverlay> | null>(null)
+const entryEffectRef = ref<InstanceType<typeof LiveEntryEffectBanner> | null>(null)
+const { danmakuItems, danmakuHistory, stop: stopDanmaku, sendBarrage, pocketStatus, setTrimAllowed } = useLiveDanmaku({
   roomId: () => danmakuRoomId.value,
   liveId: () => props.liveId,
   pocketRoomId: () => pocketChatroomId.value,
@@ -470,6 +479,8 @@ const { danmakuItems, stop: stopDanmaku, sendBarrage, pocketStatus } = useLiveDa
     if (!hadCohost)
       panelSource.value = 'cohost'
   },
+  onGiftEffect: effect => giftEffectRef.value?.enqueue(effect),
+  onEntryEffect: event => entryEffectRef.value?.enqueue(event),
   onLiveUpdate: ({ online, allMoney }) => {
     // 0 视为无效值不采纳：人数不会瞬间泄为 0，接了只会让显示消失
     if (online !== undefined && online > 0)
@@ -484,9 +495,24 @@ const { danmakuItems, stop: stopDanmaku, sendBarrage, pocketStatus } = useLiveDa
   onPocketReconnected: session.refreshLiveRoom,
 })
 
-/** 传给 DanmakuBubbles 的取值器：弹幕更新只重渲染气泡层，不带动 LivePlayer 模板整体重渲染 */
+/** 传给 LiveDanmakuStream 的取值器：弹幕更新只在弹幕层内部订阅，不带动整个播放器模板 */
 function getDanmakuItems() {
   return danmakuItems.value
+}
+
+function getDanmakuHistory() {
+  return danmakuHistory.value
+}
+
+const danmakuExpanded = ref(false)
+function setDanmakuExpanded(next: boolean) {
+  if (next && !showDanmaku.value)
+    return
+  if (danmakuExpanded.value === next)
+    return
+  if (next)
+    trackEvent('danmaku:mode')
+  danmakuExpanded.value = next
 }
 
 // 礼物面板仅在登录后的个人直播和电台中提供，账号或场次变化时丢弃旧选择。
@@ -535,6 +561,7 @@ const {
   canSendDanmaku,
   danmakuComposeOpen,
   toggleDanmakuCompose,
+  prefillDanmakuCompose,
   onComposeEnter,
   submitDanmaku,
 } = compose
@@ -561,7 +588,7 @@ const {
   onContainerLeave,
 } = usePlayerControlsVisibility({
   isFullscreen,
-  keepVisible: () => !playing.value || giftOpen.value || danmakuComposeOpen.value || mediaLoading.value || liveEnded.value,
+  keepVisible: () => !playing.value || giftOpen.value || danmakuComposeOpen.value || danmakuExpanded.value || mediaLoading.value || liveEnded.value,
 })
 
 function onActionsFocusOut(event: FocusEvent) {
@@ -604,12 +631,21 @@ function onVideoPointerDown(event: PointerEvent) {
   const target = event.target as HTMLElement | null
   if (giftOpen.value && !giftPanel.value?.sending && !target?.closest('.gift-panel, .gift-toggle'))
     giftOpen.value = false
+  if (danmakuExpanded.value && !target?.closest('.live-danmaku__box, .mini-controls, .player-actions, .danmaku-compose'))
+    danmakuExpanded.value = false
   if (!danmakuComposeOpen.value)
     return
-  if (target?.closest('.danmaku-compose, .mini-controls, .player-actions'))
+  if (target?.closest('.danmaku-compose, .mini-controls, .player-actions, .live-danmaku'))
     return
   composing.value = false
 }
+
+useEventListener(window, 'keydown', (event: KeyboardEvent) => {
+  if (event.isComposing)
+    return
+  if (event.key === 'Escape' && danmakuExpanded.value)
+    danmakuExpanded.value = false
+})
 
 watch(shortcutHint, (hint) => {
   if (hint)
@@ -958,17 +994,37 @@ onUnmounted(() => {
           @volumechange="onVolumeChange"
         />
       </div>
-      <!-- 直播弹幕（B 站公演源 + 口袋互动消息）：与 video-wrapper 同级，故不参与画面旋转；
-           left/width 由脚本锚画面左右（不越黑边），上下贴窗口（画面上下有黑边时照旧铺上去）。
-           加载中一并隐藏：加载蒙层要盖住全部浮层，气泡不悬在加载态上 -->
-      <div
-        v-show="showDanmaku && !mediaLoading && !liveEnded"
-        class="danmaku-list"
-        :class="{ 'is-compact': compact }"
-        :style="{ fontSize: `${danmakuFontSize}px`, ...danmakuPosition }"
-      >
-        <DanmakuBubbles :get-items="getDanmakuItems" :compact="compact" :plain="danmakuFloating" />
-      </div>
+      <!-- 直播弹幕（B 站公演源 + 口袋互动消息）：常驻可滚动列表，与 video-wrapper 同级，不参与画面旋转 -->
+      <LiveDanmakuStream
+        :get-items="getDanmakuItems"
+        :visible="showDanmaku && !mediaLoading && !liveEnded"
+        :expanded="danmakuExpanded"
+        :get-all-entries="getDanmakuHistory"
+        :compact="compact"
+        :plain="danmakuFloating"
+        :can-compose="canSendDanmaku && !roomMuted"
+        :show-badges="danmakuDisplay.danmakuShowBadges"
+        :show-skins="danmakuDisplay.danmakuShowSkins"
+        :font-size="danmakuFontSize"
+        :position="danmakuPosition"
+        @trim-change="setTrimAllowed"
+        @prefill="prefillDanmakuCompose"
+        @expand="setDanmakuExpanded(true)"
+        @collapse="setDanmakuExpanded(false)"
+      />
+
+      <!-- 进场特效横幅层（PAG 横幅，从窗口右上角 1/4 高度处飞入；pointer-events:none） -->
+      <LiveEntryEffectBanner
+        ref="entryEffectRef"
+        :enabled="showDanmaku && !mediaLoading && !liveEnded && danmakuDisplay.danmakuShowEntryEffects"
+        :compact="compact"
+      />
+
+      <!-- 全屏礼物特效层（PAG 动画，盖过弹幕、低于控制条；pointer-events:none，不挡操作） -->
+      <LiveGiftEffectOverlay
+        ref="giftEffectRef"
+        :enabled="!mediaLoading && !liveEnded && danmakuDisplay.danmakuShowGiftEffects"
+      />
 
       <!-- 弹幕输入条：展开时压在控制条上方，气泡层随之抬起（useDanmakuLayer 的 extraBottom）。
            回车发送、Esc 收起；正文长度上限与 Rust 侧校验同源 -->

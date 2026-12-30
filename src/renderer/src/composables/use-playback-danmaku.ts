@@ -2,6 +2,7 @@ import type { DanmakuOverlayEntry } from '@renderer/composables/use-danmaku-over
 import { useDanmakuOverlay } from '@renderer/composables/use-danmaku-overlay'
 import Apis from '@renderer/services/apis'
 import Tools from '@renderer/utils/tools'
+import { trackEvent } from '@renderer/utils/umami'
 import { ElMessage } from 'element-plus'
 import { computed, ref, shallowRef } from 'vue'
 
@@ -12,21 +13,16 @@ interface RawLyricLine {
   content?: string
 }
 
-/**
- * 录播弹幕编排：弹幕数据源与叠加层引擎的唯一入口。
- * 播放推进只走 onTimeUpdate，seek/重播只走 seekBarragesTo。
- */
+/** 录播弹幕编排：数据源 + 正序常驻叠加层引擎的唯一入口；推进只走 onTimeUpdate，seek/重播只走 seekBarragesTo */
 export function usePlaybackDanmaku(options: {
-  /** 当前媒体元素（video/audio） */
   getMedia: () => HTMLMediaElement | null
 }) {
   // 播放进度（秒）：进度条与弹幕游标的共同基准
   const currentTime = ref(0)
   const barrageUrl = ref('')
-  // 无弹幕源时隐藏整个弹幕层
   const hasBarrage = computed(() => !!barrageUrl.value)
 
-  // 弹幕数据源（按 seconds 升序）与加载标记
+  // 弹幕数据源（按 seconds 升序）
   const barrageEntries = shallowRef<DanmakuOverlayEntry[]>([])
   const barrageLoaded = shallowRef(false)
   let loadedUrl = ''
@@ -34,7 +30,7 @@ export function usePlaybackDanmaku(options: {
   /** 加载请求序号：重置或切源后作废在途回包 */
   let loadSeq = 0
 
-  /** 加载并解析指定 url 的弹幕；url 未变化时跳过 */
+  /** 加载并解析 url 的弹幕；未变化时跳过 */
   async function loadBarrages(url: string) {
     if (!url || loadedUrl === url)
       return
@@ -56,42 +52,55 @@ export function usePlaybackDanmaku(options: {
       // 成功才标记已加载，否则一次解析异常会被当成「已加载」而不再重试
       loadedUrl = url
       barrageLoaded.value = true
+      trackEvent('danmaku:connect', { source: 'vod', result: 'ok' })
     }
     catch (error) {
       if (seq !== loadSeq || barrageUrl.value !== url)
         return
       console.error('[use-playback-danmaku] 弹幕加载失败:', error)
+      trackEvent('danmaku:connect', { source: 'vod', result: 'fail' })
       ElMessage({ message: '弹幕加载失败', type: 'error' })
     }
   }
+
+  let trimAllowed = true
+  const danmakuSeekSeq = ref(0)
 
   const {
     items: danmakuOverlayItems,
     advanceTo: advanceOverlayTo,
     seekTo: seekOverlayTo,
+    trim: trimOverlay,
   } = useDanmakuOverlay({
     getEntries: () => barrageEntries.value,
+    canTrim: () => trimAllowed,
   })
 
-  /** seek / 重播：叠加层游标二分定位 */
+  function setTrimAllowed(allowed: boolean) {
+    trimAllowed = allowed
+    if (allowed)
+      trimOverlay()
+  }
+
+  /** seek / 重播：游标二分定位并递增重置序号，通知滚动层立即贴底且不计未读 */
   function seekBarragesTo(time: number) {
     seekOverlayTo(time)
     currentTime.value = time
+    danmakuSeekSeq.value += 1
   }
 
-  /** 播放推进：timeupdate 唯一入口 */
   function onTimeUpdate(newTime: number) {
     currentTime.value = newTime
     advanceOverlayTo(newTime)
   }
 
-  /** 弹幕晚于播放到达时按当前进度补齐叠加层 */
+  /** 弹幕晚于播放到达时按当前进度补齐 */
   async function ensureBarragesLoaded() {
     await loadBarrages(barrageUrl.value)
     seekBarragesTo(options.getMedia()?.currentTime ?? 0)
   }
 
-  /** 换回放：清空叠加层、进度归零并重置加载态 */
+  /** 换回放：清空叠加层与加载态，进度归零 */
   function resetBarrageSource() {
     loadSeq++
     barrageEntries.value = []
@@ -107,6 +116,8 @@ export function usePlaybackDanmaku(options: {
     barrageLoaded,
     barrageEntries,
     danmakuOverlayItems,
+    danmakuSeekSeq,
+    setTrimAllowed,
     seekBarragesTo,
     onTimeUpdate,
     ensureBarragesLoaded,

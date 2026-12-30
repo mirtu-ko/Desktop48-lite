@@ -2,6 +2,7 @@ import type { PocketAuthState, PocketRoomChannelState } from '@preload/ipc-contr
 import type { PocketChatStatus } from '@renderer/services/pocket-chatroom'
 import type { PocketDisableNotice } from '@renderer/utils/pocket-chat-message'
 import type { Ref } from 'vue'
+import { POCKET_DANMAKU_MAX_LENGTH } from '@common/live-danmaku'
 import { resolveMemberRoomChannel } from '@renderer/services/room-channel'
 import { pocketAccountKey, pocketAuthState as defaultAuthState } from '@renderer/stores/pocket-auth'
 import { debugLog } from '@renderer/utils/debug'
@@ -36,7 +37,7 @@ export interface UseLiveDanmakuComposeOptions {
  * - 判据与房间页一致（room/info 的 userFunction.sendText === false，关闭退回的直播频道不拦）；
  * - 展开输入条与实际提交前均复核，防并发换场 / 换号串台；
  * - 接管聊天室 DISABLE_SPEAK（禁言 / 拉黑 / 踢出）门控处理；
- * - 只负责输入 / 草稿 / 发送 / 禁言状态，不创建连接、不渲染气泡（仍由 useLiveDanmaku / DanmakuBubbles 负责）。
+ * - 只负责输入 / 草稿 / 发送 / 禁言状态，不创建连接、不渲染气泡（仍由 useLiveDanmaku / LiveDanmakuStream 负责）。
  */
 export function useLiveDanmakuCompose(options: UseLiveDanmakuComposeOptions) {
   const authState = options.authState ?? defaultAuthState
@@ -141,6 +142,27 @@ export function useLiveDanmakuCompose(options: UseLiveDanmakuComposeOptions) {
       void detectMemberRoomMute()
       void nextTick(() => inputRef.value?.focus())
     }
+  }
+
+  /** 跟发（+1）填入弹幕草稿并展开聚焦输入框 */
+  function prefillDanmakuCompose(text: string) {
+    if (!canSendDanmaku.value)
+      return
+    if (roomMuted.value) {
+      composing.value = false
+      notifyRoomMuted()
+      void detectMemberRoomMute()
+      return
+    }
+    if (options.isGiftSending())
+      return
+    options.closeGiftPanel()
+    if (!options.danmakuEnabled.value)
+      options.danmakuEnabled.value = true
+    composing.value = true
+    draft.value = text.trim().slice(0, POCKET_DANMAKU_MAX_LENGTH)
+    void detectMemberRoomMute()
+    void nextTick(() => inputRef.value?.focus())
   }
 
   /** 回车发送：输入法组词中的回车只用于选词，不能当发送 */
@@ -252,6 +274,7 @@ export function useLiveDanmakuCompose(options: UseLiveDanmakuComposeOptions) {
     detectMemberRoomMute,
     notifyRoomMuted,
     toggleDanmakuCompose,
+    prefillDanmakuCompose,
     onComposeEnter,
     submitDanmaku,
     handleDisableSpeak,

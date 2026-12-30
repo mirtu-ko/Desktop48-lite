@@ -25,6 +25,7 @@ const EVENT_CHANNELS = new Set<string>([
   'pocketAuthExpired',
   'pocketAuthChanged',
   'pocketAccountsChanged',
+  'danmakuDisplayChanged',
   'downloadTaskProgress',
   'downloadTaskEnd',
   'downloadTaskError',
@@ -37,6 +38,29 @@ const EVENT_CHANNELS = new Set<string>([
 
 function invokeChannel(channel: string, args: unknown[]): Promise<unknown> {
   return invoke('main_api', { channel, args })
+}
+
+/**
+ * 大块二进制（PAG）经桥接层以 base64 文本下发，避免 JSON 数字数组的 3–4 倍体积膨胀。
+ * 在 preload 适配层还原为 Uint8Array，渲染层继续按原契约消费。
+ */
+function decodeBase64Bytes(encoded: string): Uint8Array {
+  const binary = atob(encoded)
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index++)
+    bytes[index] = binary.charCodeAt(index)
+  return bytes
+}
+
+function decodeBinaryPayload(value: unknown): Uint8Array | null {
+  if (typeof value === 'string')
+    return decodeBase64Bytes(value)
+  if (value instanceof Uint8Array)
+    return value
+  // 兼容旧桥接 / 测试里的 number[] 回包，逐步收口不影响旧调用方
+  if (Array.isArray(value))
+    return new Uint8Array(value as number[])
+  return null
 }
 
 /**
@@ -198,6 +222,21 @@ const OVERRIDES: Record<string, (...args: any[]) => unknown> = {
   // Electron 契约里余额查询失败是 undefined；Tauri 的 JSON 通道只能回 null，这里还原口径。
   pocketGetLiveGiftBalance: async (account: string) =>
     (await invokeChannel('pocketGetLiveGiftBalance', [account])) ?? undefined,
+  // 桥接层以 base64 文本回传 PAG 二进制；还原成契约里的 Uint8Array，
+  // 让 libpag 与现有渲染层调用方无需感知 Electron / Tauri 的传输差异。
+  pocketEntryEffect: async (url: string) => {
+    const encoded = await invokeChannel('pocketEntryEffect', [url])
+    return decodeBinaryPayload(encoded)
+  },
+  pocketGiftEffect: async (request: unknown) => {
+    const asset = await invokeChannel('pocketGiftEffect', [request]) as
+      | { pag?: unknown, playTime?: number, giftName?: string }
+      | null
+    if (!asset)
+      return null
+    const pag = decodeBinaryPayload(asset.pag)
+    return pag ? { ...asset, pag } : null
+  },
 }
 
 /** 把 preload 契约装到当前窗口；只应在应用启动时调用一次。 */

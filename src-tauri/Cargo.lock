@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "desktop48-lite"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "aes",
  "axum",
@@ -1018,6 +1018,7 @@ dependencies = [
  "brotli",
  "bytes",
  "chrono",
+ "crc32fast",
  "embed-resource",
  "flate2",
  "futures-util",

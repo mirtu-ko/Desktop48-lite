@@ -1,11 +1,13 @@
 <script setup lang="ts">
+import type { DanmakuDisplayKey } from '@common/app-config'
 import type { MemberFlag } from '@preload/ipc-contract'
 import { MESSAGE_FONT_TIERS } from '@common/app-config'
-import { ChatLineSquare, Hide } from '@element-plus/icons-vue'
+import { ChatLineSquare, Hide, MagicStick } from '@element-plus/icons-vue'
+import { DANMAKU_DISPLAY_OPTIONS, danmakuDisplay, setDanmakuDisplay } from '@renderer/stores/danmaku-display'
 import { messageFontSize, setMessageFontSize } from '@renderer/stores/message-font'
 import { pocketAuthState } from '@renderer/stores/pocket-auth'
 import Tools from '@renderer/utils/tools'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed } from 'vue'
 import SettingRoomAlerts from './SettingRoomAlerts.vue'
 
@@ -49,13 +51,59 @@ async function onPickMessageFont(value: string | number | boolean | undefined): 
     return
   await setMessageFontSize(value)
 }
+
+async function onToggleDanmakuDisplay(key: DanmakuDisplayKey, value: string | number | boolean): Promise<void> {
+  const ok = await setDanmakuDisplay(key, Boolean(value))
+  if (!ok)
+    ElMessage.error('保存弹幕显示设置失败，请重试')
+}
 </script>
 
 <template>
   <h2 class="setting-group-label" data-setting-group="content">
     内容与可见性
   </h2>
-  <SettingRoomAlerts v-if="loggedIn" />
+  <section class="setting-card glass-card">
+    <div class="setting-row">
+      <span
+        class="row-icon icon-tile"
+        :style="{ '--tile-color': 'var(--color-lives)' }"
+      >
+        <el-icon><MagicStick /></el-icon>
+      </span>
+      <div class="row-text row-text--fluid">
+        <div class="row-title">
+          弹幕显示
+        </div>
+        <div class="row-desc">
+          单独控制直播弹幕中的装饰与动效展示，修改后对已打开的播放窗实时生效
+        </div>
+      </div>
+    </div>
+    <div class="row-body">
+      <div class="danmaku-toggle-grid">
+        <div
+          v-for="item in DANMAKU_DISPLAY_OPTIONS"
+          :key="item.key"
+          class="danmaku-toggle-item"
+        >
+          <div class="danmaku-toggle-item__text">
+            <div class="danmaku-toggle-item__label">
+              {{ item.label }}
+            </div>
+            <div class="danmaku-toggle-item__desc">
+              {{ item.description }}
+            </div>
+          </div>
+          <el-switch
+            :model-value="danmakuDisplay[item.key]"
+            :aria-label="`显示${item.label}`"
+            @update:model-value="(val: string | number | boolean) => onToggleDanmakuDisplay(item.key, val)"
+          />
+        </div>
+      </div>
+    </div>
+  </section>
   <section v-if="loggedIn" class="setting-card glass-card">
     <div class="setting-row">
       <span
@@ -88,6 +136,7 @@ async function onPickMessageFont(value: string | number | boolean | undefined): 
       </div>
     </div>
   </section>
+  <SettingRoomAlerts v-if="loggedIn" />
   <section class="setting-card glass-card">
     <div class="setting-row">
       <span
@@ -142,6 +191,46 @@ async function onPickMessageFont(value: string | number | boolean | undefined): 
 </template>
 
 <style scoped lang="scss">
+.danmaku-toggle-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+}
+
+.danmaku-toggle-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--el-fill-color-light) 55%, transparent);
+  border: 1px solid color-mix(in srgb, var(--el-border-color-lighter) 80%, transparent);
+}
+
+.danmaku-toggle-item__text {
+  min-width: 0;
+}
+
+.danmaku-toggle-item__label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.danmaku-toggle-item__desc {
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--el-text-color-secondary);
+}
+
+@media (max-width: 640px) {
+  .danmaku-toggle-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .tag-list {
   display: flex;
   flex-wrap: wrap;

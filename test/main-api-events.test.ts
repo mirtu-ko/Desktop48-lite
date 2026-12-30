@@ -86,5 +86,10 @@ describe('任务事件参数展开', () => {
     const live = subscribe('liveUnavailable')
     live.push('live-1')
     expect(live.received).toEqual([['live-1']])
+
+    const display = subscribe('danmakuDisplayChanged')
+    const toggle = { key: 'danmakuShowBadges', value: 'off' }
+    display.push(toggle)
+    expect(display.received).toEqual([[toggle]])
   })
 })

@@ -1,11 +1,44 @@
+import { readFileSync } from 'node:fs'
 import { fileURLToPath, URL } from 'node:url'
 import vue from '@vitejs/plugin-vue'
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
+
+/**
+ * libpag WASM 注入（仅渲染层）：打包页不能 fetch 本地 wasm 文件。
+ * 把 libpag 的 wasm 转成 base64 虚拟模块，运行时解码后作为 wasmBinary 传给 PAGInit；
+ * 只被全屏礼物 / 进场特效的懒加载链路引用，随其独立 chunk 加载。
+ */
+function libpagWasmPlugin(): Plugin {
+  const virtualId = 'virtual:libpag-wasm'
+  const resolvedId = `\0${virtualId}`
+  return {
+    name: 'desktop48-libpag-wasm',
+    resolveId(id) {
+      if (id === virtualId)
+        return resolvedId
+      return null
+    },
+    load(id) {
+      if (id !== resolvedId)
+        return null
+      const wasm = readFileSync(fileURLToPath(new URL('./node_modules/libpag/lib/libpag.wasm', import.meta.url)))
+      return `export default ${JSON.stringify(wasm.toString('base64'))}`
+    },
+    generateBundle(_options, bundle) {
+      // libpag.esm.js 内有 new URL("libpag.wasm", import.meta.url) 回退分支，
+      // 运行时恒走虚拟模块的 wasmBinary，删除 Vite 额外产出的重复 wasm。
+      for (const fileName of Object.keys(bundle)) {
+        if (/^assets\/libpag-[^/]+\.wasm$/.test(fileName))
+          delete bundle[fileName]
+      }
+    },
+  }
+}
 
 // 迁入的渲染层代码仍使用 Electron 工程里的别名；这里保持同名，
 // 让文件可以原样落盘，改动只发生在进程边界（mainAPI 适配层）。
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [vue(), libpagWasmPlugin()],
   clearScreen: false,
   resolve: {
     alias: {

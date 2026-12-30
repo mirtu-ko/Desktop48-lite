@@ -4,7 +4,13 @@
  */
 
 /** 配置的合法键（固定集合，IPC 侧以运行时校验防渲染端乱传） */
-export type ConfigKey = 'downloadDirectory' | 'danmakuPlacement' | 'floatTopmost' | 'messageFontSize' | 'showLiveSource'
+export type ConfigKey
+  = | 'downloadDirectory'
+    | 'danmakuPlacement'
+    | 'floatTopmost'
+    | 'messageFontSize'
+    | 'showLiveSource'
+    | DanmakuDisplayKey
 
 /** 弹幕摆放：video = 画面内；left = 移到左侧黑边（黑边不够宽会自动回落 video） */
 export type DanmakuPlacement = 'video' | 'left'
@@ -17,6 +23,23 @@ export type MessageFontSize = 'compact' | 'normal' | 'large'
 
 /** 公演直播源：pocket = 48 官方流（默认）；bilibili = 优先 B 站官方直播间并回落 48 源 */
 export type ShowLiveSource = 'pocket' | 'bilibili'
+
+/** 弹幕显示开关取值：on = 显示（默认）；off = 隐藏/关闭 */
+export type DanmakuDisplayToggle = 'on' | 'off'
+
+/** 弹幕显示可单独控制的四项键名 */
+export type DanmakuDisplayKey
+  = | 'danmakuShowBadges'
+    | 'danmakuShowSkins'
+    | 'danmakuShowEntryEffects'
+    | 'danmakuShowGiftEffects'
+
+export const DANMAKU_DISPLAY_KEYS: readonly DanmakuDisplayKey[] = [
+  'danmakuShowBadges',
+  'danmakuShowSkins',
+  'danmakuShowEntryEffects',
+  'danmakuShowGiftEffects',
+]
 
 /** 三档的像素值与中文名：正文 --msg-font 取 px，其余刻度在 app.scss 里按档位派生 */
 export const MESSAGE_FONT_TIERS: ReadonlyArray<{ value: MessageFontSize, label: string, px: number }> = [
@@ -35,12 +58,20 @@ export function isFloatTopmost(value: unknown): value is FloatTopmost {
   return value === 'always' || value === 'playing' || value === 'never'
 }
 
+export function isDanmakuDisplayKey(value: unknown): value is DanmakuDisplayKey {
+  return typeof value === 'string' && (DANMAKU_DISPLAY_KEYS as readonly string[]).includes(value)
+}
+
 /** 枚举型配置的合法取值：载入与写入两侧共用，拦住脏值落盘 */
 export const CONFIG_ENUMS: Partial<Record<ConfigKey, readonly string[]>> = {
   danmakuPlacement: ['video', 'left'],
   floatTopmost: ['always', 'playing', 'never'],
   messageFontSize: ['compact', 'normal', 'large'],
   showLiveSource: ['pocket', 'bilibili'],
+  danmakuShowBadges: ['on', 'off'],
+  danmakuShowSkins: ['on', 'off'],
+  danmakuShowEntryEffects: ['on', 'off'],
+  danmakuShowGiftEffects: ['on', 'off'],
 }
 
 /** 配置生效值类型：init() 补齐默认值后读取不会缺键 */
@@ -58,4 +89,12 @@ export const CONFIG_DEFAULTS: AppConfig = {
   messageFontSize: 'normal',
   /** 公演直播源：默认沿用 48 官方流 */
   showLiveSource: 'pocket',
+  /** 弹幕徽章（粉丝牌/名牌/榜单标/头衔徽章）：默认显示 */
+  danmakuShowBadges: 'on',
+  /** 弹幕气泡皮肤：默认显示 */
+  danmakuShowSkins: 'on',
+  /** 直播进场特效横幅：默认显示 */
+  danmakuShowEntryEffects: 'on',
+  /** 直播全屏礼物特效：默认显示 */
+  danmakuShowGiftEffects: 'on',
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Desktop48 lite",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "identifier": "com.desktop48.lite",
   "build": {
     "beforeDevCommand": "npm run dev:web",
@@ -34,7 +34,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob: https: http:; media-src 'self' blob: https: http:; connect-src 'self' ipc: http://ipc.localhost https: http://127.0.0.1:*; worker-src blob:; style-src 'self' 'unsafe-inline'; script-src 'self' https://log.v2ing.com"
+      "csp": "default-src 'self'; img-src 'self' data: blob: https: http:; media-src 'self' blob: https: http:; connect-src 'self' ipc: http://ipc.localhost https: http://127.0.0.1:*; worker-src blob:; style-src 'self' 'unsafe-inline'; script-src 'self' https://log.v2ing.com 'wasm-unsafe-eval'"
     }
   },
   "bundle": {

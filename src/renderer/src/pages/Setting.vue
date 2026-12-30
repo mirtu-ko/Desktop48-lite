@@ -6,6 +6,7 @@
  */
 import { useAppConfig } from '@renderer/composables/use-app-config'
 import { usePocketFollowSync } from '@renderer/composables/use-pocket-follow'
+import { ensureDanmakuDisplay } from '@renderer/stores/danmaku-display'
 import { ensureFloatTopmost } from '@renderer/stores/float-topmost'
 import { useBlockedMembersStore } from '@renderer/stores/member-flags'
 import { refreshPocketAccounts, refreshPocketAuthState } from '@renderer/stores/pocket-auth'
@@ -122,6 +123,7 @@ const settingRootRef = ref<HTMLElement | null>(null)
 onMounted(async () => {
   await appConfig.loadAppConfig()
   await ensureFloatTopmost()
+  await ensureDanmakuDisplay()
   await refreshBlockedMembers()
   await refreshPocketAuthState()
   // 游客态（activeId=null）下重启后登录态为空，但已保存账号仍在磁盘；必须补拉列表，

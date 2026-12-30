@@ -105,6 +105,30 @@ pub(crate) async fn dispatch(
             ctx.danmaku.stop(&chatroom_id, &subscriber);
             Ok(Value::Null)
         }
+        // 直播弹幕富媒体资产：气泡皮肤 / 进场 PAG / 全屏礼物 PAG。
+        // 下载、解包、白名单与 LRU 缓存都在 Rust；渲染层只消费可直接渲染的形状。
+        "pocketBubbleSkin" => {
+            let url: String = arg(args, 0)?;
+            let skin =
+                crate::pocket_bubble_skin::get_pocket_bubble_skin(&ctx.http, &ctx.gate, &url)
+                    .await?;
+            to_value(&skin)
+        }
+        "pocketEntryEffect" => {
+            let url: String = arg(args, 0)?;
+            let pag =
+                crate::pocket_entry_effect::get_pocket_entry_effect(&ctx.http, &ctx.gate, &url)
+                    .await?;
+            let encoded = pag.map(crate::pocket_entry_effect::encode_entry_pag);
+            to_value(&encoded)
+        }
+        "pocketGiftEffect" => {
+            let request: crate::pocket_gift_effect::PocketGiftEffectRequest = arg(args, 0)?;
+            let asset =
+                crate::pocket_gift_effect::get_pocket_gift_effect(&ctx.http, &ctx.gate, &request)
+                    .await?;
+            to_value(&asset)
+        }
 
         // 仅开发模式：设置 → 开发 → 模拟推送。
         // 会话与订阅窗口由 Rust 跨窗口持有（lite 的直播播放器在独立浮窗里），

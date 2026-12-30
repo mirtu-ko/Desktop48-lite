@@ -38,6 +38,12 @@ pub(crate) async fn dispatch(
             let key: String = arg(args, 0)?;
             let value: String = arg(args, 1)?;
             ctx.db.with(|db| db.set_config(&key, &value))?;
+            if key.starts_with("danmakuShow") {
+                ctx.broadcast(
+                    "danmakuDisplayChanged",
+                    json!({ "key": key, "value": value }),
+                );
+            }
             Ok(Value::Null)
         }
         "setMemberFlags" => {

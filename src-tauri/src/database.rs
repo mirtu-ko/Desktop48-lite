@@ -25,6 +25,10 @@ pub const CONFIG_KEYS: &[&str] = &[
     "floatTopmost",
     "messageFontSize",
     "showLiveSource",
+    "danmakuShowBadges",
+    "danmakuShowSkins",
+    "danmakuShowEntryEffects",
+    "danmakuShowGiftEffects",
 ];
 
 /// 团体别名：19（明星殿堂）归到 SNH48(10)。见 Electron `domain/member-tree.ts`。
@@ -889,6 +893,10 @@ fn config_default(key: &str) -> Option<&'static str> {
         "floatTopmost" => Some("playing"),
         "messageFontSize" => Some("normal"),
         "showLiveSource" => Some("pocket"),
+        "danmakuShowBadges" => Some("on"),
+        "danmakuShowSkins" => Some("on"),
+        "danmakuShowEntryEffects" => Some("on"),
+        "danmakuShowGiftEffects" => Some("on"),
         _ => None,
     }
 }
@@ -899,6 +907,10 @@ fn config_enum(key: &str) -> Option<&'static [&'static str]> {
         "floatTopmost" => Some(&["always", "playing", "never"]),
         "messageFontSize" => Some(&["compact", "normal", "large"]),
         "showLiveSource" => Some(&["pocket", "bilibili"]),
+        "danmakuShowBadges" => Some(&["on", "off"]),
+        "danmakuShowSkins" => Some(&["on", "off"]),
+        "danmakuShowEntryEffects" => Some(&["on", "off"]),
+        "danmakuShowGiftEffects" => Some(&["on", "off"]),
         _ => None,
     }
 }
@@ -1118,6 +1130,25 @@ mod tests {
         assert_eq!(db.config("downloadDirectory").unwrap(), json!(""));
         assert_eq!(db.config("floatTopmost").unwrap(), json!("playing"));
         assert!(db.config("toString").is_err());
+    }
+
+    #[test]
+    fn danmaku_display_preferences_default_on_and_validate_toggle() {
+        let (_dir, path) = temp_db("danmaku-display");
+        fs::write(&path, fixture().to_string()).unwrap();
+        let db = Database::load(&path);
+        for key in [
+            "danmakuShowBadges",
+            "danmakuShowSkins",
+            "danmakuShowEntryEffects",
+            "danmakuShowGiftEffects",
+        ] {
+            assert_eq!(db.config(key).unwrap(), json!("on"));
+            db.set_config(key, "off").unwrap();
+            assert_eq!(db.config(key).unwrap(), json!("off"));
+            assert!(db.set_config(key, "maybe").is_err());
+            assert_eq!(db.config(key).unwrap(), json!("off"));
+        }
     }
 
     #[test]

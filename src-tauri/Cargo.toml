@@ -1,6 +1,6 @@
 [package]
 name = "desktop48-lite"
-version = "0.2.9"
+version = "0.2.10"
 description = "Desktop48 lite —— 口袋48 桌面客户端（Tauri 2 重构版）"
 authors = ["Zack"]
 edition = "2024"
@@ -59,6 +59,7 @@ base64 = "0.22"
 # 口袋48 密码登录：官方 AES/ECB/PKCS5 加密（见 pocket.rs 的 encrypt_password）
 aes = "0.8"
 flate2 = "1"
+crc32fast = "1"
 rand = "0.8"
 # 送礼「今日不再提醒」按设备本地自然日失效（yyyy-MM-dd）
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

@@ -183,6 +183,112 @@ describe('pocket-chat-message.normalizePocketChatMessage', () => {
     expect(result?.rankUsers).toEqual([])
   })
 
+  it('microphoneConnectionScore 归一为 cohost 消息，按贡献值降序并解析全部成员字段', () => {
+    const msg = {
+      type: 'text',
+      custom: JSON.stringify({
+        messageType: 'MICROPHONE_CONNECTION_SCORE',
+        module: 'LIVE',
+        sourceId: '1343707191875276800',
+        multiMicUserInfoList: [
+          {
+            avatar: 'https://img.example/tan.png',
+            nickname: '谭思慧',
+            userId: 89653513,
+            liveId: '1343707191875276800',
+            scoreSwitch: 1,
+            score: 53235,
+            multiMicId: '7211',
+          },
+          {
+            avatar: '',
+            nickname: '曾昕妍',
+            userId: 161808452,
+            liveId: '1343707191875277000',
+            scoreSwitch: 0,
+            score: 160683,
+            multiMicId: '7211',
+          },
+          {
+            avatar: '',
+            nickname: '康楚翊',
+            userId: 149356883,
+            liveId: '1343707191875278000',
+            scoreSwitch: 0,
+            score: 63547,
+            multiMicId: '7211',
+          },
+          { nickname: '', userId: '' },
+        ],
+      }),
+    }
+    expect(normalizePocketChatMessage(msg, '1343707191875276800')).toEqual({
+      kind: 'cohost',
+      text: '',
+      nick: '',
+      userId: '',
+      cohostUsers: [
+        {
+          userId: '161808452',
+          userName: '曾昕妍',
+          avatar: '',
+          score: 160683,
+          scoreSwitch: 0,
+          liveId: '1343707191875277000',
+          multiMicId: '7211',
+        },
+        {
+          userId: '149356883',
+          userName: '康楚翊',
+          avatar: '',
+          score: 63547,
+          scoreSwitch: 0,
+          liveId: '1343707191875278000',
+          multiMicId: '7211',
+        },
+        {
+          userId: '89653513',
+          userName: '谭思慧',
+          avatar: 'https://img.example/tan.png',
+          score: 53235,
+          scoreSwitch: 1,
+          liveId: '1343707191875276800',
+          multiMicId: '7211',
+        },
+      ],
+    })
+  })
+
+  it('microphoneConnectionScore 空成员列表仍下发（用于清空连麦榜）', () => {
+    const msg = {
+      type: 'custom',
+      custom: JSON.stringify({
+        messageType: 'MICROPHONE_CONNECTION_SCORE',
+        sourceId: '100',
+        multiMicUserInfoList: [],
+      }),
+    }
+    expect(normalizePocketChatMessage(msg, '100')).toEqual({
+      kind: 'cohost',
+      text: '',
+      nick: '',
+      userId: '',
+      cohostUsers: [],
+    })
+  })
+
+  it('microphoneConnectionScore 的 sourceId 不匹配当前 liveId 时丢弃', () => {
+    const msg = {
+      type: 'custom',
+      custom: JSON.stringify({
+        messageType: 'MICROPHONE_CONNECTION_SCORE',
+        sourceId: '100',
+        multiMicUserInfoList: [{ userId: '1', nickname: '甲', score: 1 }],
+      }),
+    }
+    expect(normalizePocketChatMessage(msg, '200')).toBeNull()
+  })
+
   it('liveUpdate 实时字段为数字字符串时也能解析', () => {
     const msg = {
       type: 'custom',
@@ -231,8 +337,26 @@ describe('pocket-chat-message.normalizePocketChatMessage', () => {
     }
   })
 
-  it.each(['EVENT_VIP_ENTER', 'EVENT_NOHEAD_ENTER', 'EVENT_HAVEHEAD_ENTER'])('%s 没有文案时显示默认进场提示，有专属文案则保留', (messageType) => {
-    const base = { messageType, sourceId: '123', user: { userName: '小河', userId: '42' } }
+  it('成员/星WOO 弹幕只有 giftInfo.attachData.text 时仍显示正文', () => {
+    for (const messageType of ['BARRAGE_MEMBER', 'BARRAGE_STARTWO']) {
+      const attach = JSON.stringify({ messageType, sourceId: '123', giftInfo: { attachData: { text: '成员弹幕' } } })
+      expect(normalizePocketChatMessage({ type: 'custom', attach }, '123')).toMatchObject({ kind: 'barrage', text: '成员弹幕' })
+    }
+    const memberText = JSON.stringify({ messageType: 'BARRAGE_MEMBER', text: '顶层正文' })
+    expect(normalizePocketChatMessage({ type: 'custom', custom: memberText })).toMatchObject({ kind: 'barrage', text: '顶层正文' })
+  })
+
+  it('custom 帧正文只在 attach 或 content 时仍能取到', () => {
+    const custom = JSON.stringify({ messageType: 'BARRAGE_NORMAL', sourceId: '123', liveIntoPromptDescribe: '进入了房间' })
+    expect(normalizePocketChatMessage({ type: 'custom', attach: '晚安', custom }, '123')).toMatchObject({ kind: 'barrage', text: '晚安' })
+    const content = JSON.stringify({ messageType: 'BARRAGE_NORMAL', sourceId: '123', content: '早安' })
+    expect(normalizePocketChatMessage({ type: 'custom', custom: content }, '123')).toMatchObject({ kind: 'barrage', text: '早安' })
+    const noType = JSON.stringify({ sourceId: '123', liveIntoPromptDescribe: '进入了房间' })
+    expect(normalizePocketChatMessage({ type: 'custom', attach: '午安', custom: noType }, '123')).toMatchObject({ kind: 'barrage', text: '午安' })
+  })
+
+  it.each(['EVENT_VIP_ENTER', 'EVENT_NOHEAD_ENTER', 'EVENT_HAVEHEAD_ENTER'])('%s 有特效 ID 时没有文案显示默认进场提示，有专属文案则保留', (messageType) => {
+    const base = { messageType, sourceId: '123', liveIntoPromptId: 'effect-1', user: { userName: '小河', userId: '42' } }
     const msg = { type: 'custom', attach: JSON.stringify(base) }
     expect(normalizePocketChatMessage(msg, '123')).toMatchObject({
       kind: 'system',
@@ -242,6 +366,16 @@ describe('pocket-chat-message.normalizePocketChatMessage', () => {
     expect(normalizePocketChatMessage(msg, '456')).toBeNull()
     const attach = JSON.stringify({ ...base, liveIntoPromptDescribe: '总督降临' })
     expect(normalizePocketChatMessage({ type: 'custom', attach })).toMatchObject({ kind: 'system', text: '总督降临' })
+  })
+
+  it.each(['EVENT_VIP_ENTER', 'EVENT_NOHEAD_ENTER', 'EVENT_HAVEHEAD_ENTER'])('%s 既无文案也无特效 ID 时仍展示默认进场提示', (messageType) => {
+    const custom = JSON.stringify({ messageType, sourceId: '123', user: { userName: '小河', userId: '42' } })
+    expect(normalizePocketChatMessage({ type: 'custom', custom }, '123')).toMatchObject({
+      kind: 'system',
+      nick: '小河',
+      userId: '42',
+      text: '进入了房间',
+    })
   })
 
   it('礼物和分享消息不会被发送者的进场描述替换', () => {
@@ -280,6 +414,7 @@ describe('pocket-chat-message.normalizePocketChatMessage', () => {
       text: '进入了房间',
       nick: '许愿大',
       userId: '711741',
+      entry: {},
     })
   })
 
@@ -394,21 +529,6 @@ describe('pocket-chat-message 兜底字段', () => {
     const msg = { type: 'text', text: '兜底文本', custom: JSON.stringify({ messageType: 'BARRAGE_NORMAL' }) }
     expect(normalizePocketChatMessage(msg)?.text).toBe('兜底文本')
   })
-
-  it('扩展 text 缺失时优先回退 extension.content', () => {
-    const msg = { type: 'text', custom: JSON.stringify({ messageType: 'BARRAGE_NORMAL', content: '扩展内容' }) }
-    expect(normalizePocketChatMessage(msg)?.text).toBe('扩展内容')
-  })
-
-  it('扩展与 msg.text 都缺失时回退纯文本 attach', () => {
-    const msg = { type: 'text', attach: '纯文本附件', custom: JSON.stringify({ messageType: 'BARRAGE_NORMAL' }) }
-    expect(normalizePocketChatMessage(msg)?.text).toBe('纯文本附件')
-  })
-
-  it('可解析为 JSON 的 attach 不作为正文兜底', () => {
-    const msg = { type: 'text', attach: JSON.stringify({ messageType: 'BARRAGE_NORMAL', text: 'JSON 内文' }), custom: JSON.stringify({ messageType: 'BARRAGE_NORMAL' }) }
-    expect(normalizePocketChatMessage(msg)?.text ?? '').not.toBe(JSON.stringify({ messageType: 'BARRAGE_NORMAL', text: 'JSON 内文' }))
-  })
 })
 
 describe('pocket-chat-message 消息 ID', () => {
@@ -456,31 +576,301 @@ describe('pocket-chat-message.isSelfEcho', () => {
   })
 })
 
-describe('pocket-chat-message 连麦贡献榜', () => {
-  it('MICROPHONE_CONNECTION_SCORE 归一为 cohost 并按贡献值降序', () => {
-    const msg = {
+describe('pocket-chat-message 发送者装饰', () => {
+  /** 抓包富样本（docs/plan/live-chat-capture-analysis.md 附录 C①）字段子集 */
+  function makeDecoratedBarrage(overrides: Record<string, unknown> = {}) {
+    return {
       type: 'custom',
+      uuid: 'deco-1',
       custom: JSON.stringify({
-        messageType: 'MICROPHONE_CONNECTION_SCORE',
-        multiMicUserInfoList: [
-          { userId: '2', nickName: '乙', avatar: 'a2', score: '50' },
-          { userId: '1', nickname: '甲', headerUrl: 'a1', score: 120, scoreSwitch: 1 },
-          { userId: '3', userName: '丙', score: 120, multiMicId: 'mic-3' },
-          { userId: '', nickName: '' },
+        messageType: 'BARRAGE_NORMAL',
+        sourceId: '1343662885311418368',
+        text: '那慢慢磨合吧',
+        inTop: false,
+        liveRank: -1,
+        specialBadge: ['/backstage/2026/0810/bqe95vkspp5qr9qbncr5334.png'],
+        monthCardBadge: { levelColor: '7A6AE4', textColor: 'ffffff', img: '/backstage/2024/0918/dk6qqwacr4s09hqxyh4ag7l.png', level: 23, setText: '沈馨' },
+        nameplateList: [
+          {
+            categoryId: 2,
+            img: '/backstage/2026/0804/1318ehj6kr318wzbcqarb3u.png',
+            level: 23,
+            levelColor: '7A6AE4',
+            levelImg: '/backstage/2026/0724/0pln9uha39pcz6rwbd56gjt.png',
+            setText: '沈馨',
+            starId: 161808466,
+            textColor: 'ffffff',
+          },
+          { categoryId: 1, img: '/backstage/2026/0818/d7gb1mv8nmnrf8rab6i608g.png', level: 0, levelColor: '', levelImg: '', setText: '沈馨', starId: 161808466, textColor: '' },
         ],
+        user: {
+          avatar: '/avatar/2026/1109/146931741xlw21er57trt0mzsscs7qn7i.jpg',
+          badge: ['/mediasource/badge/small/cxjj_20171213_s.png', '/mediasource/badge/small/jy_1_s.png'],
+          level: 12,
+          nickName: '爱馨口粮⭐️',
+          pfUrl: '/backstage/2023/1227/khiyq0192xy9nrbmbe4e8y9.png',
+          roleId: 1,
+          seineBadge: ['/mediasource/badge/small/cxjj_20171213_s.png', '/mediasource/badge/small/jy_1_s.png', '/mediasource/badge/small/shz_1_s.png'],
+          teamLogo: '',
+          userId: '146931741',
+          vip: true,
+        },
+        ...overrides,
       }),
     }
-    const result: PocketChatMessage | null = normalizePocketChatMessage(msg)
-    expect(result?.kind).toBe('cohost')
-    expect(result?.cohostUsers).toEqual([
-      { userId: '1', userName: '甲', avatar: 'a1', score: 120, scoreSwitch: 1 },
-      { userId: '3', userName: '丙', avatar: '', score: 120, multiMicId: 'mic-3' },
-      { userId: '2', userName: '乙', avatar: 'a2', score: 50 },
-    ])
+  }
+
+  it('富样本弹幕：通用/专属徽章、粉丝牌、名牌、头像框、VIP 全部提取', () => {
+    const result = normalizePocketChatMessage(makeDecoratedBarrage(), '1343662885311418368')
+    expect(result?.kind).toBe('barrage')
+    expect(result?.level).toBe(12)
+    expect(result?.decorations).toEqual({
+      badges: ['/mediasource/badge/small/cxjj_20171213_s.png', '/mediasource/badge/small/jy_1_s.png'],
+      seineBadges: ['/mediasource/badge/small/cxjj_20171213_s.png', '/mediasource/badge/small/jy_1_s.png', '/mediasource/badge/small/shz_1_s.png'],
+      specialBadges: ['/backstage/2026/0810/bqe95vkspp5qr9qbncr5334.png'],
+      fanBadge: { text: '沈馨', level: 23, img: '/backstage/2024/0918/dk6qqwacr4s09hqxyh4ag7l.png', levelColor: '7A6AE4', textColor: 'ffffff' },
+      nameplates: [
+        { starId: '161808466', text: '沈馨', level: 23, img: '/backstage/2026/0804/1318ehj6kr318wzbcqarb3u.png', categoryId: 2, levelImg: '/backstage/2026/0724/0pln9uha39pcz6rwbd56gjt.png', levelColor: '7A6AE4', textColor: 'ffffff' },
+        { starId: '161808466', text: '沈馨', level: 0, img: '/backstage/2026/0818/d7gb1mv8nmnrf8rab6i608g.png', categoryId: 1 },
+      ],
+      avatarFrame: '/backstage/2023/1227/khiyq0192xy9nrbmbe4e8y9.png',
+      vip: true,
+    })
   })
 
-  it('空列表也返回 cohost，便于清空未上榜用户', () => {
-    const msg = { type: 'custom', custom: JSON.stringify({ messageType: 'MICROPHONE_CONNECTION_SCORE', multiMicUserInfoList: [] }) }
-    expect(normalizePocketChatMessage(msg)).toMatchObject({ kind: 'cohost', text: '', nick: '', userId: '', cohostUsers: [] })
+  it('榜单身份：inTop=true 与 liveRank>0 才携带，false/-1 不携带', () => {
+    const plain = normalizePocketChatMessage(makeDecoratedBarrage({ inTop: false, liveRank: -1 }))
+    expect(plain?.decorations?.inTop).toBeUndefined()
+    expect(plain?.decorations?.liveRank).toBeUndefined()
+
+    const ranked = normalizePocketChatMessage(makeDecoratedBarrage({ inTop: true, liveRank: 1 }))
+    expect(ranked?.decorations?.inTop).toBe(true)
+    expect(ranked?.decorations?.liveRank).toBe(1)
+  })
+
+  it('无任何装饰的消息不携带 decorations 字段（保持旧输出形状）', () => {
+    const result = normalizePocketChatMessage(makeTextMessage())
+    expect(result).toEqual({ kind: 'barrage', text: '今天也要加油鸭', nick: '小河', userId: '711741' })
+    expect(result?.decorations).toBeUndefined()
+  })
+
+  it('类型宽松：等级字符串、starId 字符串/数字都归一；空粉丝牌/空名牌被丢弃', () => {
+    const raw = makeDecoratedBarrage({
+      monthCardBadge: {},
+      specialBadge: [],
+      nameplateList: [
+        { starId: '161808466', img: '/backstage/2026/0827/163n3tgu64rdqgut080pf27.png', level: '0', categoryId: '1', setText: '沈馨' },
+        {},
+      ],
+      user: { userId: '7', nickName: '甲', level: '9', badge: [], seineBadge: [], pfUrl: '' },
+    })
+    const result = normalizePocketChatMessage(raw)
+    expect(result?.level).toBe(9)
+    expect(result?.decorations).toEqual({
+      badges: [],
+      seineBadges: [],
+      specialBadges: [],
+      nameplates: [{ starId: '161808466', text: '沈馨', level: 0, img: '/backstage/2026/0827/163n3tgu64rdqgut080pf27.png', categoryId: 1 }],
+    })
+  })
+
+  it('礼物与进场消息同样携带发送者装饰', () => {
+    const gift = normalizePocketChatMessage({
+      type: 'custom',
+      custom: JSON.stringify({
+        messageType: 'PRESENT_NORMAL',
+        giftInfo: { giftName: '共暖冬日', giftNum: 1 },
+        user: { userId: '1', nickName: '甲', vip: true, badge: ['/mediasource/badge/small/jy_1_s.png'] },
+        monthCardBadge: { img: '/x.png', level: 3, setText: '主播', levelColor: '7A6AE4', textColor: 'ffffff' },
+      }),
+    })
+    expect(gift?.kind).toBe('gift')
+    expect(gift?.decorations?.vip).toBe(true)
+    expect(gift?.decorations?.fanBadge?.level).toBe(3)
+    expect(gift?.decorations?.badges).toEqual(['/mediasource/badge/small/jy_1_s.png'])
+
+    const enter = normalizePocketChatMessage({
+      type: 'custom',
+      custom: JSON.stringify({
+        messageType: 'EVENT_VIP_ENTER',
+        sourceId: '1',
+        user: { userId: '2', nickName: '乙', vip: true, pfUrl: '/frame.png', level: '7' },
+        liveIntoPromptDescribe: '进入了房间',
+      }),
+    })
+    expect(enter?.kind).toBe('system')
+    expect(enter?.text).toBe('进入了房间')
+    expect(enter?.level).toBe(7)
+    expect(enter?.decorations).toMatchObject({ avatarFrame: '/frame.png', vip: true })
+  })
+})
+
+describe('pocket-chat-message 气泡皮肤引用', () => {
+  it('弹幕携带 liveBubbleId 与双端 zip URL 时进入 decorations.bubble', () => {
+    const result = normalizePocketChatMessage({
+      type: 'custom',
+      custom: JSON.stringify({
+        messageType: 'BARRAGE_NORMAL',
+        text: '来了',
+        liveBubbleId: '338785331586000001',
+        liveBubbleIosUrl: '/backstage/2026/0730/p759dia9xx9o86bp1zhmna8.zip',
+        liveBubbleAndroidUrl: '/backstage/2021/1213/em83m40fnvfwm0iuxw6ljsf.zip',
+        user: { userId: '1', nickName: '甲' },
+      }),
+    })
+    expect(result?.decorations).toEqual({
+      badges: [],
+      seineBadges: [],
+      specialBadges: [],
+      nameplates: [],
+      bubble: {
+        id: '338785331586000001',
+        iosUrl: '/backstage/2026/0730/p759dia9xx9o86bp1zhmna8.zip',
+        androidUrl: '/backstage/2021/1213/em83m40fnvfwm0iuxw6ljsf.zip',
+      },
+    })
+  })
+
+  it('默认皮肤（id "0" 且无 URL）不携带 bubble；仅有 URL 无 id 仍携带（id 兜底 "0"）', () => {
+    const base = { messageType: 'BARRAGE_NORMAL', text: '默认', user: { userId: '1', nickName: '甲' } }
+    expect(normalizePocketChatMessage({ type: 'custom', custom: JSON.stringify({ ...base, liveBubbleId: '0' }) })?.decorations).toBeUndefined()
+
+    const urlOnly = normalizePocketChatMessage({ type: 'custom', custom: JSON.stringify({ ...base, liveBubbleIosUrl: '/b.zip' }) })
+    expect(urlOnly?.decorations?.bubble).toEqual({ id: '0', iosUrl: '/b.zip', androidUrl: '' })
+  })
+})
+
+describe('pocket-chat-message 全屏礼物特效', () => {
+  /** 抓包真实样本：PRESENT_FULLSCREEN_TWO「皇冠」（刘诗彤直播） */
+  function makeFullscreenGift(overrides: Record<string, unknown> = {}) {
+    return {
+      type: 'custom',
+      uuid: 'gift-1',
+      custom: JSON.stringify({
+        messageType: 'PRESENT_FULLSCREEN_TWO',
+        sourceId: '1344104414496755712',
+        giftInfo: {
+          giftId: 266592614883344400,
+          giftName: '皇冠',
+          picPath: '/backstage/2023/0815/vgm7b56j7hcfa4wx7bzxm6p.png',
+          switchTime: 0,
+          click: false,
+          special: true,
+          giftNum: 1,
+          zipPath: '/backstage/2023/1020/g7pccl8ymcmp5i6g194nf01.zip',
+          sourceId: '1344104414496755712',
+          acceptUser: { userId: 159711309, userAvatar: '/avatar/a.jpg', userName: 'SNH48-刘诗彤', starName: '刘诗彤' },
+          resourceType: 3,
+          playTime: 7,
+          effectStartTime: 0,
+          money: 5000,
+          zipMd5: '13a3a8b6bdadfde8242fbc68fda5b711',
+        },
+        user: { userId: '112345', nickName: '再见幽兰' },
+        ...overrides,
+      }),
+    }
+  }
+
+  it('全屏礼物：正文保持「赠送 N × 「礼物名」🎁」，并携带 giftEffect 全部字段', () => {
+    const result = normalizePocketChatMessage(makeFullscreenGift(), '1344104414496755712')
+    expect(result?.kind).toBe('gift')
+    expect(result?.text).toBe('赠送 1 × 「皇冠」🎁')
+    expect(result?.nick).toBe('再见幽兰')
+    expect(result?.giftEffect).toEqual({
+      giftName: '皇冠',
+      num: 1,
+      icon: '/backstage/2023/0815/vgm7b56j7hcfa4wx7bzxm6p.png',
+      zipPath: '/backstage/2023/1020/g7pccl8ymcmp5i6g194nf01.zip',
+      zipMd5: '13a3a8b6bdadfde8242fbc68fda5b711',
+      playTime: 7,
+      acceptName: '刘诗彤',
+    })
+  })
+
+  it('普通礼物（无 zipPath）不携带 giftEffect', () => {
+    const result = normalizePocketChatMessage({
+      type: 'custom',
+      custom: JSON.stringify({
+        messageType: 'PRESENT_NORMAL',
+        giftInfo: { giftName: '荧光棒-NII', giftNum: 1, picPath: '/x.png', click: true, special: false, zipPath: '' },
+        user: { userId: '1', nickName: '甲' },
+      }),
+    })
+    expect(result?.kind).toBe('gift')
+    expect(result?.text).toBe('赠送 1 × 「荧光棒-NII」🎁')
+    expect(result?.giftEffect).toBeUndefined()
+  })
+
+  it('playTime 缺失/非法兜底 5；zipMd5 缺失不携带；acceptName 回退 userName；缺 picPath 为空串', () => {
+    const result = normalizePocketChatMessage(makeFullscreenGift({
+      giftInfo: {
+        giftName: '大饼',
+        giftNum: '1',
+        zipPath: '/backstage/2023/1020/zio2d2xaurf2lwuzjkv6wbs.zip',
+        acceptUser: { userName: 'SNH48-某成员' },
+        playTime: 0,
+      },
+    }))
+    expect(result?.giftEffect).toEqual({
+      giftName: '大饼',
+      num: 1,
+      icon: '',
+      zipPath: '/backstage/2023/1020/zio2d2xaurf2lwuzjkv6wbs.zip',
+      playTime: 5,
+      acceptName: 'SNH48-某成员',
+    })
+  })
+})
+
+describe('pocket-chat-message 进场特效与着色横幅', () => {
+  it('进场事件提取 liveIntoPrompt* 特效包与文字着色；空特效资源仍标记 entry={}；普通弹幕不挂 entry', () => {
+    const rich = normalizePocketChatMessage({
+      type: 'custom',
+      custom: JSON.stringify({
+        messageType: 'EVENT_VIP_ENTER',
+        liveIntoPromptId: '1308429631977492480',
+        liveIntoPromptIosUrl: '/backstage/2026/0923/5zx8dvk46953q90p6nb97ca.zip',
+        liveIntoPromptAndroidUrl: '/backstage/2026/0923/p1yoenvi24cbuz3eq2nbi3y.zip',
+        liveIntoPromptDescribe: '来了',
+        liveIntoPromptNameTextColor: '#FFE3AC',
+        liveIntoPromptDescribeTextColor: '#FFE3AC',
+        user: { userId: '100', nickName: '爱馨口粮', avatar: '/avatar/a.jpg', level: '12', vip: true },
+      }),
+    })
+    expect(rich?.kind).toBe('system')
+    expect(rich?.text).toBe('来了')
+    expect(rich?.avatar).toBe('/avatar/a.jpg')
+    expect(rich?.entry).toEqual({
+      id: '1308429631977492480',
+      iosUrl: '/backstage/2026/0923/5zx8dvk46953q90p6nb97ca.zip',
+      androidUrl: '/backstage/2026/0923/p1yoenvi24cbuz3eq2nbi3y.zip',
+      nameColor: '#FFE3AC',
+      describeColor: '#FFE3AC',
+    })
+
+    const plain = normalizePocketChatMessage({
+      type: 'custom',
+      custom: JSON.stringify({
+        messageType: 'EVENT_VIP_ENTER',
+        user: { userId: '101', nickName: '路人', vip: true },
+      }),
+    })
+    expect(plain?.text).toBe('进入了房间')
+    expect(plain?.entry).toEqual({})
+
+    const barrageWithPrompt = normalizePocketChatMessage({
+      type: 'custom',
+      custom: JSON.stringify({
+        messageType: 'BARRAGE_NORMAL',
+        text: '晚上好',
+        liveIntoPromptId: '670674533628006400',
+        liveIntoPromptIosUrl: '/backstage/2026/0819/m78x24cgt69f48bih1lqbg1.zip',
+        liveIntoPromptNameTextColor: '#ffffff',
+        user: { userId: '102', nickName: '甲' },
+      }),
+    })
+    expect(barrageWithPrompt?.kind).toBe('barrage')
+    expect(barrageWithPrompt?.entry).toBeUndefined()
   })
 })

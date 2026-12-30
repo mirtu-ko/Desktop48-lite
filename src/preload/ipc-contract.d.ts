@@ -7,7 +7,7 @@
  *
  * 返回值类型以 Rust 侧 handler 的真实返回为准，DTO 定义见同目录 `contract-types.d.ts`。
  */
-import type { AppConfig, ConfigKey, FloatTopmost } from '@common/app-config'
+import type { AppConfig, ConfigKey, DanmakuDisplayKey, DanmakuDisplayToggle, FloatTopmost } from '@common/app-config'
 import type { BilibiliLiveErrorInfo } from '@common/bilibili-rooms'
 import type { LiveDanmaku } from '@common/live-danmaku'
 import type { GiftPendingReview, LiveGiftCatalog, LiveGiftOrder, LiveGiftQuantities, LiveGiftResult, RoomGiftCatalog, RoomGiftOrder, RoomGiftQuantities, RoomGiftResult } from '@common/live-gift'
@@ -663,6 +663,54 @@ export interface PocketDanmakuBatch {
   items?: PocketRawChatMessage[]
 }
 
+/**
+ * 直播弹幕聊天气泡皮肤（主进程解出 Android .9.png 或 iOS 皮肤包后的可渲染形状）。
+ * `slice` 为底板图物理像素九宫格切片（Android 取 npTc 拉伸区间、iOS 取中心点切片）；
+ * `insets` 为内容文字内边距（CSS px）；textColor/nickColor 覆写文字色。
+ */
+export interface PocketBubbleSkin {
+  /** 气泡底板图 data URL（MIME 按内容嗅探：image/png 或 image/webp） */
+  image: string
+  /** 图片倍率（Android .9.png 按 xxhdpi=3；iOS 按 @2x=2 / @3x=3 / 缺省=1） */
+  scale: number
+  /** 正文文字色（原始色值，渲染层 normalizeDanmakuColor 校验） */
+  textColor: string
+  /** 昵称文字色 */
+  nickColor: string
+  /** 内容文字内边距（CSS px，top/left/bottom/right） */
+  insets: { top: number, left: number, bottom: number, right: number }
+  /** 九宫格切片（底板图物理像素，top/right/bottom/left；与内容内边距分离，保证边角图案不被拉伸） */
+  slice?: { top: number, right: number, bottom: number, left: number }
+  /** 底板图原始像素尺寸（用于九宫格切片安全上限校验，防止切片重叠导致中心区塌陷） */
+  imageSize?: { width: number, height: number }
+  /** 官方气泡最小尺寸（CSS px；缺省 0） */
+  minSize: { width: number, height: number }
+  /** 是否为官方默认灰底皮肤（渲染层跳过皮肤并回落本地默认气泡背景与用户名色） */
+  isDefault?: boolean
+}
+
+/** 全屏礼物特效请求（PRESENT_FULLSCREEN_TWO → giftpag.pag） */
+export interface PocketGiftEffectRequest {
+  /** 特效包 zip 完整 URL（渲染层 Tools.sourceUrl 归一后传入；主进程再校验白名单） */
+  zipPath: string
+  /** 包 MD5（zipMd5；提供则校验，不匹配返回 null） */
+  zipMd5?: string
+  /** 播放时长秒（playTime，归一 1~30，缺省 5） */
+  playTime?: number
+  /** 礼物名（仅日志/调试标识） */
+  giftName?: string
+}
+
+/** 解包后的全屏礼物 PAG 动画（渲染层用 libpag Web SDK 播放） */
+export interface PocketGiftEffectAsset {
+  /** giftpag.pag 二进制（桥内部用 base64 文本传输，mainAPI 适配层还原为 Uint8Array） */
+  pag: Uint8Array
+  /** 播放时长秒（已归一 1~30） */
+  playTime: number
+  /** 礼物名 */
+  giftName: string
+}
+
 // ===== 房间未读 =====
 
 // 对端：main/pocket48/pocket-unread.ts。检测与未读状态归主进程（唯一真相），
@@ -937,6 +985,17 @@ interface StaticIpcInvokeMap {
   pocketDanmakuSend: InvokeSpec<[chatroomId: string, liveId: string, text: string], PocketDanmakuSendResult>
   /** 退订聊天室弹幕；最后一个订阅者离开时主进程断开连接 */
   pocketDanmakuStop: InvokeSpec<[chatroomId: string], void>
+  pocketBubbleSkin: InvokeSpec<[url: string], PocketBubbleSkin | null>
+  /**
+   * 全屏礼物特效（giftInfo.zipPath）：主进程下载 zip、按 zipMd5 校验、解出 giftpag.pag（base64 回传）并按 URL 缓存；
+   * 坏包/校验失败/不支持包型返回 null，下载失败 reject（渲染层静默跳过该特效）。
+   */
+  pocketGiftEffect: InvokeSpec<[request: PocketGiftEffectRequest], PocketGiftEffectAsset | null>
+  /**
+   * 进场特效（liveIntoPromptIosUrl）：主进程下载 zip、解出 giftpag.pag（base64 回传）并独立缓存（与皮肤/全屏礼物分表）；
+   * 不支持包型/坏包返回 null，下载失败 reject（渲染层回落着色横幅）。
+   */
+  pocketEntryEffect: InvokeSpec<[url: string], Uint8Array | null>
   /** 房间未读全量快照（启动时回取一次；后续变化走 pocketUnreadBatch 事件） */
   pocketUnreadState: InvokeSpec<[], PocketUnreadBatch>
   /** 设置成员提醒（大 / 小房间 / 个人开播）；三项全关删除条目 */
@@ -1074,6 +1133,8 @@ export type IpcEventMap = {
   pocketAuthChanged: [state: PocketAuthState]
   /** 已保存账号列表变化（登录 / 切换 / 游客 / 移除 / 失效） */
   pocketAccountsChanged: [accounts: PocketAccountEntry[]]
+  /** 弹幕显示偏好变化（主进程写盘后广播给全部已打开窗口） */
+  danmakuDisplayChanged: [payload: { key: DanmakuDisplayKey, value: DanmakuDisplayToggle }]
 } & TaskEventMap
 
 export type IpcEventChannel = keyof IpcEventMap

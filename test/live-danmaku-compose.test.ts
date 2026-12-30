@@ -203,6 +203,48 @@ describe('直播弹幕 / 成员房间禁言判定', () => {
   })
 })
 
+describe('直播弹幕 / +1 跟发预填', () => {
+  it('填入草稿、展开输入框并自动开启被隐藏的弹幕层', async () => {
+    const state = setup()
+    await flushMicrotasks()
+    state.danmakuEnabled.value = false
+    state.prefillDanmakuCompose('  一起打call  ')
+    expect(state.composing.value).toBe(true)
+    expect(state.draft.value).toBe('一起打call')
+    expect(state.danmakuEnabled.value).toBe(true)
+    expect(state.closeGiftPanel).toHaveBeenCalled()
+  })
+
+  it('超长跟发内容按发送上限截断', async () => {
+    const state = setup()
+    await flushMicrotasks()
+    state.prefillDanmakuCompose('弹'.repeat(180))
+    expect(state.draft.value).toHaveLength(100)
+  })
+
+  it('不可发送、礼物发送中或已禁言时不预填', async () => {
+    const open = setup({ source: 'open' })
+    await flushMicrotasks()
+    open.prefillDanmakuCompose('不应填入')
+    expect(open.draft.value).toBe('')
+    expect(open.composing.value).toBe(false)
+
+    const gifting = setup()
+    await flushMicrotasks()
+    gifting.setGiftSending(true)
+    gifting.prefillDanmakuCompose('不应填入')
+    expect(gifting.draft.value).toBe('')
+    expect(gifting.composing.value).toBe(false)
+
+    const muted = setup({ permission: permission({ sendText: false }) })
+    await flushMicrotasks()
+    muted.prefillDanmakuCompose('不应填入')
+    expect(muted.draft.value).toBe('')
+    expect(muted.composing.value).toBe(false)
+    expect(ElMessage.warning).toHaveBeenCalledWith('你已被禁言，暂时不能发送弹幕')
+  })
+})
+
 describe('useLiveDanmakuCompose 发送与 DISABLE_SPEAK', () => {
   it('发送前复核禁言：被禁言不调用 sendBarrage 并收起输入；成功清草稿', async () => {
     const muted = setup({ permission: permission({ sendText: false }) })
