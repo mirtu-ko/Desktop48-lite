@@ -338,4 +338,24 @@ describe('useSmallRoomGate 解锁 / 403 / 关闭', () => {
     s.gate.dispose()
     expect(s.removeListener).toHaveBeenCalledWith('focus', expect.any(Function))
   })
+
+  it('smallAlertsAvailable 仅在已确认无门禁且未关闭/未锁定/非预览态时为 true', async () => {
+    const s = setup()
+    expect(s.gate.smallAlertsAvailable.value).toBe(false)
+
+    // 有暗号门禁时不可开启小房间提醒
+    s.mainAPI.pocketInspectRoomChannel.mockResolvedValue(
+      gatedState({ kind: 'question', status: 2001, message: '' }, { questionId: 'q1', question: '暗号？' }),
+    )
+    await s.gate.ensureSmallChannel(USER)
+    await flush()
+    expect(s.gate.smallAlertsAvailable.value).toBe(false)
+
+    // 答题解锁且 room/info 确认放行后转为 true
+    s.mainAPI.pocketCheckRoomAnswer.mockResolvedValue({ ok: true, via: 'server' })
+    s.mainAPI.pocketInspectRoomChannel.mockResolvedValue(okState())
+    const unlocked = await s.gate.unlockSmall('答案')
+    expect(unlocked.ok).toBe(true)
+    expect(s.gate.smallAlertsAvailable.value).toBe(true)
+  })
 })

@@ -385,10 +385,7 @@ fn spawn_reader(
             }
             let mut chunk = [0u8; 4096];
             let read = tokio::select! {
-                result = reader.read(&mut chunk) => match result {
-                    Ok(count) => count,
-                    Err(_) => 0,
-                },
+                result = reader.read(&mut chunk) => result.unwrap_or_default(),
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {
                     if !alive.load(Ordering::Relaxed) || idle_since.elapsed() >= IDLE_TIMEOUT {
                         0

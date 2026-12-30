@@ -41,8 +41,9 @@ tauri-build = { version = "2", features = [] }
 embed-resource = "3"
 
 [dependencies]
-tauri = { version = "2", features = ["image-png"] }
+tauri = { version = "2", features = ["image-png", "tray-icon"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
 # 图片剪贴板走官方插件：不再为 macOS/Windows 各写一套 osascript / PowerShell，
 # 也补上 Linux 的图像剪贴板能力。
 tauri-plugin-clipboard-manager = "2"

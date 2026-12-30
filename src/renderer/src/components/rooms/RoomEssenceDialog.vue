@@ -3,11 +3,8 @@ import type { PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
 import { Close, StarFilled } from '@element-plus/icons-vue'
 // 房间精华消息弹层：房间置顶消息的完整列表（msgTime 倒序，父级 use-pocket-rooms 持有数据与翻页）。
 // 外壳 / 标题头 / 滚动列 / 关闭钮复用 app.scss 的「详情卡片共用」（单栏列表）；
-// 图片全屏预览与下载走 PreviewImage，与消息流同一套工具条。本组件只做展示与「加载更早」的上抛。
-import PreviewImage from '@renderer/components/ui/PreviewImage.vue'
-import { isPlaceholderText } from '@renderer/utils/pocket-room-message'
-import Tools from '@renderer/utils/tools'
-import dayjs from 'dayjs'
+// 消息条目与图片全屏预览统一由 RoomDialogMessageList 负责，本组件只做外壳与「加载更早」的上抛。
+import RoomDialogMessageList from '@renderer/components/rooms/RoomDialogMessageList.vue'
 import { computed } from 'vue'
 
 const props = defineProps<{
@@ -32,33 +29,7 @@ const visible = computed({
   set: (value: boolean) => emit('update:modelValue', value),
 })
 
-/** 头像 URL：口袋扩展给的是相对/完整路径混杂，统一过 sourceUrl */
-function avatarUrl(avatar: string) {
-  return avatar ? Tools.sourceUrl(avatar) : ''
-}
 
-/** 条目时刻（MM-DD HH:mm） */
-function shortTime(msgTime: number) {
-  return msgTime ? dayjs(msgTime).format('MM-DD HH:mm') : ''
-}
-
-/** 精华图片列表（保持列表序）：点开任一张后可在精华图片范围内左右切换 */
-const essenceImageItems = computed(() =>
-  props.messages
-    .filter(item => item.imageUrl)
-)
-const essenceImageUrls = computed(() => essenceImageItems.value.map(item => item.imageUrl as string))
-/** 按消息 id 索引：同一 URL 重复出现时各消息仍定位到自己的位置与命名元数据 */
-const essenceImageIndexById = computed(() =>
-  new Map(essenceImageItems.value.map((item, index) => [item.id, index])),
-)
-
-/** 与 essenceImageUrls 严格同序：预览左右切换后按 activeIndex 取当前这张的命名元数据 */
-const essenceImageMetas = computed(() =>
-  props.messages
-    .filter(item => item.imageUrl)
-    .map(item => ({ nickname: item.nick, timestamp: item.msgTime })),
-)
 </script>
 
 <template>
@@ -80,51 +51,12 @@ const essenceImageMetas = computed(() =>
         </div>
 
         <div v-if="messages.length" class="essence-list detail-scroll">
-          <article
-            v-for="(item, index) in messages"
-            :key="item.id"
-            class="essence-item detail-pane-row"
-            :style="{ '--i': index }"
-          >
-            <img
-              v-if="item.avatar"
-              class="essence-avatar"
-              :src="avatarUrl(item.avatar)"
-              :alt="item.nick"
-              referrerpolicy="no-referrer"
-            >
-            <span v-else class="essence-avatar essence-avatar--fallback">{{ item.nick.slice(0, 1) }}</span>
-
-            <div class="essence-body">
-              <div class="essence-meta">
-                <span class="essence-nick" :class="{ 'is-member': item.isMember }">{{ item.nick }}</span>
-                <span v-if="item.isMember && (ownerUserId == null || item.userId === String(ownerUserId))" class="essence-owner">房主</span>
-                <span class="essence-time">
-                  {{ shortTime(item.msgTime) }}
-                </span>
-              </div>
-
-              <!-- 媒体消息的正文只是「[图片消息]」这类占位，有图时不再重复一行 -->
-              <p v-if="!isPlaceholderText(item.text)" class="essence-text">
-                {{ item.text }}
-              </p>
-
-              <PreviewImage
-                v-if="item.imageUrl"
-                class="essence-image"
-                from="essence"
-                :owner-name="props.roomName ?? ''"
-                :src="item.imageUrl"
-                :image-width="item.imageWidth"
-                :image-height="item.imageHeight"
-                :preview-list="essenceImageUrls"
-                :initial-index="essenceImageIndexById.get(item.id) ?? 0"
-                :name-metas="essenceImageMetas"
-                :max-width="300"
-                :max-height="260"
-              />
-            </div>
-          </article>
+          <RoomDialogMessageList
+            :messages="messages"
+            variant="essence"
+            :owner-name="props.roomName ?? ''"
+            :owner-user-id="ownerUserId"
+          />
         </div>
 
         <div v-else class="essence-empty">

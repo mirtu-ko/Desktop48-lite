@@ -20,6 +20,8 @@ const EVENT_CHANNELS = new Set<string>([
   'pocketDanmakuBatch',
   'pocketRoomBatch',
   'pocketUnreadBatch',
+  'roomAlertOpen',
+  'liveAlertOpen',
   'pocketAuthExpired',
   'pocketAuthChanged',
   'pocketAccountsChanged',

@@ -3,7 +3,9 @@
 //! 事件经 `pocketDanmakuBatch` 只推给订阅了该聊天室的窗口。
 //! 事件与参数口径与 `src/bridge.ts` 的通道表一致；`mod.rs` 的 `dispatch_from` 只做权限收敛与转调。
 
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(debug_assertions)]
+use serde_json::json;
 
 use super::super::{BridgeContext, arg, emit_to_window_label, to_value};
 

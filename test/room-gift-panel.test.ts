@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
-const source = readFileSync(new URL('../src/renderer/src/pages/Rooms.vue', import.meta.url), 'utf8')
+const source = readFileSync(new URL('../src/renderer/src/components/rooms/AuthenticatedRoomsPane.vue', import.meta.url), 'utf8')
 
 describe('房间送礼面板卸载条件', () => {
   it('换号或换频道立即关闭，权限/输入条变化在发送中或结果页保留面板', () => {

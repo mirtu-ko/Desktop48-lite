@@ -44,6 +44,8 @@ export interface UseRoomQChatClientOptions {
   mergeMessages: (incoming: PocketRoomMessageView[], mode: 'replace' | 'prepend' | 'append') => number
   /** 删除成功后同步从消息流 / 去重键 / 已删墓碑中摘除 */
   removeDeletedMessage: (messageId: string) => void
+  /** 可选：由编排层注入的共享 roomSyncPending ref，避免跨模块延迟绑定 bridge */
+  roomSyncPending?: import('vue').Ref<boolean>
 }
 
 /** 自己发的消息（userId 口径与 normalizePocketRoomMessage 一致） */
@@ -72,7 +74,7 @@ function isQChatConnectionInvalidError(message: string): boolean {
 export function useRoomQChatClient(options: UseRoomQChatClientOptions) {
   const qchatStatus = ref<PocketRoomQChatStatus>('disconnected')
   const qchatHint = ref('')
-  const roomSyncPending = ref(false)
+  const roomSyncPending = options.roomSyncPending ?? ref(false)
   const sendBusy = ref(false)
   const sendCooldownLeft = ref(0)
   const replyTarget = ref<PocketRoomReplyTarget | null>(null)

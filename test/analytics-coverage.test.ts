@@ -13,7 +13,7 @@ function readSource(relativePath: string): string {
 const BILIBILI_ROOM = readSource('../src/renderer/src/composables/use-bilibili-room.ts')
 const LIVES_BILIBILI = readSource('../src/renderer/src/pages/LivesBilibili.vue')
 const FANPAI_COMPOSER = readSource('../src/renderer/src/components/rooms/FanpaiComposer.vue')
-const ROOMS = readSource('../src/renderer/src/pages/Rooms.vue')
+const ROOMS = readSource('../src/renderer/src/components/rooms/AuthenticatedRoomsPane.vue')
 const UMAMI = readSource('../src/renderer/src/utils/umami.ts')
 
 /** 取某段声明到下一个顶层函数之间的源码：比非贪婪正则可靠，函数尾新加的逻辑也在范围内 */

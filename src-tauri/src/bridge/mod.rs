@@ -130,25 +130,25 @@ pub const CHANNELS: &[&str] = &[
     "pocketDanmakuStart",
     "pocketDanmakuSend",
     "pocketDanmakuStop",
-    // 房间域（只读：频道解析 / 频道列表 / 权限 / 历史 / 精华 / 末条 + QChat 订阅）
+    // 房间域（频道解析 / 状态统一查询 / 历史 / 精华 / 末条 / 发言删帖 + QChat 订阅）
     "pocketGetRoomChannel",
     "pocketGetRoomChannels",
-    "pocketGetServerChannels",
     "pocketGetServerDetail",
     "pocketGetRoomServerIcons",
-    "pocketGetRoomPermissions",
     "pocketInspectRoomChannel",
     "pocketGetRoomMessages",
     "pocketGetRoomEssenceMessages",
     "pocketGetRoomLastMessages",
     "pocketUnreadState",
+    "pocketSetRoomAlerts",
+    "pocketSendTestRoomAlert",
+    "pocketRoomAlertMembers",
+    "pocketSetRoomViewing",
     "pocketMarkRead",
     "pocketMarkAllRead",
-    // 小房间（门禁频道）：发现 / 作废 / 暗号问题 / 门禁定性
+    // 小房间（门禁频道）：发现 / 作废 / 暗号提交
     "pocketRefreshSmallChannel",
     "pocketInvalidateSmallChannel",
-    "pocketGetRoomQuestion",
-    "pocketGetRoomGate",
     "pocketCheckRoomAnswer",
     "roomAlbumDownload",
     "pocketRoomQChatEnter",
@@ -220,7 +220,6 @@ const FLOAT_WINDOW_CHANNELS: &[&str] = &[
     "pocketGetLiveResult",
     // 直播弹幕发送前的成员房间禁言检测（channel 解析 + room/info 权限）
     "pocketGetRoomChannel",
-    "pocketGetRoomPermissions",
     "pocketInspectRoomChannel",
     "pocketDanmakuStart",
     "pocketDanmakuSend",
@@ -283,6 +282,8 @@ pub struct BridgeContext {
     room_cache: Arc<crate::room::RoomCache>,
     /// 房间 QChat 会话表（账号维度，按频道订阅）。
     room_qchat: crate::room_qchat::RoomQChatSessions,
+    /// 房间提醒：按偏好持有后台 QChat 订阅并投递桌面通知。
+    room_alerts: Arc<crate::room_alerts::RoomAlertRuntime>,
     /// 房间未读检测（Rust 是唯一真相，渲染层只做镜像）。
     unread: Arc<crate::unread::UnreadStore>,
     /// B 站弹幕会话（按房间复用一条 WSS 连接）。
@@ -367,6 +368,7 @@ impl BridgeContext {
         let unread = Arc::new(crate::unread::UnreadStore::load(data_dir));
         unread.set_active_account(
             (!active_account.is_empty()).then_some(active_account),
+            (!pocket.auth_state().user_id.is_empty()).then_some(pocket.auth_state().user_id),
             true,
             false,
         );
@@ -374,8 +376,15 @@ impl BridgeContext {
             // room/info 单一出口观察者：只有当前缓存回包才改门禁真相源；旧在途回包不得清掉新门禁 / 冷却。
             let unread_for_inspect = unread.clone();
             room_cache.set_inspect_listener(Some(Arc::new(move |channel_id, state| match state {
-                crate::room::RoomChannelState::Ok { .. } => {
+                crate::room::RoomChannelState::Ok { meta, .. } => {
                     unread_for_inspect.sync_small_channel_gate(channel_id, None);
+                    if let Some(name) = meta.get("channelName").and_then(Value::as_str) {
+                        let server_id = meta
+                            .get("serverId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        unread_for_inspect.remember_channel_name(server_id, channel_id, name);
+                    }
                 }
                 crate::room::RoomChannelState::Gated { gate, .. } => {
                     unread_for_inspect
@@ -407,6 +416,7 @@ impl BridgeContext {
             danmaku: crate::danmaku::DanmakuSessions::new(),
             room_cache,
             room_qchat,
+            room_alerts: Arc::new(crate::room_alerts::RoomAlertRuntime::default()),
             unread,
             danmaku_sessions: crate::bilibili_danmaku::DanmakuSessions::new(),
             // 下载任务的 HLS 请求与服务端请求共用同一道出口闸门
@@ -477,6 +487,10 @@ impl BridgeContext {
         &self.unread
     }
 
+    pub fn room_cache(&self) -> &crate::room::RoomCache {
+        &self.room_cache
+    }
+
     /// 成员库里的官方账号 userId 列表（小房间发现区分官方 server 副频道用）。
     pub fn official_ids(&self) -> Vec<i64> {
         self.db.with(|db| db.official_ids())
@@ -489,8 +503,9 @@ impl BridgeContext {
         }
         self.room_cache.clear_account_cache();
         self.room_qchat.reset();
+        self.room_alerts.reset();
         self.danmaku.reset();
-        self.unread.set_active_account(None, true, false);
+        self.unread.set_active_account(None, None, true, false);
         self.publish_unread();
         if let Ok(accounts) = to_value(&self.pocket.list_accounts()) {
             self.broadcast("pocketAccountsChanged", accounts);
@@ -614,6 +629,10 @@ impl BridgeContext {
         &self.room_qchat
     }
 
+    pub fn room_alerts(&self) -> Arc<crate::room_alerts::RoomAlertRuntime> {
+        Arc::clone(&self.room_alerts)
+    }
+
     /// 独立播放窗状态表（窗口生命周期与置顶策略）。
     pub fn float_windows(&self) -> &crate::float_window::FloatWindows {
         &self.floats
@@ -626,7 +645,7 @@ impl BridgeContext {
         let _ = self.app.set(app);
     }
 
-    fn app_handle(&self) -> Result<AppHandle, String> {
+    pub(crate) fn app_handle(&self) -> Result<AppHandle, String> {
         self.app
             .get()
             .cloned()
@@ -811,21 +830,21 @@ impl BridgeContext {
             | "pocketGetLiveResult"
             | "pocketDanmakuStop"
             | "roomAlbumDownload" => channels::danmaku::dispatch(self, channel, args, caller).await,
-            // 房间域（只读）
+            // 房间域
             "pocketRefreshSmallChannel"
             | "pocketInvalidateSmallChannel"
-            | "pocketGetRoomQuestion"
-            | "pocketGetRoomGate"
             | "pocketCheckRoomAnswer"
             | "pocketUnreadState"
+            | "pocketSetRoomAlerts"
+            | "pocketSendTestRoomAlert"
+            | "pocketRoomAlertMembers"
+            | "pocketSetRoomViewing"
             | "pocketMarkRead"
             | "pocketMarkAllRead"
             | "pocketGetRoomChannel"
             | "pocketGetRoomChannels"
-            | "pocketGetServerChannels"
             | "pocketGetServerDetail"
             | "pocketGetRoomServerIcons"
-            | "pocketGetRoomPermissions"
             | "pocketInspectRoomChannel"
             | "pocketGetRoomMessages"
             | "pocketGetRoomEssenceMessages"
@@ -1212,7 +1231,6 @@ mod tests {
             "floatWindowSetTopmost",
             "floatWindowSetTopmostPreference",
             "pocketGetAuthState",
-            "pocketGetServerChannels",
             "pocketGetServerDetail",
             "pocketGetRoomServerIcons",
             "pocketListAccounts",

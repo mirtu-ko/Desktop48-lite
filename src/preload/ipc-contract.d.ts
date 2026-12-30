@@ -502,7 +502,7 @@ export interface PocketRoomGate {
   kind: PocketRoomGateKind
   /** 服务端业务码；回包没给时省略 */
   status?: number
-  /** 服务端原文（question 类型为空串：它的原文是 JSON 信封，题面走 pocketGetRoomQuestion） */
+  /** 服务端原文（question 类型为空串：它的原文是 JSON 信封，题面由 pocketInspectRoomChannel 返回） */
   message: string
 }
 
@@ -694,6 +694,18 @@ export interface PocketMarkAllReadResult {
   /** 清掉未读的频道数（大 / 小房间各计一次） */
   channels: number
 }
+/** 成员提醒偏好：大房间房主发言 / 小房间房主发言 / 个人开播 */
+export interface PocketRoomAlerts {
+  room: boolean
+  small?: boolean
+  live: boolean
+}
+/** 设置页提醒管理列表的一行（name 由渲染层用成员名录补齐） */
+export interface PocketRoomAlertMember {
+  userId: number
+  name: string
+  smallUnlocked: boolean
+}
 /** 未读全量快照 */
 export interface PocketUnreadBatch {
   rooms: Record<string, PocketUnreadRoomState>
@@ -706,6 +718,8 @@ export interface PocketUnreadBatch {
    * 房间页左列预览镜像用，替代页面自有的 60s 预览轮询。可选 = 旧快照回落为空。
    */
   previews?: PocketRoomLastMessage[]
+  /** 当前口袋身份的成员提醒偏好（userId 为键） */
+  alerts?: Record<string, PocketRoomAlerts>
 }
 
 // ===== 类型化 IPC 通道映射 =====
@@ -905,11 +919,6 @@ interface StaticIpcInvokeMap {
    * 全部待解析成员失败才 reject；token 失效原样 reject。不做取关清理。
    */
   pocketGetRoomChannels: InvokeSpec<[userIds: number[]], Array<{ userId: number, channel: PocketRoomChannel }>>
-  /**
-   * 拉取当前账号在房间的发言权限（room/info 的 userFunction）：sendText=false = 禁止发言。
-   * 未登录返回 null；小房间暗号未通过（status 2001）等失败 reject，调用方按「未知」处理。
-   */
-  pocketGetRoomPermissions: InvokeSpec<[channelId: string], PocketRoomPermission | null>
   /** 房间频道状态统一查询（room/info：权限 / 门禁 / 暗号题面 / 关闭态）；force=true 绕过 5s 短缓存 */
   pocketInspectRoomChannel: InvokeSpec<[channelId: string, force?: boolean], PocketRoomChannelState>
   /** 拉取房间频道消息（msgTime 倒序最新在前；nextTime 为更早历史游标，轮询传 0 拉最新） */
@@ -918,8 +927,6 @@ interface StaticIpcInvokeMap {
   pocketGetRoomEssenceMessages: InvokeSpec<[channelId: string, serverId: string, nextTime?: number], PocketRoomMessages>
   /** 批量拉取各 server 频道的最后一条消息（左侧列表预览） */
   pocketGetRoomLastMessages: InvokeSpec<[serverIds: string[]], PocketRoomLastMessage[]>
-  /** 拉取 team server 下全部频道的 id 与名称（房间页 tab 显示真实频道名；失败返回空数组） */
-  pocketGetServerChannels: InvokeSpec<[serverId: string], PocketServerChannel[]>
   /** 拉取 team server 资料与频道列表（房间页 tab 图标 + 右侧频道资料卡）；force=true 跳过缓存 */
   pocketGetServerDetail: InvokeSpec<[serverId: string, force?: boolean], PocketServerDetail>
   /** 拉取房间左列头像（team/server/list 的 serverIcon，按传入 serverId 过滤）；未登录返回空数组 */
@@ -932,14 +939,18 @@ interface StaticIpcInvokeMap {
   pocketDanmakuStop: InvokeSpec<[chatroomId: string], void>
   /** 房间未读全量快照（启动时回取一次；后续变化走 pocketUnreadBatch 事件） */
   pocketUnreadState: InvokeSpec<[], PocketUnreadBatch>
+  /** 设置成员提醒（大 / 小房间 / 个人开播）；三项全关删除条目 */
+  pocketSetRoomAlerts: InvokeSpec<[account: string, userId: number, alerts: PocketRoomAlerts], void>
+  /** 开发期发送一条测试系统通知，用于验证系统通知权限与点击跳转 */
+  pocketSendTestRoomAlert: InvokeSpec<[userId: number, kind?: 'room' | 'small', name?: string], void>
+  /** 当前账号已开启任一提醒的成员（只读本地名单，不访问成员房间） */
+  pocketRoomAlertMembers: InvokeSpec<[], PocketRoomAlertMember[]>
+  /** 当前页面正在观看的房间；推送先暂存，贴底确认后清零，2 秒未确认落入未读 */
+  pocketSetRoomViewing: InvokeSpec<[userId: number | null, target?: 'room' | 'small'], void>
   /** 作废失效的小房间归属（房主更新后旧频道被删）；下一轮检测重新枚举该 server */
   pocketInvalidateSmallChannel: InvokeSpec<[userId: number], void>
   /** 重新发现小房间（枚举 server 频道列表）；force 绕过发现间隔，用于旧频道刚失效 */
   pocketRefreshSmallChannel: InvokeSpec<[userId: number, force?: boolean], PocketRoomChannel | null>
-  /** 拉取小房间的暗号问题；null = 无门禁（room/info 未被拦），其余错误 reject；force 绕过短缓存 */
-  pocketGetRoomQuestion: InvokeSpec<[channelId: string, force?: boolean], PocketRoomQuestion | null>
-  /** 小房间门禁定性（暗号 / 赠送鸡腿 / 贡献守护 / 未知）；null = 无门禁；force 绕过短缓存 */
-  pocketGetRoomGate: InvokeSpec<[channelId: string, force?: boolean], PocketRoomGate | null>
   /**
    * 提交小房间暗号：走服务端校验端点，success 才算通过（via=server）；
    * 接口不可达时 reason=unverified。
@@ -1046,6 +1057,17 @@ export type IpcEventMap = {
    * 未读状态由主进程统一持有、每个窗口各存镜像，因此广播给全部窗口（见 main/ipc/send.ts）。
    */
   pocketUnreadBatch: [state: PocketUnreadBatch]
+  /** 点击房间消息系统通知：主窗口据此打开对应成员的大/小房间 */
+  roomAlertOpen: [target: { userId: number, kind: 'room' | 'small' }]
+  /** 点击个人开播系统通知：主窗口据此打开/聚焦独立播放窗 */
+  liveAlertOpen: [target: {
+    userId: number
+    liveId: string
+    nickname?: string
+    title?: string
+    startTime: number
+    liveType: number
+  }]
   /** 登录凭证已因 token 失效被清除（对端：pocket-auth.ts），各窗镜像据此复位 */
   pocketAuthExpired: []
   /** 换号成功（大号 ⇄ 小号 / 多账号切换）：新登录态广播全窗，渲染层据 savedAt 变更加载各账号维度数据 */

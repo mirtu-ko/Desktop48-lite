@@ -7,6 +7,7 @@ import { pocketAuthState } from '@renderer/stores/pocket-auth'
 import Tools from '@renderer/utils/tools'
 import { ElMessageBox } from 'element-plus'
 import { computed } from 'vue'
+import SettingRoomAlerts from './SettingRoomAlerts.vue'
 
 /**
  * 内容与可见性组：屏蔽成员名单、消息字号。
@@ -54,6 +55,7 @@ async function onPickMessageFont(value: string | number | boolean | undefined): 
   <h2 class="setting-group-label" data-setting-group="content">
     内容与可见性
   </h2>
+  <SettingRoomAlerts v-if="loggedIn" />
   <section v-if="loggedIn" class="setting-card glass-card">
     <div class="setting-row">
       <span

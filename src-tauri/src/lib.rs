@@ -35,6 +35,7 @@ pub mod pocket_message;
 pub mod power_save;
 pub mod room;
 pub mod room_album;
+pub mod room_alerts;
 pub mod room_qchat;
 #[cfg(debug_assertions)]
 pub mod room_qchat_dev;
@@ -45,6 +46,7 @@ pub mod sigua_login;
 pub mod tasks;
 #[cfg(test)]
 pub(crate) mod test_temp;
+pub mod tray;
 pub mod unread;
 pub mod window_geometry;
 pub mod windows;
@@ -102,6 +104,16 @@ pub fn wire_maximize_events(window: tauri::WebviewWindow) {
     let last = Arc::new(AtomicBool::new(window.is_maximized().unwrap_or(false)));
     let handle = window.app_handle().clone();
     window.on_window_event(move |event| match event {
+        // 主窗口关闭改为隐藏到后台：通知、未读与 QChat 订阅必须继续运行。
+        // 托盘“退出应用”或托盘未成功创建时放行真正的 close，避免无退出入口。
+        tauri::WindowEvent::CloseRequested { api, .. }
+            if label == "main" && !tray::is_quitting() && tray::is_available() =>
+        {
+            api.prevent_close();
+            if let Some(window) = handle.get_webview_window("main") {
+                let _ = window.hide();
+            }
+        }
         tauri::WindowEvent::Resized(_) => {
             if let Some(window) = handle.get_webview_window(&label) {
                 let now = window.is_maximized().unwrap_or(false);
@@ -145,6 +157,7 @@ pub fn run() {
             windows::show_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
@@ -176,6 +189,7 @@ pub fn run() {
                 ));
             }
             app.manage(context);
+            room_alerts::install_click_handler(app.handle());
 
             // 先按**已落盘**的未读快照刷一次：未读状态是持久化的（`pocket48-unread/<accountId>.json`），
             // 冷启动时就有内容，不该等到 8 秒后的首轮探测。
@@ -256,6 +270,21 @@ pub fn run() {
                 });
             }
 
+            // 房间提醒订阅：按偏好维护后台 QChat 频道；关闭主窗后仍继续接收并弹系统通知。
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        if let Some(context) = handle.try_state::<BridgeContext>() {
+                            crate::room_alerts::sync(&context).await;
+                        } else {
+                            break;
+                        }
+                    }
+                });
+            }
+
             // 主窗口几何：按当前工作区计算尺寸并居中（对照 Electron `computeWindowBounds` + `centerWindow`）。
             // tauri.conf.json 里的尺寸只是「拿不到显示器时」的兜底值。
             if let Some(window) = app.get_webview_window("main") {
@@ -308,6 +337,9 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 wire_maximize_events(window);
             }
+
+            // 托盘放在主窗显示之后：关闭主窗后仍可唤回或显式退出。
+            tray::setup(app.handle());
 
             Ok(())
         })

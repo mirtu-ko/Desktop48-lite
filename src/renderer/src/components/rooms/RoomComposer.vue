@@ -1,0 +1,299 @@
+<script setup lang="ts">
+import type { InputInstance } from 'element-plus'
+import { Close, Lock, Refresh } from '@element-plus/icons-vue'
+import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
+import { ref } from 'vue'
+
+/**
+ * 房间输入条：回复摘要 + 输入框 + 发送按钮。只负责「长什么样」与把交互抛出去——
+ * 草稿、连接状态、冷却、禁言判断、发送编排全部留在页面；
+ * 本地状态只有输入框实例，供页面调用 focus()。
+ */
+defineProps<{
+  /** 引用摘要；null 表示不在回复态 */
+  replyTarget: { senderName: string, text: string } | null
+  /** 发送中（按钮 loading） */
+  sendBusy: boolean
+  draft: string
+  /** 阻断态：输入框转为警告色，说明为什么发不出去 */
+  blocked: boolean
+  muted: boolean
+  placeholder: string
+  /** 允许编辑（连接未就绪时为 false） */
+  canSend: boolean
+  /** 能否发送（草稿为空 / 冷却 / 未连接时为 false） */
+  usable: boolean
+  sendHint: string
+  sendLabel: string
+  /** 实时连接未就绪时展示独立的重试连接图标按钮 */
+  showRetry: boolean
+  retryBusy: boolean
+  /** 服务端明确允许本账号在当前房间送礼时才显示入口 */
+  canGift: boolean
+  /** 礼物面板是否展开 */
+  giftOpen: boolean
+}>()
+
+const emit = defineEmits<{
+  'update:draft': [value: string]
+  'cancelReply': []
+  'composerClick': []
+  'draftEnter': [event: KeyboardEvent]
+  'send': []
+  'retry': []
+  'gift': []
+}>()
+
+const draftInput = ref<InputInstance | null>(null)
+
+/** Enter 发送（单行输入框阻止默认行为）；组词态不拦截 */
+function onKeydown(event: KeyboardEvent | Event) {
+  if (!(event instanceof KeyboardEvent))
+    return
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing)
+    return
+  event.preventDefault()
+  emit('draftEnter', event)
+}
+
+/** 供页面点「回复」后把焦点交回输入框 */
+function focus(): void {
+  draftInput.value?.focus()
+}
+
+defineExpose({ focus })
+</script>
+
+<template>
+  <div class="chat-composer">
+    <div v-if="replyTarget" class="composer-reply">
+      <span class="composer-reply-name">回复 {{ replyTarget.senderName }}</span>
+      <span class="composer-reply-text">{{ replyTarget.text || '消息' }}</span>
+      <button
+        type="button"
+        class="composer-reply-close"
+        title="取消回复"
+        aria-label="取消回复"
+        @click="emit('cancelReply')"
+      >
+        <el-icon :size="12">
+          <Close />
+        </el-icon>
+      </button>
+    </div>
+    <div class="composer-row">
+      <button
+        v-if="canGift"
+        type="button"
+        class="composer-gift room-gift-toggle"
+        :class="{ 'is-on': giftOpen }"
+        :aria-expanded="giftOpen"
+        :title="giftOpen ? '收起礼物' : '送礼物'"
+        :aria-label="giftOpen ? '收起礼物' : '送礼物'"
+        @click="emit('gift')"
+      >
+        <MediaIcon name="gift" />
+      </button>
+      <el-input
+        ref="draftInput"
+        :model-value="draft"
+        class="composer-input"
+        :class="{ 'is-blocked': blocked }"
+        :placeholder="placeholder"
+        :readonly="!canSend"
+        maxlength="500"
+        clearable
+        @update:model-value="emit('update:draft', $event)"
+        @click="emit('composerClick')"
+        @keydown="onKeydown"
+      >
+        <template #prefix>
+          <span v-if="muted" class="composer-muted-mark">
+            <el-icon :size="12">
+              <Lock />
+            </el-icon>
+            全员禁言
+          </span>
+        </template>
+      </el-input>
+      <button
+        v-if="showRetry"
+        type="button"
+        class="composer-retry"
+        :disabled="retryBusy"
+        :title="retryBusy ? '正在重新连接房间' : '连接未就绪，点击重试连接'"
+        :aria-label="retryBusy ? '正在重新连接房间' : '重试连接'"
+        @click="emit('retry')"
+      >
+        <el-icon :size="15" :class="{ 'is-loading': retryBusy }">
+          <Refresh />
+        </el-icon>
+      </button>
+      <el-button
+        class="composer-send"
+        type="primary"
+        round
+        :loading="sendBusy"
+        :disabled="!usable"
+        :title="sendHint"
+        @click="emit('send')"
+      >
+        {{ sendLabel }}
+      </el-button>
+    </div>
+  </div>
+</template>
+
+<style scoped lang="scss">
+@use '../../assets/css/fluid' as *;
+
+.chat-composer {
+  flex: none;
+  padding: fluid(8px, 10px) var(--chat-pad-x) calc(fluid(8px, 10px) + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
+.composer-reply {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  font-size: 12px;
+  background: var(--el-fill-color-lighter);
+}
+
+.composer-reply-name {
+  flex: none;
+  font-weight: 600;
+  color: var(--color-rooms);
+}
+
+.composer-reply-text {
+  overflow: hidden;
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--el-text-color-secondary);
+}
+
+.composer-reply-close {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  margin-left: auto;
+  padding: 2px;
+  border: none;
+  border-radius: var(--radius-xs);
+  color: var(--el-text-color-secondary);
+  background: transparent;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    background-color 0.15s ease;
+
+  &:hover {
+    color: var(--el-text-color-primary);
+    background: var(--el-fill-color);
+  }
+}
+
+.composer-input.is-blocked :deep(.el-input__wrapper) {
+  background: var(--el-color-warning-light-9);
+  box-shadow: 0 0 0 1px var(--el-color-warning-light-5) inset;
+}
+
+.composer-input.is-blocked :deep(.el-input__inner),
+.composer-input.is-blocked :deep(.el-input__inner::placeholder) {
+  color: var(--el-color-warning-dark-2);
+}
+
+.composer-muted-mark {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  margin-right: 6px;
+  padding-right: 8px;
+  border-right: 1px solid var(--el-color-warning-light-5);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--el-color-warning-dark-2);
+}
+
+.composer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.composer-gift {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 50%;
+  color: var(--el-text-color-regular);
+  background: var(--el-fill-color-blank);
+  font-size: 17px;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    box-shadow 0.15s ease;
+
+  &:hover {
+    color: color-mix(in srgb, var(--color-gifts) 52%, var(--ink-deep));
+    border-color: color-mix(in srgb, var(--color-gifts) 42%, transparent);
+    background: color-mix(in srgb, var(--color-gifts) 10%, transparent);
+  }
+
+  &.is-on {
+    color: #fff;
+    border-color: var(--color-gifts);
+    background: var(--color-gifts);
+    box-shadow: 0 2px 6px -2px color-mix(in srgb, var(--color-gifts) 55%, transparent);
+  }
+}
+
+.composer-retry {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 50%;
+  color: var(--color-rooms);
+  background: var(--el-fill-color-blank);
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    border-color 0.15s ease,
+    background-color 0.15s ease;
+
+  &:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--color-rooms) 45%, transparent);
+    background: color-mix(in srgb, var(--color-rooms) 10%, transparent);
+  }
+
+  &:disabled {
+    color: var(--el-text-color-placeholder);
+    cursor: default;
+  }
+}
+
+.composer-send {
+  flex: none;
+  min-width: 64px;
+}
+</style>

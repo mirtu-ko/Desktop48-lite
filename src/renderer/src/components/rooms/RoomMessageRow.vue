@@ -9,7 +9,8 @@ import PreviewImage from '@renderer/components/ui/PreviewImage.vue'
 import { pocketAvatarUrl } from '@renderer/utils/pocket-avatar'
 import { isPlaceholderText, liveShareTitle, pocketRoomCopyTargets, webShareTitle } from '@renderer/utils/pocket-room-message'
 import { formatClockTime, formatShortTime } from '@renderer/utils/room-message-layout'
-import { computed } from 'vue'
+import { useResizeObserver } from '@vueuse/core'
+import { computed, nextTick, ref, watch } from 'vue'
 
 /**
  * 房间消息流的单条气泡行（时间分隔 + 未读分割线 + 头像 / 昵称 / 气泡 / 媒体 / 翻牌 / 直播卡）。
@@ -30,8 +31,6 @@ const props = defineProps<{
   arrivingIds: ReadonlySet<string>
   isOwner: boolean
   quoteTone: PocketRoomQuoteTone
-  longText: boolean
-  clamped: boolean
   previewList: string[]
   previewIndex: number
   previewMetas: MessageImageMeta[]
@@ -45,12 +44,63 @@ const props = defineProps<{
 const emit = defineEmits<{
   menu: [event: MouseEvent, message: PocketRoomMessageView]
   copy: [message: PocketRoomMessageView]
-  toggleLong: [id: string]
   mediaLoad: []
   giftError: [src: string]
   openLive: [message: PocketRoomMessageView]
   openShare: [message: PocketRoomMessageView]
 }>()
+
+/** 长文折叠候选阈值：绝大多数短消息不挂 ResizeObserver，避免破坏 content-visibility: auto */
+const LONG_TEXT_CHAR_THRESHOLD = 160
+const LONG_TEXT_LINE_THRESHOLD = 8
+
+const textEl = ref<HTMLElement | null>(null)
+const expanded = ref(false)
+const isLongText = ref(false)
+
+const mayOverflow = computed(() => {
+  const text = props.message.text
+  if (!text)
+    return false
+  if (text.length >= LONG_TEXT_CHAR_THRESHOLD)
+    return true
+  let newlines = 0
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10 && ++newlines >= LONG_TEXT_LINE_THRESHOLD - 1)
+      return true
+  }
+  return false
+})
+
+const clamped = computed(() => mayOverflow.value && !expanded.value)
+const clampedMasked = computed(() => isLongText.value && !expanded.value)
+
+function measureTextOverflow(): void {
+  if (!mayOverflow.value) {
+    isLongText.value = false
+    return
+  }
+  const el = textEl.value
+  // content-visibility: auto 跳过离屏布局时 clientHeight 为 0，等进入视口后再由 ResizeObserver 复测
+  if (!el || el.clientHeight === 0 || expanded.value)
+    return
+  isLongText.value = el.scrollHeight > el.clientHeight + 1
+}
+
+useResizeObserver(
+  computed(() => (mayOverflow.value ? textEl.value : null)),
+  measureTextOverflow,
+)
+
+watch(() => props.message.id, () => {
+  expanded.value = false
+  isLongText.value = false
+})
+
+function toggleExpanded(): void {
+  expanded.value = !expanded.value
+  void nextTick(() => emit('mediaLoad'))
+}
 
 /** 复制项文案：与页面右键菜单同一套 UILabel，组件内只用于 hover 复制按钮提示 */
 const COPY_LABELS: Record<PocketRoomCopyKey, string> = {
@@ -357,21 +407,22 @@ const liveHint = computed(() => {
                 referrerpolicy="no-referrer"
                 @error="emit('giftError', message.giftImage)"
               >
-              <!-- 正文：超长的先收起（由 measureLongText 量出高度登记），末行渐隐提示还有内容 -->
+              <!-- 正文：候选长文默认限高 10 行，仅真实溢出时加渐隐遮罩并展示展开按钮 -->
               <div
+                ref="textEl"
                 class="msg-text"
-                :class="{ 'is-clamped': clamped }"
+                :class="{ 'is-clamped': clamped, 'is-clamped-masked': clampedMasked }"
                 :data-msg-id="message.id"
               >
                 {{ message.text }}
               </div>
               <button
-                v-if="longText"
+                v-if="isLongText"
                 type="button"
                 class="msg-text-toggle"
-                @click="emit('toggleLong', message.id)"
+                @click="toggleExpanded"
               >
-                {{ clamped ? '展开全文' : '收起' }}
+                {{ expanded ? '收起' : '展开全文' }}
               </button>
             </template>
           </div>
@@ -403,11 +454,14 @@ const liveHint = computed(() => {
   font-weight: 600;
 }
 
-/* 每条消息自成布局 / 样式隔离容器：整列 800 行时新增 / 移除一行只失效自身，
- * 不拖累整棵子树的 PrePaint 与布局。只 contain layout + style，不用 paint ——
- * 到达高亮的左侧细条画在行外 7px，paint containment 会裁掉它 */
+/* 每条消息自成内容可见性容器，离屏跳过布局与绘制（800 行满窗无需虚拟列表）。
+ * content-visibility: auto 会隐式启用 paint containment，
+ * 通过 padding-left/margin-left 预留 7px 让 .msg-row.is-arriving::before（left: -7px）留在绘制边界内 */
 .msg-item {
-  contain: layout style;
+  padding-left: 7px;
+  margin-left: -7px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
 }
 
 /* ===== 聊天气泡卡片 ===== */
@@ -651,11 +705,13 @@ const liveHint = computed(() => {
 }
 
 /* ===== 长文折叠：成员小作文超过 10 行先收起来 ===== */
-/* 收起态用 max-height 截断（而非 line-clamp）：scrollHeight 仍报完整内容高度，
- * measureLongText 才能反复量出「超长」而不来回抖动。行数由页面按 COLLAPSE_LINES 注入 */
+/* 候选长文未展开态先用 max-height 限高（不加渐隐），scrollHeight > clientHeight 时再加渐隐与展开按钮 */
 .msg-text.is-clamped {
-  max-height: calc(1.6em * var(--collapse-lines, 10));
+  max-height: calc(1.6em * 10);
   overflow: hidden;
+}
+
+.msg-text.is-clamped-masked {
   /* 末行渐隐，提示下面还有内容 */
   mask-image: linear-gradient(180deg, #000 74%, transparent);
 }

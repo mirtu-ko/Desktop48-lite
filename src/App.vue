@@ -7,6 +7,7 @@ import BackTopButton from '@renderer/components/app/BackTopButton.vue'
 import DownloadsEntry from '@renderer/components/app/DownloadsEntry.vue'
 import DownloadsCard from '@renderer/components/ui/DownloadsCard.vue'
 import { installTasks } from '@renderer/stores/tasks'
+import { useFloatPlayersStore } from '@renderer/stores/float-players'
 import FloatAudioBar from '@renderer/components/floats/FloatAudioBar.vue'
 import EventBus from '@renderer/services/event-bus'
 import { installPocketUnread, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
@@ -40,6 +41,37 @@ if (import.meta.env.DEV) {
 // 房间未读：Rust 60s 轮询检测，本 store 只做镜像；Dock「房间」项据此显示角标
 const { totalUnread } = usePocketUnreadStore()
 installPocketUnread()
+
+// 点击房间消息的系统通知：路由到对应成员的房间；小房间由房间页在进房后切到小房间页签。
+window.mainAPI.roomAlertOpen((target) => {
+  const userId = Number(target?.userId)
+  if (!Number.isFinite(userId) || userId <= 0)
+    return
+  void router.push({
+    path: '/rooms',
+    query: {
+      member: String(userId),
+      ...(target.kind === 'small' ? { small: '1' } : {}),
+    },
+  })
+})
+
+// 点击个人开播通知：交给独立播放窗；场次失效由播放窗按既有逻辑展示结束态。
+const { openLive } = useFloatPlayersStore()
+window.mainAPI.liveAlertOpen((target) => {
+  const liveId = String(target?.liveId ?? '')
+  if (!liveId)
+    return
+  openLive({
+    liveId,
+    nickname: target.nickname,
+    title: target.title || '直播',
+    startTime: Number(target.startTime) || Date.now(),
+    liveType: Number(target.liveType) || 1,
+    liveMode: 0,
+    source: 'user',
+  })
+})
 
 // 任务系统：恢复一次任务快照并订阅进度（录制 / 下载）
 installTasks()

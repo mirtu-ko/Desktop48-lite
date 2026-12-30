@@ -1,8 +1,9 @@
-//! 房间域只读 HTTP 通道（对照 Electron `pocket-auth.ts` 的房间部分）。
+//! 房间域 HTTP 通道（对照 Electron `pocket-auth.ts` 的房间部分）。
 //!
-//! 只做：频道解析 → 频道列表 → 发言权限 → 历史 / 精华 / 末条消息。不实现发送、删除、问答应答。
+//! 覆盖频道解析、server 资料与频道列表、room/info 统一状态查询、历史 / 精华 / 末条消息、
+//! 以及小房间暗号校验（发言与删帖位于 `room_send` 模块）。
 //!
-//! 两条缓存：发言权限 30s，server 频道列表 5min。
+//! 核心缓存：room/info 5s 短缓存，server 资料与频道列表 5min。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -363,9 +364,9 @@ impl RoomCache {
     fn cached_channel(&self, user_id: i64) -> Option<ChannelEntry> {
         let guard = self.channels.lock().ok()?;
         let entry = guard.get(&user_id)?;
-        // 有频道的条目长期有效；空占位按来源使用短/长 TTL 重试
+        // 有效频道与落盘口径一致按 STORED_CHANNEL_TTL 过期；空占位按来源使用短/长 TTL 重试
         if !entry.channel_id.is_empty() {
-            Some(entry.clone())
+            (entry.resolved_at.elapsed() < STORED_CHANNEL_TTL).then(|| entry.clone())
         } else {
             let ttl = if entry.negative_source == Some("star-map") {
                 STAR_MAP_MISS_TTL
@@ -389,6 +390,19 @@ impl RoomCache {
             );
         }
         self.persist();
+    }
+
+    /// 作废单个成员的频道缓存（频道探测连续失败 / 换房重解析前调用），避免重解析拿到旧缓存。
+    pub fn invalidate_channel(&self, user_id: i64) {
+        let removed = self
+            .channels
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&user_id))
+            .is_some();
+        if removed {
+            self.persist();
+        }
     }
 
     /// 写入无房间空占位（star-map 来源用短 TTL 重试；其它空占位走默认长 TTL）。
@@ -438,6 +452,37 @@ impl RoomCache {
         if let Ok(mut guard) = self.server_details.lock() {
             guard.insert(detail.server_id.clone(), (Instant::now(), detail));
         }
+    }
+
+    /// 从本地 `server/detail` 或 `room/info` 缓存读取频道名（只读内存，不触发网络）。
+    pub fn cached_channel_name(&self, server_id: &str, channel_id: &str) -> Option<String> {
+        let channel_id = channel_id.trim();
+        if channel_id.is_empty() {
+            return None;
+        }
+        let server_id = server_id.trim();
+        if !server_id.is_empty()
+            && let Some(detail) = self.cached_server_detail(server_id)
+            && let Some(name) = detail
+                .channels
+                .iter()
+                .find(|channel| channel.channel_id == channel_id)
+                .map(|channel| channel.channel_name.trim())
+                .filter(|name| !name.is_empty())
+        {
+            return Some(name.to_string());
+        }
+        self.cached_room_info(channel_id)
+            .and_then(|envelope| envelope.content)
+            .and_then(|content| {
+                content
+                    .get("channelInfo")
+                    .and_then(|info| info.get("channelName"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            })
     }
 
     fn server_icon_generation(&self) -> u64 {
@@ -1192,6 +1237,42 @@ pub async fn room_channel(pocket: &PocketAccount, user_id: i64) -> Result<Value,
             },
         }
     }
+}
+
+/// 优先复用 `RoomCache` 频道缓存，未命中时再走 `room_channel`（带在途去重）并回填缓存。
+/// 供 `unread` 模块与房间页共享频道解析结果，避免重复调用 `server/jump`。
+pub async fn room_channel_cached(
+    cache: &RoomCache,
+    pocket: &PocketAccount,
+    user_id: i64,
+) -> Result<Value, String> {
+    if pocket.token().is_none() {
+        return Ok(json!({ "serverId": "", "channelId": "" }));
+    }
+    if let Some(entry) = cache
+        .cached_channel(user_id)
+        .filter(|entry| !entry.channel_id.is_empty() && !entry.server_id.is_empty())
+    {
+        return Ok(json!({
+            "serverId": entry.server_id,
+            "channelId": entry.channel_id,
+        }));
+    }
+    let info = room_channel(pocket, user_id).await?;
+    let server_id = info
+        .get("serverId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let channel_id = info
+        .get("channelId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !server_id.is_empty() && !channel_id.is_empty() {
+        cache.store_channel(user_id, server_id, channel_id);
+    }
+    Ok(info)
 }
 
 /// 频道解析的并发度：与 `net.rs` 的单域名在途上限一致，再高只会排队。
@@ -2644,5 +2725,23 @@ mod tests {
         cache.invalidate_room_info(Some("c1"));
         cache.notify_inspect("c1", &new, &state);
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn invalidate_channel_removes_memory_and_persisted_entry() {
+        let dir = tmp_dir("invalidate-channel");
+        let cache = RoomCache::load(&dir);
+        cache.store_channel(101, "s1".into(), "c1".into());
+        cache.store_channel(202, "s2".into(), "c2".into());
+        assert_eq!(cache.cached_channel(101).unwrap().channel_id, "c1");
+
+        cache.invalidate_channel(101);
+        assert!(cache.cached_channel(101).is_none());
+        assert_eq!(cache.cached_channel(202).unwrap().channel_id, "c2");
+
+        let reloaded = RoomCache::load(&dir);
+        assert!(reloaded.cached_channel(101).is_none());
+        assert_eq!(reloaded.cached_channel(202).unwrap().channel_id, "c2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

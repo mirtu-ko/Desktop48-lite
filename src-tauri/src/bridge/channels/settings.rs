@@ -28,14 +28,16 @@ fn capture_auth(ctx: &BridgeContext) -> AuthSnapshot {
 fn reset_account_connections(
     ctx: &BridgeContext,
     account_id: Option<String>,
+    identity: Option<String>,
     force: bool,
     clear_unread: bool,
 ) {
     ctx.room_cache.clear_account_cache();
     ctx.room_qchat.reset();
+    ctx.room_alerts().reset();
     ctx.danmaku.reset();
     ctx.unread
-        .set_active_account(account_id, force, clear_unread);
+        .set_active_account(account_id, identity, force, clear_unread);
     ctx.publish_unread();
 }
 
@@ -66,7 +68,12 @@ fn after_active_account_changed(
         } else {
             Some(next.account_id.clone())
         };
-        reset_account_connections(ctx, account_id, true, identity_changed);
+        let identity = if next.user_id.is_empty() {
+            None
+        } else {
+            Some(next.user_id.clone())
+        };
+        reset_account_connections(ctx, account_id, identity, true, identity_changed);
         ctx.broadcast("pocketAuthChanged", json!(&next));
     }
     ctx.broadcast("pocketAccountsChanged", json!(ctx.pocket.list_accounts()));

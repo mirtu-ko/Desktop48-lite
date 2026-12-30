@@ -317,6 +317,27 @@ impl Database {
         Some(Value::Object(value))
     }
 
+    /// 成员或官方账号的显示名（通知标题 / 托盘标签用）：优先 `starInfo`，再回退 `officialInfo`。
+    pub fn member_display_name(&self, user_id: i64) -> Option<String> {
+        let data = self.read();
+        let read_name = |item: &Value| {
+            ["realName", "nickname", "nickName", "starName"]
+                .into_iter()
+                .find_map(|key| {
+                    item.get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                })
+        };
+        star_info(&data)
+            .iter()
+            .chain(section(&data, "officialInfo").iter())
+            .find(|item| member_user_id(item) == Some(user_id))
+            .and_then(read_name)
+    }
+
     /// `getMemberFlags`：按 id 解析成员，过滤已不存在的成员；字段与 Electron 版一致。
     pub fn member_flags(&self, kind: &str) -> Result<Value, String> {
         let key = flag_key(kind)?;
@@ -1070,6 +1091,9 @@ mod tests {
         assert_eq!(info["userId"], json!(1));
         assert_eq!(info["teamColor"], json!("#abcdef"));
         assert!(db.member_info(999).is_none());
+        assert_eq!(db.member_display_name(1).as_deref(), Some("A"));
+        assert_eq!(db.member_display_name(1000).as_deref(), Some("官方号"));
+        assert!(db.member_display_name(999).is_none());
     }
 
     #[test]

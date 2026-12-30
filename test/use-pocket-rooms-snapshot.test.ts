@@ -104,16 +104,6 @@ async function setup(options: SetupOptions = {}) {
     pocketRefreshSmallChannel: vi.fn(async () => null),
     pocketCheckRoomAnswer: vi.fn(async () => ({ ok: true as const, via: 'server' as const })),
     pocketGetServerDetail: vi.fn(async (serverId: string) => ({ serverId, channels: [] })),
-    pocketGetRoomPermissions: vi.fn(async (channelId: string) => ({
-      sendText: true,
-      sendGift: true,
-      cdTime: 0,
-      roomRole: '0',
-      followFlag: false,
-      hasMsgBoard: true,
-      channelId,
-      serverId: `srv-${channelId.replace(/^ch-/, '')}`,
-    })),
     pocketInspectRoomChannel: vi.fn(async (channelId: string) => ({
       status: 'ok' as const,
       meta: { channelId, hasMsgBoard: true },

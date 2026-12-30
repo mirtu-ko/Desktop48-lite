@@ -1,6 +1,5 @@
-//! 房间域（只读）：频道解析、消息历史、QChat 订阅、未读与小房间。
+//! 房间域：频道解析、统一状态查询、消息历史、发言与删帖、QChat 订阅、未读提醒与小房间门禁。
 //!
-//! 本项目不做房间写操作（发消息 / 删消息 / 问答提交），契约里也没有对应通道。
 //! 事件与参数口径与 `src/bridge.ts` 的通道表一致；`mod.rs` 的 `dispatch_from` 只做权限收敛与转调。
 
 use serde_json::{Value, json};
@@ -50,52 +49,6 @@ pub(crate) async fn dispatch(
             )
             .await
         }
-        // 小房间的暗号问题；null = 无门禁；force = 绕过 room/info 短缓存
-        "pocketGetRoomQuestion" => {
-            let channel_id: String = arg(args, 0)?;
-            let force: bool = arg(args, 1).unwrap_or(false);
-            match crate::room::room_question(&ctx.room_cache, &ctx.pocket, &channel_id, force).await
-            {
-                Ok(value) => {
-                    let gate = if value.is_null() {
-                        None
-                    } else {
-                        Some("question")
-                    };
-                    ctx.unread.sync_small_channel_gate(&channel_id, gate);
-                    Ok(value)
-                }
-                Err(err) => {
-                    sync_small_gate_from_error(ctx, &channel_id, &err);
-                    Err(err)
-                }
-            }
-        }
-        // 小房间门禁定性（暗号 / 赠送鸡腿 / 贡献守护 / 未知）；null = 无门禁；force = 绕过短缓存
-        "pocketGetRoomGate" => {
-            let channel_id: String = arg(args, 0)?;
-            let force: bool = arg(args, 1).unwrap_or(false);
-            match crate::room::room_gate(&ctx.room_cache, &ctx.pocket, &channel_id, force).await {
-                Ok(value) => {
-                    let gate = if value.is_null() {
-                        None
-                    } else {
-                        Some(
-                            value
-                                .get("kind")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown"),
-                        )
-                    };
-                    ctx.unread.sync_small_channel_gate(&channel_id, gate);
-                    Ok(value)
-                }
-                Err(err) => {
-                    sync_small_gate_from_error(ctx, &channel_id, &err);
-                    Err(err)
-                }
-            }
-        }
         // 提交小房间暗号：服务端校验通过才放行
         "pocketCheckRoomAnswer" => {
             let channel_id: String = arg(args, 0)?;
@@ -117,6 +70,79 @@ pub(crate) async fn dispatch(
         "pocketUnreadState" => {
             ctx.sync_unread_badge();
             to_value(&ctx.unread.snapshot())
+        }
+        "pocketSetRoomAlerts" => {
+            let account: String = arg(args, 0)?;
+            let user_id: i64 = arg(args, 1)?;
+            let alerts: crate::unread::PocketRoomAlerts = arg(args, 2)?;
+            // 账号键形如 `<accountId>|<loggedIn>|...`；切号瞬间旧窗口的迟到请求不得写入新账号。
+            let requested_account = account.split('|').next().unwrap_or("");
+            let active_account = ctx.pocket.active_account_id();
+            if active_account.is_empty() {
+                return Err("请先登录口袋48账号".to_string());
+            }
+            if !requested_account.is_empty() && requested_account != active_account {
+                return Err("账号已变更，请重试".to_string());
+            }
+            // 首次开启小房间提醒：主进程重新 inspect，不信任渲染层 disabled 或旧门禁缓存。
+            let already_enabled = ctx
+                .unread
+                .room_alert_preferences(user_id)
+                .and_then(|prefs| prefs.small)
+                .unwrap_or(false);
+            if alerts.small == Some(true) && !already_enabled {
+                let Some((server_id, channel_id)) = ctx.unread.small_alert_channel(user_id) else {
+                    return Err("请先解锁该成员的小房间".to_string());
+                };
+                let generation = ctx.pocket.session_generation();
+                let identity = ctx.pocket.auth_state().user_id;
+                let state = crate::room::inspect_room_channel(
+                    &ctx.room_cache,
+                    &ctx.pocket,
+                    &channel_id,
+                    true,
+                )
+                .await?;
+                if ctx.pocket.session_generation() != generation
+                    || ctx.pocket.active_account_id() != active_account
+                    || ctx.pocket.auth_state().user_id != identity
+                {
+                    return Err("账号已变更，请重试".to_string());
+                }
+                if !inspected_small_alert_ready(user_id, &server_id, &channel_id, &state) {
+                    ctx.publish_unread();
+                    return Err("请先解锁该成员的小房间".to_string());
+                }
+            }
+            ctx.unread.set_room_alerts(user_id, alerts)?;
+            ctx.room_alerts()
+                .refresh_notify_flags(&ctx.unread.push_targets());
+            crate::room_alerts::trigger_sync(ctx);
+            ctx.publish_unread();
+            Ok(Value::Null)
+        }
+        "pocketSendTestRoomAlert" => {
+            let user_id: i64 = arg(args, 0)?;
+            let kind: Option<String> = arg(args, 1).unwrap_or_default();
+            let name: Option<String> = arg(args, 2).unwrap_or_default();
+            crate::room_alerts::send_test_notification(
+                ctx,
+                user_id,
+                kind.as_deref().unwrap_or("room"),
+                name.as_deref().unwrap_or(""),
+            )?;
+            Ok(Value::Null)
+        }
+        "pocketRoomAlertMembers" => to_value(&ctx.unread.room_alert_members()),
+        // 页面正在观看且已就绪的房间：推送先暂存，等贴底 markRead 确认；2 秒未确认落入未读。
+        "pocketSetRoomViewing" => {
+            let user_id: Option<i64> = arg(args, 0)?;
+            let kind: Option<String> = arg(args, 1).unwrap_or_default();
+            let kind = kind.as_deref().unwrap_or("room");
+            if ctx.unread.set_viewing(user_id, kind) {
+                ctx.publish_unread();
+            }
+            Ok(Value::Null)
         }
         // 标记已读：拉一页最新消息对齐水位并清零该成员未读
         "pocketMarkRead" => {
@@ -144,31 +170,25 @@ pub(crate) async fn dispatch(
             let user_ids: Vec<i64> = arg(args, 0)?;
             crate::room::room_channels_batch(&ctx.room_cache, &ctx.pocket, &user_ids).await
         }
-        "pocketGetServerChannels" => {
-            let server_id: String = arg(args, 0)?;
-            let force: bool = arg(args, 1).unwrap_or(false);
-            to_value(
-                &crate::room::server_channels(&ctx.room_cache, &ctx.pocket, &server_id, force)
-                    .await?,
-            )
-        }
         "pocketGetServerDetail" => {
             let server_id: String = arg(args, 0)?;
             let force: bool = arg(args, 1).unwrap_or(false);
-            to_value(
-                &crate::room::server_detail(&ctx.room_cache, &ctx.pocket, &server_id, force)
-                    .await?,
-            )
+            let detail =
+                crate::room::server_detail(&ctx.room_cache, &ctx.pocket, &server_id, force).await?;
+            if ctx
+                .unread
+                .remember_server_channel_names(&detail.server_id, &detail.channels)
+            {
+                ctx.room_alerts()
+                    .refresh_notify_flags(&ctx.unread.push_targets());
+            }
+            to_value(&detail)
         }
         "pocketGetRoomServerIcons" => {
             let server_ids: Vec<String> = arg(args, 0)?;
             to_value(
                 &crate::room::room_server_icons(&ctx.room_cache, &ctx.pocket, &server_ids).await?,
             )
-        }
-        "pocketGetRoomPermissions" => {
-            let channel_id: String = arg(args, 0)?;
-            crate::room::room_permissions(&ctx.room_cache, &ctx.pocket, &channel_id).await
         }
         // 房间频道统一状态查询（room/info）：权限 / 门禁 / 暗号题面 / 关闭态单出口。
         // force=true 绕过 5 秒短缓存；门禁真相源由统一出口观察者同步（旧在途回包不会改写）。
@@ -534,15 +554,26 @@ pub(crate) async fn dispatch(
     }
 }
 
-/// 门禁 / 权限类错误同步到小房间快照，供未读探测与渲染层共用。
-fn sync_small_gate_from_error(ctx: &BridgeContext, channel_id: &str, err: &str) {
-    let gate = crate::room::classify_room_gate(None, err);
-    if !matches!(gate.kind, crate::room::RoomGateKind::Unknown)
-        || crate::room::is_room_access_denied_message(err)
-    {
-        ctx.unread
-            .sync_small_channel_gate(channel_id, Some(gate.kind.as_str()));
+/// 开启小房间提醒前的强复核：必须明确正常、归属一致、未关闭且仍有留言板。
+fn inspected_small_alert_ready(
+    user_id: i64,
+    server_id: &str,
+    channel_id: &str,
+    state: &crate::room::RoomChannelState,
+) -> bool {
+    let crate::room::RoomChannelState::Ok { meta, closed, .. } = state else {
+        return false;
+    };
+    if *closed {
+        return false;
     }
+    meta.get("channelId").and_then(Value::as_str) == Some(channel_id)
+        && meta.get("ownerId").and_then(Value::as_i64) == Some(user_id)
+        && meta
+            .get("serverId")
+            .and_then(Value::as_str)
+            .is_none_or(|value| value.is_empty() || value == server_id)
+        && meta.get("hasMsgBoard") != Some(&Value::Bool(false))
 }
 
 /// `pocketSendRoomMessage` 的回复摘要（camelCase；不回复时为 null）。
@@ -557,4 +588,53 @@ struct ReplyArgs {
     text: String,
     #[serde(default)]
     gift_info: Option<Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inspected_small_alert_ready;
+    use crate::room::{RoomChannelState, RoomGate, RoomGateKind};
+    use serde_json::json;
+
+    #[test]
+    fn small_room_alert_enable_requires_matching_unlocked_inspection() {
+        let ok = RoomChannelState::Ok {
+            meta: json!({
+                "channelId": "small",
+                "serverId": "s1",
+                "ownerId": 63,
+                "hasMsgBoard": true
+            }),
+            permission: json!({}),
+            closed: false,
+        };
+        assert!(inspected_small_alert_ready(63, "s1", "small", &ok));
+        assert!(!inspected_small_alert_ready(64, "s1", "small", &ok));
+        assert!(!inspected_small_alert_ready(63, "s2", "small", &ok));
+        assert!(!inspected_small_alert_ready(63, "s1", "other", &ok));
+        let closed = RoomChannelState::Ok {
+            meta: json!({
+                "channelId": "small",
+                "serverId": "s1",
+                "ownerId": 63,
+                "hasMsgBoard": true
+            }),
+            permission: json!({}),
+            closed: true,
+        };
+        assert!(!inspected_small_alert_ready(63, "s1", "small", &closed));
+        let gated = RoomChannelState::Gated {
+            gate: RoomGate {
+                kind: RoomGateKind::Question,
+                status: None,
+                message: String::new(),
+            },
+            question: serde_json::Value::Null,
+        };
+        assert!(!inspected_small_alert_ready(63, "s1", "small", &gated));
+        let missing = RoomChannelState::Missing {
+            message: "频道不存在".to_string(),
+        };
+        assert!(!inspected_small_alert_ready(63, "s1", "small", &missing));
+    }
 }

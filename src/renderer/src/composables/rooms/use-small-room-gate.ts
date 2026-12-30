@@ -8,12 +8,13 @@
  * - 窗口聚焦与 60s 定时重查可恢复不可作答门槛 / 403，关闭态展示关闭空态。
  */
 import type { PocketRoomChannel, PocketRoomGate, PocketRoomQuestion } from '@preload/ipc-contract'
+import type { Ref } from 'vue'
 import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { debugLog } from '@renderer/utils/debug'
 import { isRoomClosed } from '@renderer/utils/room-status'
 import { isSmallRoomUnlocked, markSmallRoomUnlocked, unmarkSmallRoomUnlocked } from '@renderer/utils/small-room-unlock'
 import { useIntervalFn } from '@vueuse/core'
-import { computed, ref } from 'vue'
+import { computed, ref, shallowReactive } from 'vue'
 
 /** 同房重选时强制重枚举小房间的最小间隔（同一成员） */
 const SAME_ROOM_RECHECK_MS = 60_000
@@ -57,6 +58,8 @@ export interface UseSmallRoomGateOptions {
   getChatStatus: () => SmallRoomGateChatStatus
   getActiveChannel: () => SmallRoomGateChannelRef | null
   getIsPreviewMode: () => boolean
+  /** 小房间是否已关闭（含服务端 archive / 门禁关闭态），省略时回退到 channel.closed || smallGateClosed */ 
+  isSmallRoomClosed?: () => boolean
   invalidateChannelMeta: (serverId: string) => void
   ensureChannelMeta: (serverId: string, force?: boolean) => Promise<void>
   clearChat: () => void
@@ -65,12 +68,14 @@ export interface UseSmallRoomGateOptions {
   openChannel: (userId: number, channel: SmallRoomGateChannelRef) => Promise<void>
   leaveSmallPreview: () => void
   showClosedSmallRoom: () => void
+  /** 可选：由编排层注入的共享小房间频道 ref，避免跨模块延迟绑定 bridge */
+  smallChannel?: Ref<PocketRoomChannel | null>
 }
 
 export function useSmallRoomGate(options: UseSmallRoomGateOptions) {
-  const smallChannel = ref<PocketRoomChannel | null>(null)
+  const smallChannel = options.smallChannel ?? ref<PocketRoomChannel | null>(null)
   /** 按频道原子缓存 gate + question + closed，避免两个缓存 TTL 不同步混出新旧状态 */
-  const smallGateCache = new Map<string, SmallGateSnapshot>()
+  const smallGateCache = shallowReactive(new Map<string, SmallGateSnapshot>())
   const smallQuestion = ref<PocketRoomQuestion | null>(null)
   const smallQuestionLoading = ref(false)
   const smallGate = ref<PocketRoomGate | null>(null)
@@ -659,6 +664,23 @@ export function useSmallRoomGate(options: UseSmallRoomGateOptions) {
     smallGateCache.clear()
   }
 
+  /** 小房间提醒可用性：频道已发现、room/info 已确认 gate === null 且未关闭、未锁定、非只读预览态。 */
+  const smallAlertsAvailable = computed<boolean>(() => {
+    const channel = smallChannel.value
+    if (!channel)
+      return false
+    const closed = options.isSmallRoomClosed
+      ? options.isSmallRoomClosed()
+      : (channel.closed || smallGateClosed.value)
+    if (closed)
+      return false
+    const snapshot = smallGateCache.get(channel.channelId)
+    return snapshot?.gate === null
+      && !smallGateLocked.value
+      && !smallQuestionLoading.value
+      && !options.getIsPreviewMode()
+  })
+
   return {
     smallChannel,
     smallGateClosed,
@@ -667,6 +689,7 @@ export function useSmallRoomGate(options: UseSmallRoomGateOptions) {
     smallLocked,
     smallGateLocked,
     smallGateConfirmed,
+    smallAlertsAvailable,
     smallQuestion,
     smallQuestionLoading,
     smallAccessDeniedMessage,

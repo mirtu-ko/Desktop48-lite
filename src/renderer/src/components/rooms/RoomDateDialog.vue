@@ -4,10 +4,9 @@
 import type { PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
 import { OFFICIAL_POCKET_USER_ID } from '@common/pocket-rooms'
 import { Calendar, Close } from '@element-plus/icons-vue'
-import PreviewImage from '@renderer/components/ui/PreviewImage.vue'
-import { isPlaceholderText, normalizePocketRoomMessage } from '@renderer/utils/pocket-room-message'
+import RoomDialogMessageList from '@renderer/components/rooms/RoomDialogMessageList.vue'
+import { normalizePocketRoomMessage } from '@renderer/utils/pocket-room-message'
 import { classifyRoomDateError, dateToNextTime, hasMessageOnDay, isRoomDateQueryable, mergeRoomMessagePages, nextRoomPageCursor, ROOM_ARCHIVE_START } from '@renderer/utils/room-date-jump'
-import Tools from '@renderer/utils/tools'
 import dayjs from 'dayjs'
 import { computed, nextTick, ref, watch } from 'vue'
 
@@ -66,17 +65,7 @@ const fallbackDate = computed(() => {
   const nearest = messages.value[messages.value.length - 1]
   return nearest ? dayjs(nearest.msgTime).format('YYYY-MM-DD') : ''
 })
-const imageItems = computed(() => messages.value.filter(item => item.imageUrl))
-const imageUrls = computed(() => imageItems.value.map(item => item.imageUrl))
-/** 按消息 id 索引：同一 URL 在列表中重复出现时，点后一条不能跳回第一张 */
-const imageIndexById = computed(() => new Map(imageItems.value.map((item, index) => [item.id, index])))
 
-/** 与 imageUrls 严格同序：预览左右切换后按 activeIndex 取当前这张的命名元数据 */
-const imageMetas = computed(() =>
-  messages.value
-    .filter(item => item.imageUrl)
-    .map(item => ({ nickname: item.nick, timestamp: item.msgTime })),
-)
 
 /** 空态主文案：没有可查频道时优先说明原因，避免「请选择日期」把用户引到无效操作上 */
 const emptyText = computed(() => {
@@ -92,14 +81,7 @@ function disableDate(date: Date): boolean {
   return !isRoomDateQueryable(date, Date.now(), props.archiveStart)
 }
 
-function avatarUrl(avatar: string): string {
-  return avatar ? Tools.sourceUrl(avatar) : ''
-}
 
-/** 跨年回看要带年份，不能只用 MM-DD HH:mm */
-function fullTime(msgTime: number): string {
-  return msgTime ? dayjs(msgTime).format('YYYY-MM-DD HH:mm') : ''
-}
 
 /** 接口原始消息 → 视图；只看房主时与消息流同口径剔除官方系统账号 */
 function normalizeViews(raw: unknown[]): PocketRoomMessageView[] {
@@ -314,49 +296,12 @@ watch(
             <span v-else class="date-end">没有更早了</span>
           </div>
 
-          <article
-            v-for="(item, index) in messages"
-            :key="item.id"
-            class="date-item detail-pane-row"
-            :style="{ '--i': index }"
-          >
-            <img
-              v-if="item.avatar"
-              class="date-avatar"
-              :src="avatarUrl(item.avatar)"
-              :alt="item.nick"
-              referrerpolicy="no-referrer"
-            >
-            <span v-else class="date-avatar date-avatar--fallback">{{ item.nick.slice(0, 1) }}</span>
-
-            <div class="date-body">
-              <div class="date-meta">
-                <span class="date-nick" :class="{ 'is-member': item.isMember }">{{ item.nick }}</span>
-            <span v-if="item.isMember && (ownerUserId == null || item.userId === String(ownerUserId))" class="date-owner">房主</span>
-                <span class="date-time">{{ fullTime(item.msgTime) }}</span>
-              </div>
-              <p v-if="item.quote" class="date-quote">
-                {{ item.quote.nick }}：{{ item.quote.text }}
-              </p>
-              <p v-if="item.text" class="date-text" :class="{ 'is-placeholder': isPlaceholderText(item.text) }">
-                {{ item.text }}
-              </p>
-              <PreviewImage
-                v-if="item.imageUrl"
-                class="date-image"
-                from="date"
-                :owner-name="roomName"
-                :src="item.imageUrl"
-                :image-width="item.imageWidth"
-                :image-height="item.imageHeight"
-                :preview-list="imageUrls"
-              :initial-index="imageIndexById.get(item.id) ?? 0"
-                :name-metas="imageMetas"
-                :max-width="260"
-                :max-height="220"
-              />
-            </div>
-          </article>
+          <RoomDialogMessageList
+            :messages="messages"
+            variant="date"
+            :owner-name="roomName"
+            :owner-user-id="ownerUserId"
+          />
         </div>
 
         <div v-else class="date-empty">

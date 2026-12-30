@@ -1200,6 +1200,7 @@ fn spawn_native(
 /// 尚未输出任何字节就失败的候选会按序切换下一个（与 FFmpeg 候选切换语义一致）。
 /// 全部候选失败且非主动停止时清理该房间 playurl 缓存，供下次重试重新解析；
 /// 但若还有 HLS 兜底候选且 FLV 连首帧都没产出，先保留缓存让 HLS 代理继续使用。
+#[allow(clippy::too_many_arguments)]
 async fn play_bilibili_flv(
     client: &reqwest::Client,
     candidates: &[String],
