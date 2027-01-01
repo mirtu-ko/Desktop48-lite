@@ -799,6 +799,9 @@ mod tests {
         assert!(is_allowed_http_url("https://idol-vod.48.cn/a.m3u8"));
         assert!(is_allowed_http_url("http://www.cgt48.com/music.json"));
         assert!(is_allowed_http_url("https://x.snh48.com/a.png"));
+        assert!(is_allowed_http_url(
+            "https://api.snh48.com/getvideolist.php?gid=1"
+        ));
     }
 
     #[test]

@@ -145,7 +145,7 @@ fn envelope_content(payload: &Value) -> Result<Value, String> {
 }
 
 async fn run() -> Result<(), String> {
-    let data_dir = std::env::temp_dir().join("desktop48-lite-probe");
+    let data_dir = std::env::temp_dir().join("Desktop48-lite-probe");
     let ctx = BridgeContext::new_isolated(&data_dir)?;
     println!("设备 ID: {}", ctx.device_id());
     println!(
@@ -433,7 +433,7 @@ async fn run() -> Result<(), String> {
 
     // 9) 旧版数据迁移（默认关闭：探针不应把本机真实 database.json 搬进临时目录）
     if std::env::var("D48_PROBE_MIGRATE").is_ok() {
-        let target = std::env::temp_dir().join("desktop48-lite-probe-migrate");
+        let target = std::env::temp_dir().join("Desktop48-lite-probe-migrate");
         let _ = std::fs::remove_dir_all(&target);
         let source =
             desktop48_lite_lib::migrate::legacy_data_dir().ok_or("无法定位旧版数据目录")?;

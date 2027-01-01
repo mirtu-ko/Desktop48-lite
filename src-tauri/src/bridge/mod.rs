@@ -98,6 +98,7 @@ pub const CHANNELS: &[&str] = &[
     // （自动更新已整块移除：设置页只留一个跳 GitHub Releases 的静态入口，不再有检查/下载通道）
     "pathJoin",
     "getAppVersion",
+    "getRemoteConfig",
     // 置顶偏好：设置页写入，独立播放窗按它决定默认层级
     "floatWindowSetTopmostPreference",
     // 独立播放窗：创建 / 载荷回取 / 按比例定形 / 播放状态 / 本窗置顶
@@ -179,7 +180,7 @@ pub const CHANNELS: &[&str] = &[
     "pocketClearLiveGiftReview",
 ];
 
-/// 独立播放窗（label = `live:<id>` / `playback:<id>`）允许调用的通道。
+/// 独立播放窗（label = `live:<id>` / `playback:<id>` / `video:<id>`）允许调用的通道。
 ///
 /// 播放器与主窗复用同一份渲染层，但实际调用面只有播放、弹幕、下载/录制任务和窗口壳。
 /// 这里按「最小可用集合」收敛：账号写操作、成员库写入、图片保存、反馈 / 更新等
@@ -244,7 +245,7 @@ const FLOAT_WINDOW_CHANNELS: &[&str] = &[
     "pocketClearLiveGiftReview",
 ];
 
-/// 通道是否允许由该窗口发起：`main` 全放行，`live:*` / `playback:*` 只放行
+/// 通道是否允许由该窗口发起：`main` 全放行，`live:*` / `playback:*` / `video:*` 只放行
 /// [`FLOAT_WINDOW_CHANNELS`]，其它 label 默认拒绝。无窗口上下文的调用不走这里。
 fn channel_allowed_for_window(label: &str, channel: &str) -> bool {
     if label == "main" {
@@ -296,6 +297,8 @@ pub struct BridgeContext {
     danmaku_sessions: crate::bilibili_danmaku::DanmakuSessions,
     /// 下载 / 录制任务（内置 HLS / RTMP，事件广播给全部窗口）。
     tasks: crate::tasks::TaskRuntime,
+    /// 远程配置（紧急开关）：拉取 / 本地缓存 / 定时刷新。
+    remote_config: Arc<crate::remote_config::RemoteConfigStore>,
     app: OnceLock<AppHandle>,
     device_id: String,
 }
@@ -427,6 +430,7 @@ impl BridgeContext {
             danmaku_sessions: crate::bilibili_danmaku::DanmakuSessions::new(),
             // 下载任务的 HLS 请求与服务端请求共用同一道出口闸门
             tasks: crate::tasks::TaskRuntime::new(gate.clone()),
+            remote_config: Arc::new(crate::remote_config::RemoteConfigStore::load(data_dir)),
             app: OnceLock::new(),
             device_id,
         })
@@ -476,6 +480,11 @@ impl BridgeContext {
     /// 下载 / 录制任务表（退出时清理）。
     pub fn tasks(&self) -> &crate::tasks::TaskRuntime {
         &self.tasks
+    }
+
+    /// 远程配置存储（Rust 持有快照，渲染层经 getRemoteConfig / remoteConfigChanged 消费）。
+    pub fn remote_config(&self) -> Arc<crate::remote_config::RemoteConfigStore> {
+        Arc::clone(&self.remote_config)
     }
 
     /// B 站弹幕会话表（退出时清理）。
@@ -894,9 +903,11 @@ impl BridgeContext {
                 channels::float::dispatch(self, channel, args, caller).await
             }
             // 系统集成
-            "openPath" | "openExternal" | "copyImageToClipboard" | "saveImageFile" => {
-                channels::system::dispatch(self, channel, args, caller).await
-            }
+            "openPath"
+            | "openExternal"
+            | "copyImageToClipboard"
+            | "saveImageFile"
+            | "getRemoteConfig" => channels::system::dispatch(self, channel, args, caller).await,
             // 下载 / 录制任务
             "downloadTaskStart" | "downloadTaskStop" | "downloadTaskList"
             | "downloadTaskRemove" | "recordTaskStart" | "recordTaskStop" | "recordTaskList"
@@ -1322,6 +1333,10 @@ mod tests {
                 channel_allowed_for_window("playback:63", channel),
                 "回放窗应允许 {channel}"
             );
+            assert!(
+                channel_allowed_for_window("video:3407", channel),
+                "官方视频窗应允许 {channel}"
+            );
         }
 
         for channel in [
@@ -1354,10 +1369,29 @@ mod tests {
                 !channel_allowed_for_window("playback:63", channel),
                 "回放窗不应允许 {channel}"
             );
+            assert!(
+                !channel_allowed_for_window("video:3407", channel),
+                "官方视频窗不应允许 {channel}"
+            );
         }
 
         // 将来新增窗口必须先登记，不能因为 label 不在已知列表里就默认放行。
         assert!(!channel_allowed_for_window("settings", "getConfig"));
+    }
+
+    /// 独立播放窗的拖拽 / 关闭等原生窗口能力由 capabilities 按 label 授予；
+    /// 新增播放窗类型时漏登这里，窗口会渲染正常但既拖不动也关不掉。
+    #[test]
+    fn capability_grants_window_controls_to_every_float_kind() {
+        let raw = include_str!("../../capabilities/default.json");
+        let value: Value = serde_json::from_str(raw).unwrap();
+        let windows = value["windows"].as_array().unwrap();
+        for pattern in ["main", "live:*", "playback:*", "video:*"] {
+            assert!(
+                windows.iter().any(|item| item.as_str() == Some(pattern)),
+                "capabilities 缺少窗口 {pattern}"
+            );
+        }
     }
 
     #[test]

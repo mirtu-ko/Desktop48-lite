@@ -63,6 +63,7 @@
   --color-albums: #7467c7; // 专辑：清透鸢尾紫
   --color-members: #ec4899; // 成员：樱花粉
   --color-gifts: #f5b301; // 礼物：金黄
+  --color-neutral: #909399; // 中性灰：未知类型 / 队伍色缺失时的徽章兜底
   /* 房间串门成员：树莓。故意撞直播玫红，提到与房主青同档亮度（≈2.5:1） */
   --color-member-guest: #ff7691;
   --color-elections: #ef4444; // 总选：庆典红
@@ -72,6 +73,9 @@
 
   /* 压深墨色：把主题色混深当字色用（浅色 accent 直接当文字读不清） */
   --ink-deep: #24223a;
+
+  /* 视频区近黑底：官方视频播放器的画面底、结束卡与失败卡共用 */
+  --stage-bg: #12131d;
 
   /* ===== 总选奖牌色 ===== */
   --medal-gold: #f5b400;
@@ -323,23 +327,78 @@ body {
   }
 }
 
-/* 分段单选（el-radio-button）：白底胶囊容器 + 渐变芯片。
+/* 分段胶囊公共皮肤（设置页 el-radio-group 与 FilterBar 二级轨道共用）：白底胶囊容器 + 内嵌芯片。
+ * 默认表单档：内芯 28px + 2px 内距 = 32px（紧凑密度 24px / 28px），与同行 el-button / el-input 等高；
+ * .segmented-track--sm 筛选档：内芯 22px + 2px 内距 = 26px，与左侧 26px 药丸等高。
  * 只覆盖「含 el-radio-button 的 .el-radio-group」：表单里的圆形 el-radio 语义不同，保持原生。 */
+.segmented-track,
 .el-radio-group:has(> .el-radio-button) {
+  --seg-bg: var(--el-fill-color-blank);
+  --seg-border: var(--el-border-color);
+  --seg-hover-bg: var(--el-fill-color);
+  --seg-active-shadow: 0 3px 7px color-mix(in srgb, var(--brand-primary) 42%, transparent);
+
   display: inline-flex;
   align-items: center;
   flex-wrap: nowrap;
   gap: 2px;
   padding: 2px;
   border-radius: var(--radius-pill);
-  background: var(--el-fill-color-blank);
-  /* 用内阴影而非 border：border 会多撑 2px，与同一行 32px 的按钮差一个像素级 */
-  box-shadow: inset 0 0 0 1px var(--el-border-color);
+  background: var(--seg-bg);
+  /* 用内阴影而非 border：border 会多撑 2px，与同一行 32px 按钮 / 26px 药丸就差了一个像素级的边 */
+  box-shadow: inset 0 0 0 1px var(--seg-border);
   vertical-align: middle;
 }
 
+.segmented-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  flex: none;
+  height: 28px;
+  padding: 0 14px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--el-text-color-regular);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 0.16s ease,
+    background-color 0.16s ease;
+
+  &:hover:not(.is-active):not(:disabled) {
+    color: var(--el-text-color-primary);
+    background: var(--seg-hover-bg);
+  }
+
+  &.is-active {
+    color: #fff;
+    font-weight: 600;
+    background: var(--gradient-brand);
+    filter: drop-shadow(var(--seg-active-shadow));
+  }
+}
+
+.segmented-track--sm .segmented-pill {
+  height: 22px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .segmented-pill {
+    transition: none;
+  }
+}
+
 .el-radio-group > .el-radio-button {
-  /* 选中态由下面的渐变芯片表达，EP 的「实底 + 边框 + 白字」变量不再需要 */
+  /* 选中态改由下面的渐变芯片表达，EP 那三个「实底 + 边框 + 白字」变量不再需要 */
   --el-radio-button-checked-bg-color: transparent;
   --el-radio-button-checked-border-color: transparent;
   --el-radio-button-checked-text-color: #fff;
@@ -372,7 +431,7 @@ body {
 
 .el-radio-group > .el-radio-button:not(.is-active):not(.is-disabled):hover .el-radio-button__inner {
   color: var(--el-text-color-primary);
-  background: var(--el-fill-color);
+  background: var(--seg-hover-bg);
 }
 
 /* 选中芯片：品牌渐变 + 白字。落影用 filter 而非 box-shadow——
@@ -380,7 +439,7 @@ body {
 .el-radio-group > .el-radio-button.is-active .el-radio-button__original-radio:not(:disabled) + .el-radio-button__inner {
   color: #fff;
   background: var(--gradient-brand);
-  filter: drop-shadow(0 3px 7px color-mix(in srgb, var(--brand-primary) 42%, transparent));
+  filter: drop-shadow(var(--seg-active-shadow));
 }
 
 /* 键盘焦点仍要有可见环：上面的 outline: none 只清掉 EP 的常驻描边 */

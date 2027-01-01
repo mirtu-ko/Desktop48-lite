@@ -24,9 +24,11 @@ import EventBus from '@renderer/services/event-bus'
 // `PlaybackPlayer` → `use-playback-engine` → hls.js（564 KB）只有录播浮窗用，
 // 静态 import 会把它塞进每扇直播窗的预加载清单。
 const PlaybackPlayer = defineAsyncComponent(() => import('@renderer/components/player/PlaybackPlayer.vue'))
+const OfficialVideoPlayer = defineAsyncComponent(() => import('@renderer/components/player/OfficialVideoPlayer.vue'))
 
 const params = new URLSearchParams(window.location.hash.split('?')[1] ?? '')
-const kind: FloatPlayerKind = params.get('kind') === 'playback' ? 'playback' : 'live'
+const rawKind = params.get('kind')
+const kind: FloatPlayerKind = rawKind === 'playback' || rawKind === 'video' ? rawKind : 'live'
 const liveId = params.get('liveId') ?? ''
 // 时长不能在组件卸载时上报：关窗会销毁整个渲染进程，Vue 的 onUnmounted 不执行。
 // 三段式登记：打开时记类型、首次出画记起点、关窗（或 pagehide）时上报一次分桶。
@@ -207,14 +209,16 @@ const barTitle = computed(() => {
   return current.nickname ? `${current.nickname}: ${current.title}` : current.title
 })
 
+const kindLabel = computed(() => kind === 'live' ? '直播' : kind === 'playback' ? '回放' : '视频')
+
 // macOS 程序坞右键菜单 / 调度中心窗口标题。
 // document.title 与原生窗口标题是两个独立字段：只改前者，程序坞右键里仍是建窗时的
-// 「直播」/「回放」。两条都要设，后者经 windowSetTitle 落到 Rust 的 set_title。
+// 「直播」/「回放」/「视频」。两条都要设，后者经 windowSetTitle 落到 Rust 的 set_title。
 watchEffect(() => {
   const title = barTitle.value
   if (!title)
     return
-  const full = `${kind === 'live' ? '直播' : '回放'} · ${title}`
+  const full = `${kindLabel.value} · ${title}`
   document.title = full
   void window.mainAPI.windowSetTitle(full).catch(() => undefined)
 })
@@ -393,13 +397,13 @@ onUnmounted(() => {
              （可点元素自己不是拖拽区，正好让出点击） -->
         <button
           class="fw-kind"
-          :class="{ 'is-playback': kind === 'playback' }"
+          :class="{ 'is-playback': kind === 'playback', 'is-video': kind === 'video' }"
           :disabled="!streamUrl"
-          :title="streamUrl ? `复制${kind === 'live' ? '直播流' : '回放'}地址` : '播放地址尚未就绪'"
+          :title="streamUrl ? `复制${kindLabel}地址` : '播放地址尚未就绪'"
           @click.stop="onCopyStreamUrl"
           @dblclick.stop
         >
-          <span class="fw-kind-label">{{ kind === 'live' ? '直播' : '回放' }}</span>
+          <span class="fw-kind-label">{{ kindLabel }}</span>
           <MediaIcon name="link" class="fw-kind-icon" />
         </button>
         <img v-if="avatarUrl" :src="avatarUrl" alt="avatar" class="fw-avatar" data-tauri-drag-region draggable="false">
@@ -458,6 +462,17 @@ onUnmounted(() => {
           @source="onSource"
           @announcement="onAnnouncement"
           @close="onClose"
+        />
+        <!-- 官方视频：详情接口直给 MP4，复用回放引擎与播放器操作，不需要转流 -->
+        <OfficialVideoPlayer
+          v-else-if="payload && kind === 'video'"
+          :url="payload.videoUrl || ''"
+          :title="payload.title"
+          :cover-url="payload.cover || ''"
+          :compact="compact"
+          @aspect="onAspect"
+          @playing="onPlaying"
+          @source="onSource"
         />
         <!-- 回放：原版 PlaybackPlayer（无 close emit，回放不依赖「直播下架」关闭路径） -->
         <PlaybackPlayer
@@ -653,6 +668,11 @@ onUnmounted(() => {
   &.is-playback {
     color: #fff;
     background: var(--gradient-brand);
+  }
+
+  &.is-video {
+    color: #fff;
+    background: var(--color-albums);
   }
 }
 

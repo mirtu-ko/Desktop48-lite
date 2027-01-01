@@ -18,7 +18,7 @@ pub(crate) async fn dispatch(
         // ===== 独立播放窗（对照 register-float-window-ipc.ts） =====
         "openFloatWindow" => {
             let kind: String = arg(args, 0)?;
-            if kind != "live" && kind != "playback" {
+            if kind != "live" && kind != "playback" && kind != "video" {
                 return Err(format!("未知的播放窗类型: {kind}"));
             }
             let payload: crate::float_window::FloatPlayerPayload = arg(args, 1)?;

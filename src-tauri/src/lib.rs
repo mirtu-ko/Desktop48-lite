@@ -37,6 +37,7 @@ pub mod pocket_gift_effect;
 pub mod pocket_message;
 pub mod pocket_zip;
 pub mod power_save;
+pub mod remote_config;
 pub mod room;
 pub mod room_album;
 pub mod room_alerts;
@@ -193,6 +194,10 @@ pub fn run() {
                 ));
             }
             app.manage(context);
+            {
+                let store = app.state::<BridgeContext>().remote_config();
+                crate::remote_config::spawn_refresh_loop(app.handle().clone(), store);
+            }
             room_alerts::install_click_handler(app.handle());
 
             // 先按**已落盘**的未读快照刷一次：未读状态是持久化的（`pocket48-unread/<accountId>.json`），

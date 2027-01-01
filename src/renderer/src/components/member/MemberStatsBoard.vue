@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import type { FilterBarConfig } from '@renderer/components/ui/FilterBar.vue'
 import type { MemberDetail } from '@renderer/utils/member-merge'
 import type { StatsScope, StatsStatus } from '@renderer/utils/member-stats'
 import { User } from '@element-plus/icons-vue'
 import MemberStatBars from '@renderer/components/member/MemberStatBars.vue'
+import FilterBar from '@renderer/components/ui/FilterBar.vue'
 import { EXCLUDED_GROUP_COUNT, EXCLUDED_GROUP_LABELS } from '@renderer/utils/member-exclude'
 import { memberCardKey } from '@renderer/utils/member-list'
 import {
@@ -24,7 +26,6 @@ import {
   statusMembers,
   teamStats,
 } from '@renderer/utils/member-stats'
-import Tools from '@renderer/utils/tools'
 import { computed, ref } from 'vue'
 
 /** 成员数据看板：统计口径在 utils/member-stats.ts，这里只取数与铺版；范围由页面 v-model。 */
@@ -122,49 +123,51 @@ const heightColumns = computed(() => [
   { key: 'shortest', label: '最矮', highlightTop: false, entries: heights.value.shortest },
 ])
 
+const scopeFilterConfig = computed<FilterBarConfig>(() => ({
+  label: '范围',
+  allKey: STATS_ALL_SCOPE,
+  value: props.scope,
+  options: props.scopes.map(option => ({
+    ...option,
+    title: `按 ${option.label} 统计`,
+  })),
+  defaultAccent: 'var(--brand-primary)',
+  popoverCols: 3,
+}))
+
+const statusFilterConfig = computed<FilterBarConfig>(() => ({
+  label: '状态',
+  allKey: STATS_STATUS_ALL,
+  value: status.value,
+  options: STATS_STATUS_OPTIONS,
+  popoverCols: 2,
+}))
+
 function pickScope(key: string) {
   if (key !== props.scope)
     emit('update:scope', key)
+}
+
+function pickStatus(key: string) {
+  status.value = key as StatsStatus
+}
+
+function resetFilters() {
+  pickScope(STATS_ALL_SCOPE)
+  status.value = STATS_STATUS_ALL
 }
 </script>
 
 <template>
   <div class="stats-board">
-    <!-- 范围和状态是两个正交筛选维度。 -->
-    <div class="board-filters">
-      <div class="scope-bar">
-        <button
-          v-for="option in scopes"
-          :key="option.key"
-          class="scope-pill"
-          :class="{ 'is-active': option.key === scope }"
-          :style="{ '--scope-accent': option.color || 'var(--brand-primary)', '--scope-ink': Tools.readableInk(option.color) }"
-          type="button"
-          :title="`按 ${option.label} 统计`"
-          @click="pickScope(option.key)"
-        >
-          <span class="scope-pill__dot" />
-          {{ option.label }}
-        </button>
-      </div>
-
-      <div class="status-bar">
-        <span class="status-bar__label">状态</span>
-        <div class="status-track">
-          <button
-            v-for="option in STATS_STATUS_OPTIONS"
-            :key="option.key"
-            class="status-pill"
-            :class="{ 'is-active': option.key === status }"
-            type="button"
-            :title="option.title"
-            @click="status = option.key"
-          >
-            {{ option.label }}
-          </button>
-        </div>
-      </div>
-    </div>
+    <FilterBar
+      class="board-filter-bar"
+      :primary="scopeFilterConfig"
+      :secondary="statusFilterConfig"
+      @select-primary="pickScope"
+      @select-secondary="pickStatus"
+      @reset="resetFilters"
+    />
 
     <!-- 换筛选时整块重挂，让条形图重新播放生长动画。 -->
     <div :key="`${scope}:${status}`" class="board-body">
@@ -303,121 +306,8 @@ function pickScope(key: string) {
   gap: 14px;
 }
 
-/* 范围和状态是两个正交筛选维度。 */
-.board-filters {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 16px;
-}
-
-.scope-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-/* 状态维度：标签 + 凹陷轨道。 */
-.status-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-left: 16px;
-  border-left: 1px solid var(--el-border-color);
-}
-
-.status-bar__label {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-}
-
-.status-track {
-  display: flex;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--el-text-color-primary) 7%, var(--el-bg-color));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--el-text-color-primary) 6%, transparent);
-}
-
-.status-pill {
-  height: 22px;
-  padding: 0 14px;
-  border: none;
-  border-radius: var(--radius-pill);
-  font-family: inherit;
-  font-size: 12px;
-  color: var(--el-text-color-regular);
-  background: transparent;
-  cursor: pointer;
-  transition:
-    color 0.18s ease,
-    background-color 0.18s ease,
-    box-shadow 0.18s ease;
-
-  &:hover {
-    color: var(--brand-ink);
-    background: var(--el-bg-color);
-  }
-
-  &.is-active {
-    color: var(--brand-ink);
-    font-weight: 600;
-    background: #fff;
-    box-shadow: 0 1px 4px rgba(var(--shadow-rgb), 0.12);
-  }
-}
-
-/* 范围药丸：选中用团体色实心填充 + 柔和同色光晕 */
-.scope-pill {
-  --scope-accent: var(--brand-primary);
-  --scope-ink: #fff;
-
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
-  height: 26px;
-  padding: 0 11px;
-  border: 1px solid color-mix(in srgb, var(--scope-accent) 24%, transparent);
-  border-radius: var(--radius-pill);
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  color: color-mix(in srgb, var(--scope-accent) 55%, #1f1b2e);
-  background: color-mix(in srgb, var(--scope-accent) 8%, var(--el-bg-color));
-  cursor: pointer;
-  transition:
-    color 0.18s ease,
-    background-color 0.18s ease,
-    border-color 0.18s ease,
-    box-shadow 0.18s ease;
-
-  &:hover {
-    border-color: color-mix(in srgb, var(--scope-accent) 45%, transparent);
-    background: color-mix(in srgb, var(--scope-accent) 16%, var(--el-bg-color));
-  }
-
-  &.is-active {
-    border-color: var(--scope-accent);
-    color: var(--scope-ink);
-    background: var(--scope-accent);
-    box-shadow:
-      0 0 0 2px color-mix(in srgb, var(--scope-accent) 26%, transparent),
-      0 4px 12px -4px color-mix(in srgb, var(--scope-accent) 68%, transparent);
-  }
-}
-
-.scope-pill__dot {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--scope-accent);
-}
-
-/* 选中态圆点跟随文字色。 */
-.scope-pill.is-active .scope-pill__dot {
-  background: currentColor;
+.board-filter-bar {
+  margin-bottom: 0;
 }
 
 .board-body {
@@ -696,8 +586,6 @@ function pickScope(key: string) {
     animation: none;
   }
 
-  .scope-pill,
-  .status-pill,
   .height-row {
     transition: none;
   }

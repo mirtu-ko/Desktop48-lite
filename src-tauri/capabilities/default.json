@@ -5,7 +5,8 @@
   "windows": [
     "main",
     "live:*",
-    "playback:*"
+    "playback:*",
+    "video:*"
   ],
   "permissions": [
     "core:default",

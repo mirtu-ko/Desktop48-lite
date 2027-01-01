@@ -91,5 +91,10 @@ describe('任务事件参数展开', () => {
     const toggle = { key: 'danmakuShowBadges', value: 'off' }
     display.push(toggle)
     expect(display.received).toEqual([[toggle]])
+
+    const remoteConfig = subscribe('remoteConfigChanged')
+    const snapshot = { config: null, fetchedAt: 0 }
+    remoteConfig.push(snapshot)
+    expect(remoteConfig.received).toEqual([[snapshot]])
   })
 })

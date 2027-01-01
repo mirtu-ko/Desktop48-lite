@@ -34,6 +34,7 @@ const EVENT_CHANNELS = new Set<string>([
   'recordTaskEnd',
   'recordTaskError',
   'recordTaskStarted',
+  'remoteConfigChanged',
 ])
 
 function invokeChannel(channel: string, args: unknown[]): Promise<unknown> {

@@ -65,6 +65,9 @@ pub struct FloatPlayerPayload {
     /// 首帧加载态封面兜底（相对路径或完整 URL）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
+    /// kind=video 时的可播放 MP4 地址（渲染端已补全为完整 URL）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_url: Option<String>,
     /// 公演 → B 站直播间的匹配线索（与 `common/bilibili-rooms.ts` 的 `BilibiliRoomHint` 同形）。
     /// 只带线索不带房间号：房间该不该接，得看它此刻的标题与开播态。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,7 +296,7 @@ fn key_of(kind: &str, live_id: &str) -> String {
 /// 窗口 label → (kind, liveId)。
 pub fn split_label(label: &str) -> Option<(&str, &str)> {
     let (kind, live_id) = label.split_once(':')?;
-    if live_id.is_empty() || (kind != "live" && kind != "playback") {
+    if live_id.is_empty() || (kind != "live" && kind != "playback" && kind != "video") {
         return None;
     }
     Some((kind, live_id))
@@ -333,13 +336,20 @@ pub fn resolve_float_window_scale(live_type: Option<i64>) -> f64 {
 /// 窄长窗把弹幕挤在一条里。7:10 让短边够到窗口态的字号上限。
 pub const FLOAT_RADIO_ASPECT: f64 = 7.0 / 10.0;
 
-/// 建窗初始宽高比：电台（`liveType == 2`）取 7:10，公演（`source === "open"`）或 B 站关注直播
-/// （`source === "bilibili"`）直接开 16:9 横屏窗，个人直播 / 回放默认 9:16 兜底。
+/// 建窗初始宽高比：官方视频（`kind == "video"`）恒 16:9 横屏；电台（`liveType == 2`）取 7:10，
+/// 公演（`source === "open"`）或 B 站关注直播（`source === "bilibili"`）直接开 16:9 横屏窗，
+/// 个人直播 / 回放默认 9:16 兜底。
 /// 电台优先于 source：电台恒无画面，与来源无关。
 /// 对照 Electron `resolveInitialFloatAspect`；lite 的工作区几何整体搬到了主进程侧，
 /// 所以判定只在这里做一份，渲染层不参与建窗尺寸。
-pub fn resolve_initial_float_aspect(source: Option<&str>, live_type: Option<i64>) -> f64 {
-    if live_type == Some(2) {
+pub fn resolve_initial_float_aspect(
+    source: Option<&str>,
+    live_type: Option<i64>,
+    kind: Option<&str>,
+) -> f64 {
+    if kind == Some("video") {
+        FLOAT_LANDSCAPE_ASPECT
+    } else if live_type == Some(2) {
         FLOAT_RADIO_ASPECT
     } else if source == Some("open") || source == Some("bilibili") {
         FLOAT_LANDSCAPE_ASPECT
@@ -530,7 +540,8 @@ pub fn open(
 
     let area = anchor_area(app);
     // 公演横屏、个人直播竖屏：建窗即定形，别等首帧元数据回来再跳一次
-    let aspect = resolve_initial_float_aspect(payload.source.as_deref(), payload.live_type);
+    let aspect =
+        resolve_initial_float_aspect(payload.source.as_deref(), payload.live_type, Some(kind));
     // 电台窗口里没有视频轨，按 80% 开窗；其余类型保持原尺寸
     let size =
         compute_initial_window_size(aspect, area, resolve_float_window_scale(payload.live_type));
@@ -545,7 +556,11 @@ pub fn open(
     // `mut` 只有 macOS 分支用到（补 Overlay 标题栏），其它平台要显式放行 unused_mut
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut builder = WebviewWindowBuilder::new(app, &label, url)
-        .title(if kind == "live" { "直播" } else { "回放" })
+        .title(match kind {
+            "live" => "直播",
+            "playback" => "回放",
+            _ => "视频",
+        })
         // 逻辑尺寸（DIP）：与几何计算同单位，Tauri 会按显示器缩放折算成物理像素
         .inner_size(size.w, size.h)
         .position(x, y)
@@ -711,21 +726,32 @@ mod tests {
     /// 建窗比例按载荷来源分档：电台 7:10，公演横屏，其余一律竖屏兜底。
     #[test]
     fn initial_aspect_follows_payload_source() {
-        assert_eq!(resolve_initial_float_aspect(Some("open"), None), 16.0 / 9.0);
         assert_eq!(
-            resolve_initial_float_aspect(Some("bilibili"), None),
+            resolve_initial_float_aspect(Some("open"), None, None),
             16.0 / 9.0
         );
-        assert_eq!(resolve_initial_float_aspect(Some("user"), None), 9.0 / 16.0);
-        assert_eq!(resolve_initial_float_aspect(None, None), 9.0 / 16.0);
         assert_eq!(
-            resolve_initial_float_aspect(Some("user"), Some(2)),
+            resolve_initial_float_aspect(Some("bilibili"), None, None),
+            16.0 / 9.0
+        );
+        assert_eq!(
+            resolve_initial_float_aspect(Some("user"), None, None),
+            9.0 / 16.0
+        );
+        assert_eq!(resolve_initial_float_aspect(None, None, None), 9.0 / 16.0);
+        assert_eq!(
+            resolve_initial_float_aspect(Some("user"), Some(2), None),
             FLOAT_RADIO_ASPECT
         );
         // 电台优先于来源：电台恒无画面，公演来源也按 7:10
         assert_eq!(
-            resolve_initial_float_aspect(Some("open"), Some(2)),
+            resolve_initial_float_aspect(Some("open"), Some(2), None),
             FLOAT_RADIO_ASPECT
+        );
+        // 官方视频即便没有 source / liveType 也按 16:9 横屏建窗
+        assert_eq!(
+            resolve_initial_float_aspect(None, None, Some("video")),
+            16.0 / 9.0
         );
     }
 
@@ -741,7 +767,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            resolve_initial_float_aspect(payload.source.as_deref(), payload.live_type),
+            resolve_initial_float_aspect(payload.source.as_deref(), payload.live_type, None),
             16.0 / 9.0
         );
     }
@@ -757,12 +783,13 @@ mod tests {
             height: 900.0,
         };
         let show = compute_initial_window_size(
-            resolve_initial_float_aspect(Some("open"), None),
+            resolve_initial_float_aspect(Some("open"), None, None),
             area,
             1.0,
         );
         assert!(show.w > show.h, "公演窗应横屏: {}×{}", show.w, show.h);
-        let live = compute_initial_window_size(resolve_initial_float_aspect(None, None), area, 1.0);
+        let live =
+            compute_initial_window_size(resolve_initial_float_aspect(None, None, None), area, 1.0);
         assert!(live.w < live.h, "个人直播窗应竖屏: {}×{}", live.w, live.h);
         // 两档都要装得下，别为了比例把窗口顶出工作区
         for size in [show, live] {
@@ -890,6 +917,7 @@ mod tests {
             source: None,
             avatar: None,
             cover: None,
+            video_url: None,
             bilibili_hint: None,
             bilibili_room_id: None,
         }
@@ -1024,6 +1052,7 @@ mod tests {
         let label = key_of("live", "1330968594399170560");
         assert_eq!(label, "live:1330968594399170560");
         assert_eq!(split_label(&label), Some(("live", "1330968594399170560")));
+        assert_eq!(split_label("video:3407"), Some(("video", "3407")));
         assert_eq!(split_label("main"), None);
         assert_eq!(split_label("live:"), None);
         assert_eq!(split_label("bogus:1"), None);

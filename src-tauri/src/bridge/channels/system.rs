@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use super::super::{BridgeContext, arg, open_external_url};
+use super::super::{BridgeContext, arg, open_external_url, to_value};
 use crate::image_file;
 
 pub(crate) async fn dispatch(
@@ -42,6 +42,7 @@ pub(crate) async fn dispatch(
                 None => Ok(Value::Null),
             }
         }
+        "getRemoteConfig" => to_value(&ctx.remote_config().snapshot()),
 
         other => Err(format!("未实现的通道: {other}")),
     }

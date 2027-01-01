@@ -13,6 +13,7 @@ import type { LiveDanmaku } from '@common/live-danmaku'
 import type { GiftPendingReview, LiveGiftCatalog, LiveGiftOrder, LiveGiftQuantities, LiveGiftResult, RoomGiftCatalog, RoomGiftOrder, RoomGiftQuantities, RoomGiftResult } from '@common/live-gift'
 import type { MemberFlag, MemberFlagKind } from '@common/member-flags'
 import type { PocketClientProfileId } from '@common/pocket-client-profile'
+import type { RemoteConfigSnapshot } from '@common/remote-config'
 import type {
   AllMemberItem,
   MemberDataContent,
@@ -174,8 +175,8 @@ export interface DanmakuBatch {
 
 // ===== 独立播放窗口 =====
 
-/** 独立播放窗类型：live=直播，playback=回放（对端：main/window/float-window.ts） */
-export type FloatPlayerKind = 'live' | 'playback'
+/** 独立播放窗类型：live=直播，playback=回放，video=官方视频 MP4（对端：Rust float_window.rs） */
+export type FloatPlayerKind = 'live' | 'playback' | 'video'
 
 /**
  * 独立播放窗载荷：渲染端组装（stores/float-players.ts），主进程窗口管理器持有，
@@ -203,6 +204,8 @@ export interface FloatPlayerPayload {
   avatar?: string
   /** 首帧加载态封面兜底（相对路径或完整 URL） */
   cover?: string
+  /** kind=video 时的可播放 MP4 地址（渲染端已把详情接口的相对 filePath 补成完整 URL） */
+  videoUrl?: string
   /** 该公演在 B 站直播间的匹配线索。只带线索不带房间号：房间该不该接，由播放窗按
    * 实时标题 + 开播态裁决（见 utils/bilibili-room.ts），个人直播缺省 */
   bilibiliHint?: import('../common/bilibili-rooms').BilibiliRoomHint
@@ -859,6 +862,8 @@ interface StaticIpcInvokeMap {
   allowSleep: InvokeSpec<[id: number], void>
   /** 当前应用版本号（如 "0.1.9"），设置页展示用 */
   getAppVersion: InvokeSpec<[], string>
+  /** 远程配置快照：入口 / tab 级紧急开关（对端：Rust remote_config.rs） */
+  getRemoteConfig: InvokeSpec<[], RemoteConfigSnapshot>
   /** 仅开发模式：把当前口袋48账号 Token 复制到剪贴板（生产构建不注册该通道） */
   devCopyPocketToken: InvokeSpec<[], { ok: boolean, reason?: string }>
   /** 仅开发模式：列出当前在册口袋聊天室会话（跨窗口，由 Rust 会话表维护） */
@@ -1135,6 +1140,8 @@ export type IpcEventMap = {
   pocketAccountsChanged: [accounts: PocketAccountEntry[]]
   /** 弹幕显示偏好变化（主进程写盘后广播给全部已打开窗口） */
   danmakuDisplayChanged: [payload: { key: DanmakuDisplayKey, value: DanmakuDisplayToggle }]
+  /** 远程配置变化（刷新成功或缓存过期回退时广播到全部窗口） */
+  remoteConfigChanged: [snapshot: RemoteConfigSnapshot]
 } & TaskEventMap
 
 export type IpcEventChannel = keyof IpcEventMap

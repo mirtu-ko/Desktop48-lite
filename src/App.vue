@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { DockItem } from '@renderer/components/app/AppDock.vue'
-import { ChatDotRound, Headset, Microphone, Setting, Trophy, User, VideoCamera } from '@element-plus/icons-vue'
+import { ChatDotRound, Film, Microphone, Setting, Trophy, User, VideoCamera } from '@element-plus/icons-vue'
 import AppDock from '@renderer/components/app/AppDock.vue'
 import AppTitleBar from '@renderer/components/app/AppTitleBar.vue'
 import BackTopButton from '@renderer/components/app/BackTopButton.vue'
@@ -8,6 +8,7 @@ import DownloadsEntry from '@renderer/components/app/DownloadsEntry.vue'
 import DownloadsCard from '@renderer/components/ui/DownloadsCard.vue'
 import { installTasks } from '@renderer/stores/tasks'
 import { useFloatPlayersStore } from '@renderer/stores/float-players'
+import { mediaConfig } from '@renderer/stores/remote-config'
 import FloatAudioBar from '@renderer/components/floats/FloatAudioBar.vue'
 import EventBus from '@renderer/services/event-bus'
 import { installPocketUnread, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
@@ -83,17 +84,17 @@ const dockItems = computed<DockItem[]>(() => [
   { index: '/lives', label: '直播', icon: VideoCamera, color: 'var(--color-lives)' },
   { index: '/rooms', label: '房间', icon: ChatDotRound, color: 'var(--color-rooms)', badge: totalUnread.value || undefined },
   { index: '/shows', label: '公演', icon: Microphone, color: 'var(--color-shows)' },
-  { index: '/albums', label: '专辑', icon: Headset, color: 'var(--color-albums)' },
+  { index: '/albums', label: '影音', icon: Film, color: 'var(--color-albums)' },
   { index: '/members', label: '成员', icon: User, color: 'var(--color-members)' },
   { index: '/elections', label: '总选', icon: Trophy, color: 'var(--color-elections)' },
   { index: '/setting', label: '设置', icon: Setting, color: '#64748b' },
-])
+].filter(item => item.index !== '/albums' || mediaConfig.value.visible))
 
-const MENU_PATHS = dockItems.value.map(item => item.index)
+const menuPaths = computed(() => dockItems.value.map(item => item.index))
 
 /** 子页复用父菜单高亮：`/lives/playbacks` 仍属于「直播」。 */
 function resolveActiveMenu(path: string): string {
-  return MENU_PATHS.find(menuPath => path === menuPath || path.startsWith(`${menuPath}/`)) ?? '/lives'
+  return menuPaths.value.find(menuPath => path === menuPath || path.startsWith(`${menuPath}/`)) ?? '/lives'
 }
 
 const activeIndex = computed(() => resolveActiveMenu(route.path))
@@ -119,7 +120,7 @@ function changeMenu(path: string) {
 /** 应用级快捷键：Cmd/Ctrl+1..7 切页、Cmd/Ctrl+R 刷新、Cmd/Ctrl+, 设置、Home 回顶。 */
 useAppShortcuts({
   switchMenu: (index) => {
-    const path = MENU_PATHS[index]
+    const path = menuPaths.value[index]
     if (path)
       changeMenu(path)
   },
