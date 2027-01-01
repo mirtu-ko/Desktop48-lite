@@ -566,10 +566,12 @@ onUnmounted(() => {
 
 /* 窗口圆角与外框描边由系统窗口（shadow: true）原生绘制，不再叠画直角内线以免四角被裁出缺口 */
 
-/* 高度与 Rust 侧 float_bar_height() 是同一条曲线：窄窗 30px、900 及以上 36px */
+/* 高度与 Rust 侧 float_bar_height() 是同一条曲线：窄窗 30px、1200 及以上 34px */
 .fw-bar {
-  --bar-h: #{fp(30px, 36px, 1)};
+  --bar-h: #{fp(30px, 34px, 1)};
   height: var(--bar-h);
+  /* 栏高上限 34 = FLOAT_BAR_HEIGHT；按钮 / 图标 / 间距也在 1200 封顶，
+     否则窗口继续变宽时它们还会等比放大，栏内会被挤成宽扁条。 */
   --bar-btn-w: #{fp(28px, 48px, 1)};
   --bar-icon-size: #{fp(13px, 16px, 1)};
   gap: #{fp(6px, 9px, 1)};
@@ -606,8 +608,8 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: fp(24px, 28px);
-  height: fp(24px, 28px);
+  width: fp(24px, 28px, 1);
+  height: fp(24px, 28px, 1);
   padding: 0;
   border: none;
   border-radius: var(--radius-xs);
@@ -638,11 +640,11 @@ onUnmounted(() => {
 .fw-kind {
   position: relative;
   flex-shrink: 0;
-  padding: 2px fp(7px, 9px);
+  padding: 2px fp(6px, 8px, 1);
   border: none;
   border-radius: var(--radius-pill);
   font-family: inherit;
-  font-size: fp(10px, 11px);
+  font-size: fp(10px, 11px, 1);
   font-weight: 600;
   line-height: 1.3;
   color: #fff;
@@ -700,8 +702,8 @@ onUnmounted(() => {
 }
 
 .fw-avatar {
-  width: fp(20px, 22px);
-  height: fp(20px, 22px);
+  width: fp(20px, 22px, 1);
+  height: fp(20px, 22px, 1);
   border-radius: 50%;
   flex-shrink: 0;
   object-fit: cover;
@@ -711,7 +713,7 @@ onUnmounted(() => {
 .fw-title {
   flex: 1;
   min-width: 0;
-  font-size: fp(12.5px, 13.5px);
+  font-size: fp(12px, 13px, 1);
   font-weight: 600;
   color: #1a1629;
 }

@@ -14,12 +14,13 @@ use crate::app_log::log_line;
 
 /// 播放窗的 hash 路由路径（不含前导 `#`），与主窗口路由表不冲突。
 pub const FLOAT_WINDOW_HASH_PATH: &str = "/float";
-/// 标题栏高度上端值，同时是主窗口标题栏的固定高度。
-const FLOAT_BAR_HEIGHT: f64 = 36.0;
+/// 标题栏高度上端值，同时是主窗口标题栏的固定高度（与 common/float-window.ts 同源）。
+const FLOAT_BAR_HEIGHT: f64 = 34.0;
 /// 窄窗下的标题栏高度。
 const FLOAT_BAR_HEIGHT_MIN: f64 = 30.0;
 const FLOAT_BAR_WIDTH_START: f64 = 320.0;
-const FLOAT_BAR_WIDTH_END: f64 = 900.0;
+/// 栏高曲线终点，与渲染层 `--fp-step` 的 320 → 1200 一致。
+const FLOAT_BAR_WIDTH_END: f64 = 1200.0;
 /// 视频元数据未就绪时的兜底宽高比（多数直播为竖屏）。
 const FLOAT_DEFAULT_ASPECT: f64 = 9.0 / 16.0;
 /// 公演（直播 / 录播）恒为横屏：建窗就按 16:9 开，避免首帧到达后再从竖屏跳变。
@@ -309,7 +310,7 @@ fn lerp_ratio(value: f64, compact_anchor: f64, regular_anchor: f64, a: f64, b: f
     a + (b - a) * progress
 }
 
-/// 浮窗标题栏高度：由窗口宽度决定（窄窗栏矮、宽窗回到 36）。
+/// 浮窗标题栏高度：由窗口宽度决定（窄窗栏矮、宽窗回到 34）。
 pub fn float_bar_height(window_width: f64) -> f64 {
     let progress = ((window_width - FLOAT_BAR_WIDTH_START)
         / (FLOAT_BAR_WIDTH_END - FLOAT_BAR_WIDTH_START))
@@ -700,13 +701,15 @@ mod tests {
     #[test]
     fn bar_height_follows_width_curve() {
         assert_eq!(float_bar_height(320.0), 30.0);
-        assert_eq!(float_bar_height(900.0), 36.0);
+        assert_eq!(float_bar_height(734.0), 32.0);
+        assert_eq!(float_bar_height(900.0), 33.0);
+        assert_eq!(float_bar_height(1200.0), 34.0);
         // 两端之外钳住
         assert_eq!(float_bar_height(200.0), 30.0);
-        assert_eq!(float_bar_height(1400.0), 36.0);
+        assert_eq!(float_bar_height(1400.0), 34.0);
         // 单调不减
         let mut previous = 0.0;
-        for width in (300..1000).step_by(50) {
+        for width in (300..1300).step_by(50) {
             let height = float_bar_height(width as f64);
             assert!(height >= previous);
             previous = height;
