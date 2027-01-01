@@ -143,6 +143,7 @@ pub const CHANNELS: &[&str] = &[
     "pocketGetRoomMessages",
     "pocketGetRoomEssenceMessages",
     "pocketGetRoomLastMessages",
+    "pocketRoomBubbleSkin",
     "pocketUnreadState",
     "pocketSetRoomAlerts",
     "pocketSendTestRoomAlert",
@@ -867,6 +868,7 @@ impl BridgeContext {
             | "pocketGetRoomMessages"
             | "pocketGetRoomEssenceMessages"
             | "pocketGetRoomLastMessages"
+            | "pocketRoomBubbleSkin"
             | "pocketRoomQChatEnter"
             | "pocketRoomQChatLeave"
             | "pocketSendRoomMessage"

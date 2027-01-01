@@ -1434,7 +1434,7 @@ async fn post_room_info(
 }
 
 /// 统一解析 `room/info` 的 `channelInfo` + `userChatConfig`：房主反查与发言权限共用，
-/// 大 / 小 / 官方频道一致输出 `channelName` / `ownerName` / `bgImg` / `userChatConfigBgImg` / `bubbleId` 等元数据。
+/// 大 / 小 / 官方频道一致输出 `channelName` / `ownerName` / `bgImg` / `userChatConfigBgImg` / `roomBgImg` / `bubbleId` 等元数据。
 fn parse_room_info_channel_meta(
     channel_id: &str,
     channel_info: &Value,
@@ -1495,6 +1495,14 @@ fn parse_room_info_channel_meta(
     let user_chat_get = |key: &str| user_chat_config.and_then(|object| object.get(key));
     if let Some(bg_img) = read_channel_text(user_chat_get("bgImg")) {
         meta.insert("userChatConfigBgImg".to_string(), json!(bg_img));
+    }
+    if let Some(room_bg) = read_channel_text(
+        content
+            .get("roomSetting")
+            .and_then(Value::as_object)
+            .and_then(|setting| setting.get("roomBg")),
+    ) {
+        meta.insert("roomBgImg".to_string(), json!(room_bg));
     }
     if let Some(bubble_id) = read_channel_text(user_chat_get("bubbleId")) {
         meta.insert("bubbleId".to_string(), json!(bubble_id));
@@ -2540,6 +2548,7 @@ mod tests {
                 "serverType": 1,
             },
             "userChatConfig": { "bgImg": "/user-bg.png", "bubbleId": 12 },
+            "roomSetting": { "roomBg": "/room-bg.png" },
             "userFunction": { "sendText": false, "sendGift": true, "cdTime": 30 },
         });
         let cache = RoomCache::new();
@@ -2585,6 +2594,7 @@ mod tests {
             assert_eq!(value["ownerName"], "成员甲");
             assert_eq!(value["bgImg"], "/channel-bg.png");
             assert_eq!(value["userChatConfigBgImg"], "/user-bg.png");
+            assert_eq!(value["roomBgImg"], "/room-bg.png");
             assert_eq!(value["bubbleId"], "12");
             assert_eq!(value["hasMsgBoard"], true);
             assert_eq!(value["channelPocketType"], 1);

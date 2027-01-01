@@ -250,6 +250,18 @@ pub(crate) async fn dispatch(
             let server_ids: Vec<String> = arg(args, 0)?;
             crate::room::room_last_messages(&ctx.pocket, &server_ids).await
         }
+        // 房间 QChat 气泡皮肤：同步气泡 DB 资源表，下载并解包 qchatAndroidUrl 后回传可渲染形状。
+        "pocketRoomBubbleSkin" => {
+            let bubble_id: String = arg(args, 0)?;
+            let skin = crate::pocket_bubble_skin::get_room_bubble_skin(
+                &ctx.http,
+                &ctx.gate,
+                &ctx.pocket,
+                &bubble_id,
+            )
+            .await?;
+            to_value(&skin)
+        }
         // 进房：起 QChat 双会话并订阅频道；事件经 pocketRoomBatch 推给订阅窗口
         "pocketRoomQChatEnter" => {
             let server_id: String = arg(args, 0)?;
@@ -340,20 +352,12 @@ pub(crate) async fn dispatch(
                 .pocket
                 .token()
                 .ok_or_else(|| "未登录口袋48账号".to_string())?;
-            let profile = ctx.pocket.sender_profile().await;
             let reply = reply.map(|reply| crate::room_send::ReplyTarget {
                 msg_id_client: reply.msg_id_client,
                 sender_name: reply.sender_name,
                 text: reply.text,
                 gift_info: reply.gift_info,
             });
-            let input = crate::room_send::build_send_input(
-                &server_id,
-                &channel_id,
-                &text,
-                reply.as_ref(),
-                &profile,
-            )?;
             // 等资料 / 权限期间若切换账号，旧会话已被 reset：不要拿旧输入继续发到新账号。
             if ctx.pocket.token().as_deref() != Some(request_token.as_str()) {
                 return Err("登录状态已变更，请重新进入房间".to_string());
@@ -415,6 +419,54 @@ pub(crate) async fn dispatch(
             if permission.get("sendText").and_then(Value::as_bool) != Some(true) {
                 return Err("当前房间禁止发言".to_string());
             }
+            // 房间内生效装扮：传 starId=房间所属成员 ownerId，由服务端按「房间专属 > 通用 > 默认」解析；
+            // 接口成功时以返回的生效值为准（空串代表未佩戴/默认，不回落旧缓存）；仅查询失败或无 starId（None）时
+            // 回落全局资料与 room/info。回复消息与塞纳河 APK（sendReplyTextMsg）对齐，bubbleId 固定为 '0'。
+            let owner_id = permission.get("ownerId").and_then(Value::as_i64);
+            let meta_bubble_id = permission
+                .get("bubbleId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let profile = ctx.pocket.sender_profile().await;
+            let dress_up = ctx.pocket.room_effective_dress_up(owner_id).await;
+            if ctx.pocket.token().as_deref() != Some(request_token.as_str()) {
+                return Err("登录状态已变更，请重新进入房间".to_string());
+            }
+            if ctx.room_qchat.confirmed_subscription(
+                &server_id,
+                &channel_id,
+                &subscriber,
+                Some(false),
+            ) != Some(subscription)
+            {
+                return Err("房间连接已变更，请重新进入房间".to_string());
+            }
+            let mut effective_profile = profile.clone();
+            if let Some(dress) = &dress_up {
+                effective_profile.pf_url = dress.avatar_frame.clone();
+            }
+            let bubble_id = if reply.is_some() {
+                "0".to_string()
+            } else if let Some(dress) = &dress_up {
+                if dress.bubble_id.is_empty() {
+                    "0".to_string()
+                } else {
+                    dress.bubble_id.clone()
+                }
+            } else if meta_bubble_id.is_empty() {
+                "0".to_string()
+            } else {
+                meta_bubble_id
+            };
+            let input = crate::room_send::build_send_input(
+                &server_id,
+                &channel_id,
+                &text,
+                reply.as_ref(),
+                &effective_profile,
+                &bubble_id,
+            )?;
             let cooldown = permission
                 .get("cdTime")
                 .and_then(Value::as_f64)

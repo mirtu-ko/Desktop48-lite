@@ -10,6 +10,7 @@ import { ensureDanmakuDisplay } from '@renderer/stores/danmaku-display'
 import { ensureFloatTopmost } from '@renderer/stores/float-topmost'
 import { useBlockedMembersStore } from '@renderer/stores/member-flags'
 import { refreshPocketAccounts, refreshPocketAuthState } from '@renderer/stores/pocket-auth'
+import { ensureRoomMessageDisplay } from '@renderer/stores/room-message-display'
 import { countBucket, trackEvent } from '@renderer/utils/umami'
 import { ElMessage } from 'element-plus'
 import { defineAsyncComponent, onMounted, ref } from 'vue'
@@ -124,6 +125,7 @@ onMounted(async () => {
   await appConfig.loadAppConfig()
   await ensureFloatTopmost()
   await ensureDanmakuDisplay()
+  await ensureRoomMessageDisplay()
   await refreshBlockedMembers()
   await refreshPocketAuthState()
   // 游客态（activeId=null）下重启后登录态为空，但已保存账号仍在磁盘；必须补拉列表，

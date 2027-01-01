@@ -43,6 +43,8 @@ import { useMemberDirectoryStore } from '@renderer/stores/member-directory'
 import { useFollowedMembersStore } from '@renderer/stores/member-flags'
 import { ensureMessageFontSize, messageFontSize, setMessageFontSize } from '@renderer/stores/message-font'
 import { markAllRoomsRead, markRoomRead, setRoomAlerts, unreadChannelOf, unreadCountOf, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
+import { resetRoomBubbleSkins } from '@renderer/stores/room-bubble-skins'
+import { ensureRoomMessageDisplay, roomMessageDisplay } from '@renderer/stores/room-message-display'
 import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { copyText } from '@renderer/utils/clipboard'
@@ -52,6 +54,7 @@ import { startPerfSampler } from '@renderer/utils/perf-sampler'
 import { pocketAvatarUrl } from '@renderer/utils/pocket-avatar'
 import { pocketRoomCopyTargets } from '@renderer/utils/pocket-room-message'
 import { resolveDateChannel, resolveRoomArchiveStart } from '@renderer/utils/room-date-jump'
+import { resolveRoomBackground, resolveRoomBackgroundValue, roomBackgroundPositionForSize } from '@renderer/utils/room-background'
 import { shouldTrackRoomEnter } from '@renderer/utils/room-enter-tracker'
 import { createRoomMessageDerived, syncRoomMessageDerived } from '@renderer/utils/room-message-derived'
 import { EMPTY_IMAGE_LIST_STATE, syncMessageImageList } from '@renderer/utils/room-message-layout'
@@ -86,6 +89,7 @@ const {
   roomChannelIcon,
   smallChannelIcon,
   selectedServerMeta,
+  roomPermission,
   channelMetaLoading,
   smallRequiresAnswer,
   smallGateConfirmed,
@@ -374,6 +378,40 @@ watch(selectedUserId, async (userId) => {
     // 名录未同步：保留空值，由起点计算回落
   }
 }, { immediate: true })
+
+const roomBackgroundValue = computed(() => {
+  if (!roomMessageDisplay.value.roomMessageShowBackground)
+    return ''
+  return resolveRoomBackgroundValue(roomPermission.value)
+})
+const roomBackground = computed(() => resolveRoomBackground(roomBackgroundValue.value))
+const roomBackgroundImageState = ref<'loading' | 'loaded' | 'error'>('loading')
+const roomBackgroundPosition = ref('center')
+watch(() => (roomBackground.value?.kind === 'image' ? roomBackground.value.url : ''), () => {
+  roomBackgroundImageState.value = 'loading'
+  roomBackgroundPosition.value = 'center'
+}, { flush: 'sync' })
+function onRoomBackgroundLoad(url: string, event: Event) {
+  if (roomBackground.value?.kind !== 'image' || roomBackground.value.url !== url)
+    return
+  const image = event.target as HTMLImageElement | null
+  if (image)
+    roomBackgroundPosition.value = roomBackgroundPositionForSize(image.naturalWidth, image.naturalHeight)
+  roomBackgroundImageState.value = 'loaded'
+}
+function onRoomBackgroundError(url: string) {
+  if (roomBackground.value?.kind !== 'image' || roomBackground.value.url !== url)
+    return
+  roomBackgroundImageState.value = 'error'
+}
+const roomBackgroundTone = computed(() => {
+  const bg = roomBackground.value
+  if (!bg)
+    return undefined
+  if (bg.kind === 'image')
+    return roomBackgroundImageState.value === 'loaded' ? bg.tone : undefined
+  return bg.tone
+})
 
 /** 按日期查看的可查起点：入团日与归档日取较晚者 */
 const roomArchiveStart = computed(() => resolveRoomArchiveStart(roomJoinTime.value))
@@ -899,6 +937,7 @@ function isRoomOwner(message: PocketRoomMessageView): boolean {
 
 // ===== 字号切换 & 新消息到达高亮 =====
 void ensureMessageFontSize()
+void ensureRoomMessageDisplay()
 watch(messageFontSize, () => {
   if (atBottom.value)
     void nextTick(() => scrollToBottom())
@@ -938,9 +977,10 @@ const draft = computed({
 })
 
 watch(() => pocketAccountKey(pocketAuthState.value), () => {
-  // 换号 / 登出后草稿和翻牌弹层都属于上一个身份，不能留给新账号
+  // 换号 / 登出后草稿、翻牌弹层和气泡皮肤缓存都属于上一个身份，不能留给新账号
   drafts.clear()
   fanpaiOpen.value = false
+  resetRoomBubbleSkins()
 })
 
 /**
@@ -1671,9 +1711,11 @@ onMounted(() => {
                   type="button"
                   class="head-pin-btn"
                   :class="{ 'is-on': selectedAlertCount > 0 }"
+                  aria-label="管理这位成员的消息通知"
                   title="管理这位成员的消息通知"
                 >
-                  <el-icon><BellFilled /></el-icon>通知
+                  <el-icon><BellFilled /></el-icon>
+                  <span class="head-pin-label">通知</span>
                 </button>
               </template>
               <div class="room-alerts" :class="{ 'is-busy': changingAlert !== null }">
@@ -1728,17 +1770,41 @@ onMounted(() => {
               type="button"
               class="head-pin-btn"
               :class="{ 'is-on': selectedRoomPinned }"
+              :aria-label="selectedRoomPinned ? '取消置顶' : '置顶'"
               :title="selectedRoomPinned ? '取消置顶：不再排在左列最前' : '置顶：把该房间排到左列最前'"
               @click="onToggleRoomPin(selectedRoom.userId, 'header')"
             >
               <MediaIcon name="pushpinFilled" :size="13" />
-              {{ selectedRoomPinned ? '已置顶' : '置顶' }}
+              <span class="head-pin-label">{{ selectedRoomPinned ? '已置顶' : '置顶' }}</span>
             </button>
           </header>
 
           <!-- 右区双栏：左侧聊天流，右侧成员信息卡 + 相册 -->
           <div class="main-body">
-            <section class="main-chat">
+            <section class="main-chat" :data-bg-tone="roomBackgroundTone">
+              <div
+                v-if="roomBackground?.kind === 'color'"
+                class="room-bg"
+                :style="{ backgroundColor: roomBackground.color }"
+                aria-hidden="true"
+              />
+              <div
+                v-else-if="roomBackground?.kind === 'image' && roomBackgroundImageState !== 'error'"
+                class="room-bg room-bg--image"
+                :class="{ 'is-loaded': roomBackgroundImageState === 'loaded' }"
+                aria-hidden="true"
+              >
+                <img
+                  :key="roomBackground.url"
+                  class="room-bg__img"
+                  :style="{ objectPosition: roomBackgroundPosition }"
+                  :src="roomBackground.url"
+                  alt=""
+                  referrerpolicy="no-referrer"
+                  @load="onRoomBackgroundLoad(roomBackground.url, $event)"
+                  @error="onRoomBackgroundError(roomBackground.url)"
+                >
+              </div>
               <!-- 消息范围（只看房主 / 全部消息）：聊天区右上角。
                    与头部的频道页签分两层——频道是导航、范围是次级筛选，故用中性配色 -->
               <div v-if="showRoomMessages" class="chat-tools">
@@ -2340,6 +2406,8 @@ onMounted(() => {
    * 分开写会让头像与气泡左边缘在改档后错开 */
   --chat-pad-x: #{fluid(13px, 16px)};
 
+  container-name: rooms-main;
+  container-type: inline-size;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -2431,12 +2499,12 @@ onMounted(() => {
   font-size: 12px;
   line-height: 18px;
   color: var(--el-text-color-regular);
-  background: color-mix(in srgb, var(--color-follow) 14%, transparent);
+  background: color-mix(in srgb, var(--color-follow) 16%, var(--el-fill-color-light));
   cursor: pointer;
   transition: background-color 0.15s ease;
 
   &:hover {
-    background: color-mix(in srgb, var(--color-follow) 24%, transparent);
+    background: color-mix(in srgb, var(--color-follow) 26%, var(--el-fill-color-light));
   }
 }
 
@@ -2474,7 +2542,7 @@ onMounted(() => {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--el-text-color-secondary);
-  background: color-mix(in srgb, var(--el-bg-color) 70%, transparent);
+  background: var(--el-bg-color);
 }
 
 .scope-tabs {
@@ -2504,6 +2572,12 @@ onMounted(() => {
   }
 }
 
+.main-chat[data-bg-tone='dark'] .scope-tab.is-active {
+  box-shadow:
+    0 1px 3px rgb(0 0 0 / 35%),
+    inset 0 0 0 1px rgb(255 255 255 / 16%);
+}
+
 /* 按日期查看入口：与消息范围同一行的次级控件，用浅底与范围页签区分 */
 .date-jump-btn {
   @extend %pill-tab;
@@ -2517,7 +2591,7 @@ onMounted(() => {
 
   &:hover {
     color: var(--el-text-color-primary);
-    background: color-mix(in srgb, var(--color-rooms) 12%, transparent);
+    background: color-mix(in srgb, var(--color-rooms) 18%, var(--el-fill-color-light));
   }
 }
 
@@ -2534,7 +2608,7 @@ onMounted(() => {
 
   &:hover {
     color: var(--el-text-color-primary);
-    background: color-mix(in srgb, var(--color-rooms) 12%, transparent);
+    background: color-mix(in srgb, var(--color-rooms) 18%, var(--el-fill-color-light));
   }
 }
 
@@ -2630,6 +2704,11 @@ onMounted(() => {
 }
 
 .main-chat {
+  isolation: isolate;
+  --room-accent-text: var(--brand-primary);
+  --room-nick: var(--brand-primary);
+  --room-time-ink: var(--el-text-color-placeholder);
+
   position: relative;
   display: flex;
   flex: 1;
@@ -2638,6 +2717,112 @@ onMounted(() => {
   /* 工具条按「列宽」而非「窗口宽」降级：右侧信息栏在 960px 出进，两者不是一条线。
    * layout containment 会让这里成为 absolute 的包含块，列内浮层需 Teleport 到 body */
   container-type: inline-size;
+}
+
+/* 房间背景色调：背景是实色时按亮度自动切 light/dark，覆盖房间局部 Element Plus 变量。
+ * 只作用于 .main-chat 内部，不会影响弹层/其他页面；弹层 Teleport 到 body 仍用全局主题。 */
+.main-chat[data-bg-tone='light'] {
+  --room-bg-scrim: rgb(255 255 255 / 16%);
+  --room-accent-text: var(--brand-primary);
+  --room-nick: var(--brand-primary);
+  --room-time-ink: var(--el-text-color-placeholder);
+  --ink-deep: #24223a;
+  --el-text-color-primary: #1f1b2e;
+  --el-text-color-regular: #3d3750;
+  --el-text-color-secondary: #5c5570;
+  --el-text-color-placeholder: #7c7591;
+  --el-text-color-disabled: #a49db5;
+  --el-bg-color: color-mix(in srgb, #fff 92%, transparent);
+  --el-bg-color-overlay: color-mix(in srgb, #fff 96%, transparent);
+  --el-fill-color-blank: color-mix(in srgb, #fff 90%, transparent);
+  --el-fill-color-light: color-mix(in srgb, #fff 84%, transparent);
+  --el-fill-color-lighter: color-mix(in srgb, #fff 72%, transparent);
+  --el-fill-color-extra-light: color-mix(in srgb, #fff 64%, transparent);
+  --el-fill-color: color-mix(in srgb, #1f1b2e 8%, #fff);
+  --el-fill-color-dark: color-mix(in srgb, #1f1b2e 12%, #fff);
+  --el-fill-color-darker: color-mix(in srgb, #1f1b2e 16%, #fff);
+  --el-border-color: color-mix(in srgb, #1f1b2e 26%, transparent);
+  --el-border-color-light: color-mix(in srgb, #1f1b2e 18%, transparent);
+  --el-border-color-lighter: color-mix(in srgb, #1f1b2e 14%, transparent);
+  --el-border-color-extra-light: color-mix(in srgb, #1f1b2e 10%, transparent);
+  --el-border-color-hover: color-mix(in srgb, var(--brand-primary) 45%, transparent);
+}
+
+.main-chat[data-bg-tone='dark'] {
+  --room-bg-scrim: rgb(6 7 12 / 18%);
+  --room-accent-text: #e4dfff;
+  --room-nick: #e4dfff;
+  --room-member-ink: #fff;
+  --room-time-ink: rgb(245 243 252 / 78%);
+  --room-voice-bg: color-mix(in srgb, var(--color-rooms) 20%, rgb(18 20 28 / 82%));
+  --room-voice-bg-hover: color-mix(in srgb, var(--color-rooms) 28%, rgb(18 20 28 / 90%));
+  --room-voice-track: color-mix(in srgb, var(--color-rooms) 32%, rgb(255 255 255 / 34%));
+  --ink-deep: #f0edfa;
+  --el-text-color-primary: #f5f3fc;
+  --el-text-color-regular: rgb(245 243 252 / 90%);
+  --el-text-color-secondary: rgb(245 243 252 / 78%);
+  --el-text-color-placeholder: rgb(245 243 252 / 64%);
+  --el-text-color-disabled: rgb(245 243 252 / 38%);
+  --el-bg-color: rgb(18 20 28 / 76%);
+  --el-bg-color-overlay: rgb(18 20 28 / 94%);
+  --el-fill-color-blank: rgb(18 20 28 / 72%);
+  --el-fill-color-light: rgb(18 20 28 / 64%);
+  --el-fill-color-lighter: rgb(18 20 28 / 50%);
+  --el-fill-color-extra-light: rgb(18 20 28 / 38%);
+  --el-fill-color: rgb(255 255 255 / 16%);
+  --el-fill-color-dark: rgb(255 255 255 / 22%);
+  --el-fill-color-darker: rgb(255 255 255 / 28%);
+  --el-border-color: rgb(255 255 255 / 26%);
+  --el-border-color-light: rgb(255 255 255 / 20%);
+  --el-border-color-lighter: rgb(255 255 255 / 15%);
+  --el-border-color-extra-light: rgb(255 255 255 / 10%);
+  --el-border-color-hover: rgb(255 255 255 / 34%);
+  --el-box-shadow-light: 0 2px 8px rgb(0 0 0 / 32%);
+}
+
+.room-bg {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+
+  &::after {
+    position: absolute;
+    inset: 0;
+    background: var(--room-bg-scrim, transparent);
+    content: '';
+  }
+}
+
+.room-bg__img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+}
+
+/* 图片背景无法同步采样明暗：加载完成后统一按 dark + 更强 scrim 兜底，避免文字随图片明暗漂移 */
+.room-bg--image {
+  opacity: 0;
+
+  &.is-loaded {
+    opacity: 1;
+  }
+
+  &::after {
+    /* 局部渐变：人物所在的偏上/中间区域更轻，顶部工具条、底部输入区和四周稍重，兼顾保脸与文字可读 */
+    background:
+      linear-gradient(
+        180deg,
+        rgb(6 7 12 / 28%) 0%,
+        rgb(6 7 12 / 10%) 22%,
+        rgb(6 7 12 / 8%) 58%,
+        rgb(6 7 12 / 34%) 100%
+      ),
+      radial-gradient(ellipse at 50% 20%, transparent 0%, rgb(6 7 12 / 18%) 72%);
+  }
 }
 
 /* 房间礼物浮层：铺满聊天列作为面板的定位容器（面板相对它贴左下、在输入条上方展开），不拦截空白处点击。
@@ -2657,25 +2842,27 @@ onMounted(() => {
 /* 频道页签（大房间 / 小房间）：落在头部右侧，显示服务端真实频道名。
  * 强调色用房间主题青（页面里所有房间语义都用它），不用品牌紫——
  * 这一条正是「我在哪个频道」最需要一眼看清的地方；未读走全局 .unread-badge。
- * 频道名与房间名都不做长度截断（不省略号），窄窗口时头部允许换行 */
+ * 窄宽下头部不折行：页签改横向滚动，副标题与队伍徽标按容器宽度依次收起 */
 .rooms-main .main-head {
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .rooms-main .main-head-name-row {
-  flex-wrap: wrap;
-  row-gap: 4px;
+  flex-wrap: nowrap;
+  row-gap: 0;
 }
 
 .rooms-main .main-head-name,
 .rooms-main .main-head-sub {
-  overflow: visible;
-  white-space: normal;
-  text-overflow: clip;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
 }
 
 .rooms-main .main-head-name {
+  flex: 0 1 auto;
+  min-width: 0;
   line-height: 1.35;
 }
 
@@ -2683,18 +2870,47 @@ onMounted(() => {
   line-height: 1.4;
 }
 
+/* 右栏变窄时头部不折行：先把通知 / 置顶按钮收成纯图标，再收起副标题与队伍徽标 */
+@container rooms-main (max-width: 700px) {
+  .rooms-main .head-pin-btn {
+    min-width: 0;
+    padding-inline: 7px;
+    gap: 0;
+  }
+
+  .rooms-main .head-pin-label {
+    display: none;
+  }
+}
+
+@container rooms-main (max-width: 620px) {
+  .rooms-main .main-head-sub,
+  .rooms-main .room-team {
+    display: none;
+  }
+}
+
 .room-tabs {
   @extend %segmented;
 
-  flex-wrap: wrap;
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+  min-width: 0;
   max-width: 100%;
   margin-left: auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 .room-tab {
   @extend %pill-tab;
 
   display: inline-flex;
+  flex: none;
   min-width: 0;
   max-width: 100%;
   align-items: center;
@@ -2762,10 +2978,9 @@ onMounted(() => {
   color: inherit;
 }
 
-/* 频道名完整展示，窄窗口允许换行而非横向溢出 */
+/* 频道名单行展示，窄宽改为页签横向滚动 */
 .room-tab-name {
-  white-space: normal;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
   text-align: left;
 }
 

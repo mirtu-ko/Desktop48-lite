@@ -26,6 +26,7 @@ const EVENT_CHANNELS = new Set<string>([
   'pocketAuthChanged',
   'pocketAccountsChanged',
   'danmakuDisplayChanged',
+  'roomMessageDisplayChanged',
   'downloadTaskProgress',
   'downloadTaskEnd',
   'downloadTaskError',

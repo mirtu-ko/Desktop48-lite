@@ -30,6 +30,8 @@ function view(overrides: Partial<PocketRoomMessageView>): PocketRoomMessageView 
     userId: '1',
     nick: '口袋用户',
     avatar: '',
+    avatarFrame: '',
+    bubbleId: '',
     level: 0,
     isMember: false,
     msgTime: 0,
@@ -87,6 +89,31 @@ describe('normalizePocketRoomMessage', () => {
       extInfo: JSON.stringify({ user: { userId: 1, nickName: '成员', roleId: 2 } }),
     })
     expect(normalizePocketRoomMessage(raw)!.isMember).toBe(true)
+  })
+
+  it('extInfo.user.pfUrl 提取为头像框 URL（相对路径原样保留，渲染层再归一）', () => {
+    const frame = normalizePocketRoomMessage(textMessage('嗨', {
+      extInfo: JSON.stringify({ user: { userId: 7, nickName: '成员甲', avatar: '/a.jpg', pfUrl: '/backstage/frame.png' } }),
+    }))!
+    expect(frame.avatarFrame).toBe('/backstage/frame.png')
+    const noFrame = normalizePocketRoomMessage(textMessage('嗨'))!
+    expect(noFrame.avatarFrame).toBe('')
+  })
+
+  it('extInfo.bubbleId 提取为气泡皮肤 ID，0/空串/缺失视为默认', () => {
+    const withBubble = normalizePocketRoomMessage(textMessage('嗨', {
+      extInfo: JSON.stringify({ user: { userId: 1, nickName: 'x' }, bubbleId: '123' }),
+    }))!
+    expect(withBubble.bubbleId).toBe('123')
+    const zero = normalizePocketRoomMessage(textMessage('嗨', {
+      extInfo: JSON.stringify({ user: { userId: 1, nickName: 'x' }, bubbleId: '0' }),
+    }))!
+    expect(zero.bubbleId).toBe('')
+    const empty = normalizePocketRoomMessage(textMessage('嗨', {
+      extInfo: JSON.stringify({ user: { userId: 1, nickName: 'x' }, bubbleId: '' }),
+    }))!
+    expect(empty.bubbleId).toBe('')
+    expect(normalizePocketRoomMessage(textMessage('嗨'))!.bubbleId).toBe('')
   })
 
   it('缺少发送者资料时回落到占位昵称，不抛错', () => {
@@ -446,5 +473,29 @@ describe('pocket-room-message / 引用块配色', () => {
   it('原消息不在窗口内时保守落到粉丝色（协议只给昵称，无法判定身份）', () => {
     expect(resolvePocketRoomQuoteTone(quote, null, 42)).toBe('fan')
     expect(resolvePocketRoomQuoteTone(quote, null, null)).toBe('fan')
+  })
+})
+
+describe('pocket-room-message / QChat 发送者装扮', () => {
+  it('qChat ext 同时提供头像框与气泡 ID（与 HTTP extInfo 同构）', () => {
+    const view = normalizePocketRoomQChatMessage({
+      serverId: 's1',
+      channelId: 'c1',
+      fromAccount: '42',
+      fromClientType: 0,
+      fromNick: '粉丝甲',
+      time: 1795351274,
+      type: 0,
+      body: '大家晚安',
+      attachment: '',
+      ext: JSON.stringify({
+        user: { userId: 42, nickName: '粉丝甲', level: 12, pfUrl: '/frame/qchat.png' },
+        bubbleId: '987654',
+      }),
+      msgIdClient: 'q1',
+      msgIdServer: 'srv-q1',
+    })!
+    expect(view.avatarFrame).toBe('/frame/qchat.png')
+    expect(view.bubbleId).toBe('987654')
   })
 })

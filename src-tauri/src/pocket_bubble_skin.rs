@@ -4,9 +4,9 @@
 //! `.9.png`（npTc 九宫格块）与 iOS zip（config.json + 底板图）。客户端只返回渲染数据，
 //! 图片以 data URL 下发；缓存键是完整 zip URL，失败不缓存。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::Serialize;
@@ -562,6 +562,622 @@ pub async fn get_pocket_bubble_skin(
     Ok(skin)
 }
 
+// ===== 房间 QChat 气泡皮肤（BubbleInfo 资源包） =====
+//
+// 数据链路（与 APK 对齐）：
+// 1. `GET im/api/v1/bubble/db/client?clientTime=0` 拿 BubbleDBInfo 资源表
+//    （bubbleId / qchatAndroidUrl / status / updateTime），status != 0 且 qchatAndroidUrl 非空才可用；
+// 2. 按消息气泡 ID（来自消息 extInfo.bubbleId 或 room/info 的 userChatConfig.bubbleId）
+//    查表拿到 qchatAndroidUrl；
+// 3. 下载 zip，解析 `<dir>/config.json`（BubbleInfo）+ `.9.png` 底板，转成 data URL 与切片/内边距/文字色。
+//
+// 缓存：DB 资源表 5 分钟；解析后的皮肤按 bubbleId LRU 64；失败不缓存（渲染层本会话不再重试）。
+// 换号 / 登出由会话代际变化清空。
+
+const ROOM_BUBBLE_DB_CLIENT_URL: &str = "https://pocketapi.48.cn/im/api/v1/bubble/db/client";
+const ROOM_BUBBLE_DB_TTL: Duration = Duration::from_secs(5 * 60);
+/// 缺失 bubbleId 触发强制刷新 DB 的最小冷却，避免多个已下架/默认 ID 反复全量拉表。
+const ROOM_BUBBLE_DB_FORCE_COOLDOWN: Duration = Duration::from_secs(60);
+const ROOM_BUBBLE_CACHE_MAX: usize = 64;
+/// 接口返回的 qchatAndroidUrl 是 CDN 相对路径（/backstage/...），需拼资源域名而非 pocketapi 接口域名。
+const ROOM_BUBBLE_CDN_ORIGIN: &str = "https://source1.48.cn";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketRoomBubbleCorner {
+    #[serde(rename = "type")]
+    kind: f64,
+    image: String,
+    width: f64,
+    height: f64,
+    margin_top: f64,
+    margin_bottom: f64,
+    margin_start: f64,
+    margin_end: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketRoomBubbleSide {
+    image: String,
+    scale: f64,
+    text_color: String,
+    nick_color: String,
+    insets: BubbleInsets,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slice: Option<BubbleSlice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_size: Option<ImageSize>,
+    min_size: SizeF,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corners: Option<Vec<PocketRoomBubbleCorner>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gif_corners: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gif_margins: Option<BTreeMap<String, Vec<f64>>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketRoomBubbleSkin {
+    bubble_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left: Option<PocketRoomBubbleSide>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    right: Option<PocketRoomBubbleSide>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_default: Option<bool>,
+}
+
+fn find_room_asset<'a>(
+    entries: &'a [PocketZipEntry],
+    raw_name: &str,
+) -> Option<&'a PocketZipEntry> {
+    let name = raw_name.trim().trim_start_matches("./");
+    if name.is_empty() {
+        return None;
+    }
+    find_entry(entries, name)
+        .or_else(|| find_entry(entries, &name.replace(' ', "")))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|entry| entry.name.rsplit('/').next() == Some(name))
+        })
+}
+
+fn room_image_data_url(entry: Option<&PocketZipEntry>) -> Option<(String, String)> {
+    let entry = entry?;
+    let mime = sniff_image_mime(&entry.data)?;
+    Some((data_url(mime, &entry.data), mime.to_string()))
+}
+
+fn number_or_zero(value: Option<&Value>) -> f64 {
+    let number = match value {
+        Some(Value::Bool(flag)) => Some(if *flag { 1.0 } else { 0.0 }),
+        Some(Value::Null) | None => Some(0.0),
+        Some(value) => number_of(value),
+    };
+    number.filter(|number| number.is_finite()).unwrap_or(0.0)
+}
+
+fn is_truthy_flag(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64() == Some(1.0),
+        Some(Value::String(text)) => text == "true",
+        _ => false,
+    }
+}
+
+fn parse_room_corners(
+    raw: Option<&Value>,
+    entries: &[PocketZipEntry],
+) -> Option<Vec<PocketRoomBubbleCorner>> {
+    let list = raw?.as_array()?;
+    let mut corners = Vec::new();
+    for item in list {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let image_name = safe_str(object.get("image"));
+        let Some((image, _)) = room_image_data_url(find_room_asset(entries, &image_name)) else {
+            continue;
+        };
+        corners.push(PocketRoomBubbleCorner {
+            kind: number_or_zero(object.get("type")),
+            image,
+            width: number_or_zero(object.get("width")),
+            height: number_or_zero(object.get("height")),
+            margin_top: number_or_zero(object.get("marginTop")),
+            margin_bottom: number_or_zero(object.get("marginBottom")),
+            margin_start: number_or_zero(object.get("marginStart")),
+            margin_end: number_or_zero(object.get("marginEnd")),
+        });
+    }
+    (!corners.is_empty()).then_some(corners)
+}
+
+fn parse_room_gif_corners(
+    config: &serde_json::Map<String, Value>,
+    entries: &[PocketZipEntry],
+    side: &str,
+) -> Option<BTreeMap<String, String>> {
+    let keys = [
+        ("topLeft", "topLeft", format!("{side}TopLeft")),
+        ("topRight", "topRight", format!("{side}TopRight")),
+        ("bottomLeft", "bottomLeft", format!("{side}BottomLeft")),
+        ("bottomRight", "bottomRight", format!("{side}BottomRight")),
+    ];
+    let mut corners = BTreeMap::new();
+    for (out_key, generic, sided) in keys {
+        for candidate in [generic, sided.as_str()] {
+            let image_name = safe_str(config.get(candidate));
+            if let Some((image, _)) = room_image_data_url(find_room_asset(entries, &image_name)) {
+                corners.insert(out_key.to_string(), image);
+                break;
+            }
+        }
+    }
+    (!corners.is_empty()).then_some(corners)
+}
+
+fn parse_room_gif_margins(
+    config: &serde_json::Map<String, Value>,
+    side: &str,
+) -> Option<BTreeMap<String, Vec<f64>>> {
+    let keys = [
+        (
+            "topLeft",
+            "gifTopLeftMargin",
+            format!("{side}GifTopLeftMargin"),
+        ),
+        (
+            "topRight",
+            "gifTopRightMargin",
+            format!("{side}GifTopRightMargin"),
+        ),
+        (
+            "bottomLeft",
+            "gifBottomLeftMargin",
+            format!("{side}GifBottomLeftMargin"),
+        ),
+        (
+            "bottomRight",
+            "gifBottomRightMargin",
+            format!("{side}GifBottomRightMargin"),
+        ),
+    ];
+    let mut margins = BTreeMap::new();
+    for (out_key, generic, sided) in keys {
+        for candidate in [generic, sided.as_str()] {
+            let Some(raw) = config.get(candidate).and_then(Value::as_array) else {
+                continue;
+            };
+            if raw.len() < 4 {
+                continue;
+            }
+            let mut values: Vec<f64> = raw
+                .iter()
+                .take(4)
+                .map(|value| number_or_zero(Some(value)))
+                .collect();
+            let width = raw
+                .get(4)
+                .map(|value| number_or_zero(Some(value)))
+                .unwrap_or(0.0);
+            let height = raw
+                .get(5)
+                .map(|value| number_or_zero(Some(value)))
+                .unwrap_or(0.0);
+            if raw.len() >= 6 && width > 0.0 && height > 0.0 {
+                values.push(width);
+                values.push(height);
+            }
+            margins.insert(out_key.to_string(), values);
+            break;
+        }
+    }
+    (!margins.is_empty()).then_some(margins)
+}
+
+fn parse_room_bubble_side(
+    side: &str,
+    config: &serde_json::Map<String, Value>,
+    entries: &[PocketZipEntry],
+) -> Option<PocketRoomBubbleSide> {
+    let image_name = safe_str(config.get(&format!("{side}Bubble")));
+    let mut entry = find_room_asset(entries, &image_name);
+    if entry.is_none() && side == "left" {
+        entry = entries.iter().find(|item| {
+            let lower = item.name.to_ascii_lowercase();
+            lower.ends_with("/default.9.png") || lower == "default.9.png"
+        });
+        if entry.is_none() {
+            entry = entries.iter().find(|item| item.name.ends_with(".9.png"));
+        }
+    }
+    let entry = entry?;
+    let mime = sniff_image_mime(&entry.data)?;
+    let image = data_url(mime, &entry.data);
+    let image_size = sniff_image_size(&entry.data, mime);
+    let np = image_size
+        .as_ref()
+        .filter(|_| mime == "image/png")
+        .and_then(|size| parse_png_nine_patch_chunk(&entry.data, size.width, size.height));
+    // 未编译的原始 .9.png（无 npTc 块）四边含 1px 黑色引导线，直接拒绝避免画到界面上。
+    if entry.name.to_ascii_lowercase().ends_with(".9.png") && np.is_none() {
+        return None;
+    }
+    let scale = 3.0;
+    let cfg_pad = parse_android_padding(config.get(side));
+    let resolve_pad = |cfg_val: Option<f64>, np_px: f64| -> f64 {
+        // 对齐 APK BubbleInfo 的 setPaddingRelative：config.left/right 的值为 dp2px(x) / 2，即设计值的一半。
+        if let Some(value) = cfg_val
+            && value > 0.0
+        {
+            return (value / 2.0 * 10.0).round() / 10.0;
+        }
+        ((np_px / scale * 10.0).round() / 10.0).min(24.0)
+    };
+    let slice = np.as_ref().map(|patch| patch.slice.clone()).or_else(|| {
+        let size = image_size.as_ref()?;
+        if size.width <= 4 || size.height <= 4 {
+            return None;
+        }
+        let slice_left = (size.width - 2) / 2;
+        let slice_top = (size.height - 2) / 2;
+        Some(BubbleSlice {
+            top: slice_top,
+            right: size.width - 2 - slice_left,
+            bottom: size.height - 2 - slice_top,
+            left: slice_left,
+        })
+    });
+    // 对齐 APK MessageHolders：isGif 优先且与 isSplite/isCorner 互斥；缺省未声明开关时兼容解析。
+    let explicit_gif = config.contains_key("isGif");
+    let use_gif = if explicit_gif {
+        is_truthy_flag(config.get("isGif"))
+    } else {
+        true
+    };
+    let explicit_corner = config.contains_key("isSplite") || config.contains_key("isCorner");
+    let use_corner = if explicit_gif && use_gif {
+        false
+    } else if explicit_corner {
+        is_truthy_flag(config.get("isSplite")) || is_truthy_flag(config.get("isCorner"))
+    } else {
+        true
+    };
+    let corners = if use_corner {
+        parse_room_corners(config.get(&format!("{side}Corner")), entries)
+    } else {
+        None
+    };
+    let gif_corners = if use_gif {
+        parse_room_gif_corners(config, entries, side)
+    } else {
+        None
+    };
+    let gif_margins = if use_gif {
+        parse_room_gif_margins(config, side)
+    } else {
+        None
+    };
+    Some(PocketRoomBubbleSide {
+        image,
+        scale,
+        text_color: safe_str(config.get(&format!("{side}TextColor"))),
+        nick_color: safe_str(config.get(&format!("{side}NickNameColor"))),
+        insets: BubbleInsets {
+            top: resolve_pad(
+                cfg_pad.as_ref().map(|pad| pad.top),
+                np.as_ref().map(|patch| patch.pad.top).unwrap_or(0.0),
+            ),
+            left: resolve_pad(
+                cfg_pad.as_ref().map(|pad| pad.left),
+                np.as_ref().map(|patch| patch.pad.left).unwrap_or(0.0),
+            ),
+            bottom: resolve_pad(
+                cfg_pad.as_ref().map(|pad| pad.bottom),
+                np.as_ref().map(|patch| patch.pad.bottom).unwrap_or(0.0),
+            ),
+            right: resolve_pad(
+                cfg_pad.as_ref().map(|pad| pad.right),
+                np.as_ref().map(|patch| patch.pad.right).unwrap_or(0.0),
+            ),
+        },
+        slice,
+        image_size,
+        min_size: SizeF {
+            width: 0.0,
+            height: 0.0,
+        },
+        corners,
+        gif_corners,
+        gif_margins,
+    })
+}
+
+/**
+ * 解析房间 QChat 气泡资源包：config.json（BubbleInfo）+ 左右底板 .9.png + 角标/GIF 四角。
+ * 左右两侧独立解析；资源包缺失或坏包返回 None，由渲染层回落默认气泡。
+ */
+pub fn parse_room_bubble_skin_zip(zip: &[u8], bubble_id: &str) -> Option<PocketRoomBubbleSkin> {
+    if zip.is_empty() || zip.len() > ZIP_MAX_BYTES {
+        return None;
+    }
+    let entries = pocket_zip::read_entries(zip, &ZipLimits::default()).ok()?;
+    let config_entry = find_entry(&entries, "config.json")?;
+    let config_text = String::from_utf8_lossy(&config_entry.data).replace("/t/r", "");
+    let config = serde_json::from_str::<Value>(&config_text).ok()?;
+    let config = config.as_object()?;
+    let left_name = safe_str(config.get("leftBubble"));
+    let right_name = safe_str(config.get("rightBubble"));
+    if left_name.eq_ignore_ascii_case("default.9.png") && right_name.is_empty() {
+        return Some(PocketRoomBubbleSkin {
+            bubble_id: bubble_id.to_string(),
+            left: None,
+            right: None,
+            is_default: Some(true),
+        });
+    }
+    let left = parse_room_bubble_side("left", config, &entries);
+    let right = parse_room_bubble_side("right", config, &entries);
+    if left.is_none() && right.is_none() {
+        return None;
+    }
+    Some(PocketRoomBubbleSkin {
+        bubble_id: bubble_id.to_string(),
+        left,
+        right,
+        is_default: None,
+    })
+}
+
+struct RoomBubbleCache {
+    generation: u64,
+    session_generation: Option<u64>,
+    db: HashMap<String, String>,
+    db_cached_at: Option<Instant>,
+    skins: VecDeque<(String, PocketRoomBubbleSkin)>,
+}
+
+static ROOM_BUBBLE_CACHE: OnceLock<Mutex<RoomBubbleCache>> = OnceLock::new();
+static ROOM_BUBBLE_DB_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn room_bubble_cache() -> &'static Mutex<RoomBubbleCache> {
+    ROOM_BUBBLE_CACHE.get_or_init(|| {
+        Mutex::new(RoomBubbleCache {
+            generation: 0,
+            session_generation: None,
+            db: HashMap::new(),
+            db_cached_at: None,
+            skins: VecDeque::new(),
+        })
+    })
+}
+
+/// 仅测试用：清空房间气泡内存缓存。
+pub fn reset_room_bubble_skin_cache() {
+    if let Ok(mut guard) = room_bubble_cache().lock() {
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.session_generation = None;
+        guard.db.clear();
+        guard.db_cached_at = None;
+        guard.skins.clear();
+    }
+}
+
+/// 会话代际变化（换号 / 登出）时清空缓存，返回本次请求的缓存代际。
+fn sync_room_bubble_session(account: &crate::pocket::PocketAccount) -> u64 {
+    let session = account.session_generation();
+    let Ok(mut guard) = room_bubble_cache().lock() else {
+        return 0;
+    };
+    if guard.session_generation != Some(session) {
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.session_generation = Some(session);
+        guard.db.clear();
+        guard.db_cached_at = None;
+        guard.skins.clear();
+    }
+    guard.generation
+}
+
+fn cached_room_skin(bubble_id: &str) -> Option<PocketRoomBubbleSkin> {
+    let mut guard = room_bubble_cache().lock().ok()?;
+    let index = guard.skins.iter().position(|(key, _)| key == bubble_id)?;
+    let item = guard.skins.remove(index)?;
+    let skin = item.1.clone();
+    guard.skins.push_back(item);
+    Some(skin)
+}
+
+fn remember_room_skin(bubble_id: &str, skin: PocketRoomBubbleSkin) {
+    let Ok(mut guard) = room_bubble_cache().lock() else {
+        return;
+    };
+    if let Some(index) = guard.skins.iter().position(|(key, _)| key == bubble_id) {
+        guard.skins.remove(index);
+    }
+    guard.skins.push_back((bubble_id.to_string(), skin));
+    while guard.skins.len() > ROOM_BUBBLE_CACHE_MAX {
+        guard.skins.pop_front();
+    }
+}
+
+fn parse_room_bubble_db_rows(content: &Value) -> Vec<(String, String)> {
+    let list = if let Some(list) = content.as_array() {
+        list
+    } else if let Some(list) = content.get("list").and_then(Value::as_array) {
+        list
+    } else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for item in list {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let bubble_id = match object.get("bubbleId") {
+            Some(Value::Number(number)) => number.to_string(),
+            Some(Value::String(text)) => text.trim().to_string(),
+            _ => String::new(),
+        };
+        let url = object
+            .get("qchatAndroidUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let bubble_name = object
+            .get("bubbleName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let status = number_or_zero(object.get("status"));
+        if bubble_id.is_empty()
+            || url.is_empty()
+            || status == 0.0
+            || bubble_name.eq_ignore_ascii_case("default")
+        {
+            continue;
+        }
+        rows.push((bubble_id, url));
+    }
+    rows
+}
+
+fn normalize_room_bubble_url(raw: &str) -> String {
+    let value = raw.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    if value.starts_with("//") {
+        return format!("https:{value}");
+    }
+    if value.starts_with('/') {
+        return format!("{ROOM_BUBBLE_CDN_ORIGIN}{value}");
+    }
+    value.to_string()
+}
+
+async fn fetch_room_bubble_db(
+    account: &crate::pocket::PocketAccount,
+) -> Result<HashMap<String, String>, String> {
+    let url = format!("{ROOM_BUBBLE_DB_CLIENT_URL}?clientTime=0");
+    let Some(envelope) = account.get_room(&url).await? else {
+        return Err("未登录口袋48账号".to_string());
+    };
+    if let Some(status) = envelope.status
+        && status != 0
+        && status != 200
+    {
+        return Err(envelope.message_or(&format!("气泡资源表接口异常（{status}）")));
+    }
+    let content = envelope.content.unwrap_or(Value::Null);
+    Ok(parse_room_bubble_db_rows(&content).into_iter().collect())
+}
+
+async fn ensure_room_bubble_db(
+    account: &crate::pocket::PocketAccount,
+    force: bool,
+) -> Result<HashMap<String, String>, String> {
+    let min_age = if force {
+        ROOM_BUBBLE_DB_FORCE_COOLDOWN
+    } else {
+        ROOM_BUBBLE_DB_TTL
+    };
+    if let Ok(guard) = room_bubble_cache().lock()
+        && let Some(at) = guard.db_cached_at
+        && at.elapsed() < min_age
+    {
+        return Ok(guard.db.clone());
+    }
+    let lock = ROOM_BUBBLE_DB_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _permit = lock.lock().await;
+    // 等锁期间可能已被另一条消息拉完：拿到锁后复核一次，避免并发全量拉表。
+    if let Ok(guard) = room_bubble_cache().lock()
+        && let Some(at) = guard.db_cached_at
+        && at.elapsed() < min_age
+    {
+        return Ok(guard.db.clone());
+    }
+    let token_generation = account.session_generation();
+    let map = fetch_room_bubble_db(account).await?;
+    if let Ok(mut guard) = room_bubble_cache().lock()
+        && guard.session_generation == Some(token_generation)
+    {
+        guard.db = map.clone();
+        guard.db_cached_at = Some(Instant::now());
+    }
+    Ok(map)
+}
+
+/**
+ * 按气泡 ID 取房间气泡皮肤：
+ * - bubbleId 为空 / '0' → None（默认气泡）；
+ * - DB 无记录、资源 URL 不在白名单、下载或解包失败 → 返回 None，由渲染层回落默认气泡。
+ */
+pub async fn get_room_bubble_skin(
+    client: &reqwest::Client,
+    gate: &crate::net::NetGate,
+    account: &crate::pocket::PocketAccount,
+    bubble_id: &str,
+) -> Result<Option<PocketRoomBubbleSkin>, String> {
+    let id = bubble_id.trim();
+    if id.is_empty() || id == "0" {
+        return Ok(None);
+    }
+    let generation = sync_room_bubble_session(account);
+    if let Some(skin) = cached_room_skin(id) {
+        return Ok(Some(skin));
+    }
+    let mut map = ensure_room_bubble_db(account, false).await?;
+    let mut url = map.get(id).cloned();
+    if url.is_none() {
+        map = ensure_room_bubble_db(account, true).await?;
+        url = map.get(id).cloned();
+    }
+    let Some(url) = url else {
+        return Ok(None);
+    };
+    let target = normalize_room_bubble_url(&url);
+    if !crate::net::is_allowed_http_url(&target) {
+        eprintln!("[pocket-room-bubble] 资源地址不在白名单：{target}");
+        return Ok(None);
+    }
+    let zip = match pocket_zip::fetch_zip(
+        client,
+        gate,
+        &target,
+        ZIP_MAX_BYTES,
+        ZIP_FETCH_TIMEOUT,
+        "房间气泡皮肤",
+    )
+    .await
+    {
+        Ok(zip) => zip,
+        Err(error) => {
+            eprintln!("[pocket-room-bubble] 下载失败：{id} {error}");
+            return Ok(None);
+        }
+    };
+    let skin = match parse_room_bubble_skin_zip(&zip, id) {
+        Some(skin) if skin.is_default != Some(true) => skin,
+        _ => return Ok(None),
+    };
+    if room_bubble_cache()
+        .lock()
+        .map(|guard| guard.generation == generation)
+        .unwrap_or(false)
+    {
+        remember_room_skin(id, skin.clone());
+    }
+    Ok(Some(skin))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -812,5 +1428,230 @@ mod tests {
         let payload = zip.windows(2).position(|window| window == b"{}").unwrap();
         zip[payload] ^= 0xFF;
         assert!(pocket_zip::read_entries(&zip, &ZipLimits::default()).is_err());
+    }
+
+    fn room_config(overrides: Value) -> Vec<u8> {
+        let mut base = json!({
+            "leftBubble": "images/left.9.png",
+            "rightBubble": "images/right.9.png",
+            "leftTextColor": "#ff00ff",
+            "leftNickNameColor": "ffffff",
+            "rightTextColor": "#00ff00",
+            "rightNickNameColor": "#000000",
+            "leftCorner": [{
+                "type": 2,
+                "image": "images/corner.png",
+                "width": 12,
+                "height": 14,
+                "marginTop": 1,
+                "marginBottom": 2,
+                "marginStart": 3,
+                "marginEnd": 4,
+            }],
+            "topLeft": "images/tl.png",
+            "topRight": "images/tr.png",
+            "bottomLeft": "images/bl.png",
+            "bottomRight": "images/br.png",
+        });
+        if let (Some(base), Some(overrides)) = (base.as_object_mut(), overrides.as_object()) {
+            for (key, value) in overrides {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+        serde_json::to_vec(&base).unwrap()
+    }
+
+    #[test]
+    fn parses_room_bubble_skin_sides_with_nine_patch_corners_and_gif() {
+        let left = nine_patch_png(90, 60, [20, 70], [15, 45], (15, 12, 9, 9));
+        let right = nine_patch_png(60, 45, [10, 50], [10, 35], (6, 6, 6, 6));
+        let corner = png(20, 20, b"corner");
+        let tl = png(8, 8, b"tl");
+        let tr = png(8, 8, b"tr");
+        let bl = png(8, 8, b"bl");
+        let br = png(8, 8, b"br");
+        let config = room_config(json!({}));
+        let zip = pocket_zip::stored_zip(&[
+            ("config.json", &config),
+            ("images/left.9.png", &left),
+            ("images/right.9.png", &right),
+            ("images/corner.png", &corner),
+            ("images/tl.png", &tl),
+            ("images/tr.png", &tr),
+            ("images/bl.png", &bl),
+            ("images/br.png", &br),
+        ]);
+        let skin = parse_room_bubble_skin_zip(&zip, "42").unwrap();
+        assert_eq!(skin.bubble_id, "42");
+        assert_eq!(skin.is_default, None);
+        let left = skin.left.as_ref().unwrap();
+        assert_eq!(left.scale, 3.0);
+        assert_eq!(left.text_color, "#ff00ff");
+        assert_eq!(left.nick_color, "ffffff");
+        assert_eq!(
+            (
+                left.insets.top,
+                left.insets.left,
+                left.insets.bottom,
+                left.insets.right
+            ),
+            (3.0, 5.0, 3.0, 4.0)
+        );
+        let slice = left.slice.as_ref().unwrap();
+        assert_eq!(
+            (slice.top, slice.right, slice.bottom, slice.left),
+            (15, 20, 15, 20)
+        );
+        let size = left.image_size.as_ref().unwrap();
+        assert_eq!((size.width, size.height), (90, 60));
+        assert_eq!(left.min_size.width, 0.0);
+        let corner = left.corners.as_ref().unwrap().first().unwrap();
+        assert_eq!(corner.kind, 2.0);
+        assert_eq!(corner.width, 12.0);
+        assert_eq!(corner.margin_start, 3.0);
+        let gif_corners = left.gif_corners.as_ref().unwrap();
+        assert!(
+            gif_corners
+                .get("topLeft")
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+        assert_eq!(gif_corners.len(), 4);
+        let right = skin.right.as_ref().unwrap();
+        assert_eq!(
+            (
+                right.insets.top,
+                right.insets.left,
+                right.insets.bottom,
+                right.insets.right
+            ),
+            (2.0, 2.0, 2.0, 2.0)
+        );
+    }
+
+    #[test]
+    fn parses_room_gif_margins_and_respects_style_flags() {
+        let left = nine_patch_png(90, 60, [20, 70], [15, 45], (15, 12, 9, 9));
+        let corner = png(20, 20, b"corner");
+        let tl = png(8, 8, b"tl");
+        let config = room_config(json!({
+            "rightBubble": "",
+            "gifTopLeftMargin": [1, 2, 3, 4],
+            "gifBottomRightMargin": ["5", "6", "7", "8", "90", "60"],
+            "gifTopRightMargin": [1, 2],
+        }));
+        let zip = pocket_zip::stored_zip(&[
+            ("config.json", &config),
+            ("images/left.9.png", &left),
+            ("images/corner.png", &corner),
+            ("images/tl.png", &tl),
+        ]);
+        let skin = parse_room_bubble_skin_zip(&zip, "42").unwrap();
+        let margins = skin.left.as_ref().unwrap().gif_margins.as_ref().unwrap();
+        assert_eq!(margins.get("topLeft").unwrap(), &vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            margins.get("bottomRight").unwrap(),
+            &vec![5.0, 6.0, 7.0, 8.0, 90.0, 60.0]
+        );
+        assert!(margins.get("topRight").is_none());
+
+        let gif_only = room_config(json!({
+            "rightBubble": "",
+            "isGif": true,
+            "isCorner": true,
+        }));
+        let gif_zip = pocket_zip::stored_zip(&[
+            ("config.json", &gif_only),
+            ("images/left.9.png", &left),
+            ("images/corner.png", &corner),
+            ("images/tl.png", &tl),
+        ]);
+        let gif_skin = parse_room_bubble_skin_zip(&gif_zip, "42").unwrap();
+        let side = gif_skin.left.as_ref().unwrap();
+        assert!(side.gif_corners.is_some());
+        assert!(side.corners.is_none());
+
+        let corner_only = room_config(json!({
+            "rightBubble": "",
+            "isGif": false,
+            "isSplite": true,
+        }));
+        let corner_zip = pocket_zip::stored_zip(&[
+            ("config.json", &corner_only),
+            ("images/left.9.png", &left),
+            ("images/corner.png", &corner),
+            ("images/tl.png", &tl),
+        ]);
+        let corner_skin = parse_room_bubble_skin_zip(&corner_zip, "42").unwrap();
+        let side = corner_skin.left.as_ref().unwrap();
+        assert_eq!(side.corners.as_ref().unwrap().len(), 1);
+        assert!(side.gif_corners.is_none());
+
+        let raw_name = room_config(json!({
+            "leftBubble": "images/raw.9.png",
+            "rightBubble": "",
+        }));
+        let raw = png(90, 60, b"raw");
+        let raw_zip =
+            pocket_zip::stored_zip(&[("config.json", &raw_name), ("images/raw.9.png", &raw)]);
+        assert!(parse_room_bubble_skin_zip(&raw_zip, "42").is_none());
+    }
+
+    #[test]
+    fn room_bubble_default_and_invalid_packages() {
+        let config = room_config(json!({
+            "leftBubble": "default.9.png",
+            "rightBubble": "",
+        }));
+        let raw = png(90, 60, b"9patch");
+        let zip = pocket_zip::stored_zip(&[("config.json", &config), ("default.9.png", &raw)]);
+        let skin = parse_room_bubble_skin_zip(&zip, "7").unwrap();
+        assert_eq!(skin.bubble_id, "7");
+        assert_eq!(skin.is_default, Some(true));
+
+        let bad_config = pocket_zip::stored_zip(&[("config.json", b"{bad".as_slice())]);
+        assert!(parse_room_bubble_skin_zip(&bad_config, "7").is_none());
+        assert!(parse_room_bubble_skin_zip(b"not a zip", "7").is_none());
+        let missing_assets = pocket_zip::stored_zip(&[("config.json", &room_config(json!({})))]);
+        assert!(parse_room_bubble_skin_zip(&missing_assets, "7").is_none());
+    }
+
+    #[test]
+    fn room_bubble_db_rows_skip_unusable_and_default_entries() {
+        let rows = parse_room_bubble_db_rows(&json!([
+            { "bubbleId": 338785331586015244_i64, "qchatAndroidUrl": "/a.zip", "status": 1 },
+            { "bubbleId": "42", "qchatAndroidUrl": "/b.zip", "status": 0 },
+            { "bubbleId": "43", "qchatAndroidUrl": "", "status": 1 },
+            { "bubbleId": "44", "bubbleName": "default", "qchatAndroidUrl": "/c.zip", "status": 1 },
+            { "bubbleId": "45", "bubbleName": "定制", "qchatAndroidUrl": "/d.zip", "status": "1" },
+        ]));
+        assert_eq!(
+            rows,
+            vec![
+                ("338785331586015244".to_string(), "/a.zip".to_string()),
+                ("45".to_string(), "/d.zip".to_string()),
+            ]
+        );
+        let listed = parse_room_bubble_db_rows(&json!({
+            "list": [{ "bubbleId": 7, "qchatAndroidUrl": "/e.zip", "status": 1 }]
+        }));
+        assert_eq!(listed, vec![("7".to_string(), "/e.zip".to_string())]);
+    }
+
+    #[test]
+    fn normalizes_room_bubble_urls() {
+        assert_eq!(
+            normalize_room_bubble_url(" /backstage/x.zip "),
+            "https://source1.48.cn/backstage/x.zip"
+        );
+        assert_eq!(
+            normalize_room_bubble_url("//source.48.cn/a.zip"),
+            "https://source.48.cn/a.zip"
+        );
+        assert_eq!(
+            normalize_room_bubble_url("https://source.48.cn/a.zip"),
+            "https://source.48.cn/a.zip"
+        );
+        assert_eq!(normalize_room_bubble_url(""), "");
     }
 }

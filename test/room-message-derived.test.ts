@@ -15,6 +15,8 @@ function msg(overrides: Partial<PocketRoomMessageView> & { id: string }): Pocket
     userId: '1',
     nick: '成员',
     avatar: '',
+    avatarFrame: '',
+    bubbleId: '',
     isMember: true,
     level: 0,
     text: 'hello',

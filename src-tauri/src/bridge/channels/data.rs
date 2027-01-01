@@ -44,6 +44,12 @@ pub(crate) async fn dispatch(
                     json!({ "key": key, "value": value }),
                 );
             }
+            if key.starts_with("roomMessageShow") {
+                ctx.broadcast(
+                    "roomMessageDisplayChanged",
+                    json!({ "key": key, "value": value }),
+                );
+            }
             Ok(Value::Null)
         }
         "setMemberFlags" => {

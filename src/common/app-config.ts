@@ -11,6 +11,7 @@ export type ConfigKey
     | 'messageFontSize'
     | 'showLiveSource'
     | DanmakuDisplayKey
+    | RoomMessageDisplayKey
 
 /** 弹幕摆放：video = 画面内；left = 移到左侧黑边（黑边不够宽会自动回落 video） */
 export type DanmakuPlacement = 'video' | 'left'
@@ -27,6 +28,9 @@ export type ShowLiveSource = 'pocket' | 'bilibili'
 /** 弹幕显示开关取值：on = 显示（默认）；off = 隐藏/关闭 */
 export type DanmakuDisplayToggle = 'on' | 'off'
 
+/** 房间消息显示开关取值：on = 显示；off = 隐藏/关闭（默认） */
+export type RoomMessageDisplayToggle = 'on' | 'off'
+
 /** 弹幕显示可单独控制的四项键名 */
 export type DanmakuDisplayKey
   = | 'danmakuShowBadges'
@@ -39,6 +43,18 @@ export const DANMAKU_DISPLAY_KEYS: readonly DanmakuDisplayKey[] = [
   'danmakuShowSkins',
   'danmakuShowEntryEffects',
   'danmakuShowGiftEffects',
+]
+
+/** 房间消息可单独控制的装饰键名（字号由 messageFontSize 独立控制） */
+export type RoomMessageDisplayKey
+  = | 'roomMessageShowAvatarFrames'
+    | 'roomMessageShowBubbleSkins'
+    | 'roomMessageShowBackground'
+
+export const ROOM_MESSAGE_DISPLAY_KEYS: readonly RoomMessageDisplayKey[] = [
+  'roomMessageShowAvatarFrames',
+  'roomMessageShowBubbleSkins',
+  'roomMessageShowBackground',
 ]
 
 /** 三档的像素值与中文名：正文 --msg-font 取 px，其余刻度在 app.scss 里按档位派生 */
@@ -62,6 +78,10 @@ export function isDanmakuDisplayKey(value: unknown): value is DanmakuDisplayKey 
   return typeof value === 'string' && (DANMAKU_DISPLAY_KEYS as readonly string[]).includes(value)
 }
 
+export function isRoomMessageDisplayKey(value: unknown): value is RoomMessageDisplayKey {
+  return typeof value === 'string' && (ROOM_MESSAGE_DISPLAY_KEYS as readonly string[]).includes(value)
+}
+
 /** 枚举型配置的合法取值：载入与写入两侧共用，拦住脏值落盘 */
 export const CONFIG_ENUMS: Partial<Record<ConfigKey, readonly string[]>> = {
   danmakuPlacement: ['video', 'left'],
@@ -72,6 +92,9 @@ export const CONFIG_ENUMS: Partial<Record<ConfigKey, readonly string[]>> = {
   danmakuShowSkins: ['on', 'off'],
   danmakuShowEntryEffects: ['on', 'off'],
   danmakuShowGiftEffects: ['on', 'off'],
+  roomMessageShowAvatarFrames: ['on', 'off'],
+  roomMessageShowBubbleSkins: ['on', 'off'],
+  roomMessageShowBackground: ['on', 'off'],
 }
 
 /** 配置生效值类型：init() 补齐默认值后读取不会缺键 */
@@ -97,4 +120,10 @@ export const CONFIG_DEFAULTS: AppConfig = {
   danmakuShowEntryEffects: 'on',
   /** 直播全屏礼物特效：默认显示 */
   danmakuShowGiftEffects: 'on',
+  /** 房间消息头像框：默认关闭 */
+  roomMessageShowAvatarFrames: 'off',
+  /** 房间消息气泡皮肤：默认关闭 */
+  roomMessageShowBubbleSkins: 'off',
+  /** 房间消息背景：默认关闭（无自定义背景时使用应用默认背景） */
+  roomMessageShowBackground: 'off',
 }

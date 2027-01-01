@@ -167,7 +167,8 @@ defineExpose({ focus })
 .composer-reply-name {
   flex: none;
   font-weight: 600;
-  color: var(--color-rooms);
+  /* 房间语义色（与页签 / 图标同一支），不用品牌紫；随 --ink-deep 适配房间背景色调 */
+  color: color-mix(in srgb, var(--color-rooms) 65%, var(--ink-deep));
 }
 
 .composer-reply-text {
@@ -252,7 +253,7 @@ defineExpose({ focus })
   &:hover {
     color: color-mix(in srgb, var(--color-gifts) 52%, var(--ink-deep));
     border-color: color-mix(in srgb, var(--color-gifts) 42%, transparent);
-    background: color-mix(in srgb, var(--color-gifts) 10%, transparent);
+    background: color-mix(in srgb, var(--color-gifts) 18%, var(--el-fill-color-light));
   }
 
   &.is-on {
@@ -273,7 +274,7 @@ defineExpose({ focus })
   padding: 0;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 50%;
-  color: var(--color-rooms);
+  color: color-mix(in srgb, var(--color-rooms) 65%, var(--ink-deep));
   background: var(--el-fill-color-blank);
   cursor: pointer;
   transition:
@@ -283,7 +284,7 @@ defineExpose({ focus })
 
   &:hover:not(:disabled) {
     border-color: color-mix(in srgb, var(--color-rooms) 45%, transparent);
-    background: color-mix(in srgb, var(--color-rooms) 10%, transparent);
+    background: color-mix(in srgb, var(--color-rooms) 18%, var(--el-fill-color-light));
   }
 
   &:disabled {

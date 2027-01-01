@@ -19,6 +19,8 @@ function makeMessage(index: number): PocketRoomMessageView {
     userId: '100',
     nick: '成员',
     avatar: '',
+    avatarFrame: '',
+    bubbleId: '',
     isMember: true,
     level: 0,
     text: `消息内容 ${index}`,

@@ -287,11 +287,13 @@ struct StoredChannel {
     /// room/info 频道名（server/detail 未取到时的兜底）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel_name: Option<String>,
-    /// room/info 频道背景 / 当前用户聊天背景 / 气泡皮肤
+    /// room/info 频道背景 / 当前用户聊天背景 / 房间背景 / 气泡皮肤
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bg_img: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     user_chat_config_bg_img: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    room_bg_img: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bubble_id: Option<String>,
 }
@@ -311,11 +313,13 @@ pub struct SmallChannelInfo {
     pub pocket_access_mode: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<bool>,
-    /// room/info 频道背景 / 当前用户聊天背景 / 气泡皮肤
+    /// room/info 频道背景 / 当前用户聊天背景 / 房间背景 / 气泡皮肤
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bg_img: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_chat_config_bg_img: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_bg_img: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bubble_id: Option<String>,
 }
@@ -423,6 +427,7 @@ struct RoomOwnerMeta {
     server_type: Option<i64>,
     bg_img: Option<String>,
     user_chat_config_bg_img: Option<String>,
+    room_bg_img: Option<String>,
     bubble_id: Option<String>,
 }
 
@@ -450,6 +455,7 @@ impl RoomOwnerMeta {
             server_type: info.get("serverType").and_then(Value::as_i64),
             bg_img: text("bgImg"),
             user_chat_config_bg_img: text("userChatConfigBgImg"),
+            room_bg_img: text("roomBgImg"),
             bubble_id: text("bubbleId"),
         }
     }
@@ -468,6 +474,7 @@ struct AccessibleSmallRoom {
     server_type: Option<i64>,
     bg_img: Option<String>,
     user_chat_config_bg_img: Option<String>,
+    room_bg_img: Option<String>,
     bubble_id: Option<String>,
 }
 
@@ -532,6 +539,7 @@ fn mark_accessible_small_room(
         server_type: info.server_type,
         bg_img: info.bg_img.clone(),
         user_chat_config_bg_img: info.user_chat_config_bg_img.clone(),
+        room_bg_img: info.room_bg_img.clone(),
         bubble_id: info.bubble_id.clone(),
     };
     match accessible.get(owner_key) {

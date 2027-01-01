@@ -41,8 +41,10 @@ pub fn new_msg_id_client() -> String {
         .collect()
 }
 
-/// `ext`：发言者资料快照（`channelRole` / `bubbleId` 恒默认）。
-pub fn build_sender_ext(profile: &RoomSenderProfile) -> String {
+/// `ext`：发言者资料快照（`channelRole` 默认；`bubbleId` 透传房间生效气泡，空串回落 `'0'`）。
+pub fn build_sender_ext(profile: &RoomSenderProfile, bubble_id: &str) -> String {
+    let skin_id = bubble_id.trim();
+    let skin_id = if skin_id.is_empty() { "0" } else { skin_id };
     let mut user = serde_json::Map::new();
     // 官方客户端把 userId 当 long 发（QChat 里是数字）；纯数字才转，异常值原样保留。
     let user_id = profile
@@ -64,7 +66,7 @@ pub fn build_sender_ext(profile: &RoomSenderProfile) -> String {
         "module": "QCHAT",
         "channelRole": 0,
         "user": user,
-        "bubbleId": "0",
+        "bubbleId": skin_id,
     })
     .to_string()
 }
@@ -76,6 +78,7 @@ pub fn build_send_input(
     text: &str,
     reply: Option<&ReplyTarget>,
     profile: &RoomSenderProfile,
+    bubble_id: &str,
 ) -> Result<QChatSendInput, String> {
     let text = normalize_room_text(text);
     if text.is_empty() {
@@ -84,7 +87,7 @@ pub fn build_send_input(
     let base = QChatSendInput {
         server_id: server_id.to_string(),
         channel_id: channel_id.to_string(),
-        ext: build_sender_ext(profile),
+        ext: build_sender_ext(profile, bubble_id),
         msg_id_client: new_msg_id_client(),
         ..Default::default()
     };
@@ -145,7 +148,7 @@ mod tests {
 
     #[test]
     fn text_message_uses_body() {
-        let input = build_send_input("1", "2", " 你好\u{7} ", None, &profile()).unwrap();
+        let input = build_send_input("1", "2", " 你好\u{7} ", None, &profile(), "0").unwrap();
         assert_eq!(input.body, "你好");
         assert_eq!(input.msg_type, 0);
         assert!(input.attachment.is_empty());
@@ -168,7 +171,7 @@ mod tests {
             text: "原消息".into(),
             gift_info: None,
         };
-        let input = build_send_input("1", "2", "回复你", Some(&reply), &profile()).unwrap();
+        let input = build_send_input("1", "2", "回复你", Some(&reply), &profile(), "0").unwrap();
         assert_eq!(input.msg_type, 100);
         assert!(input.body.is_empty());
         let attachment: serde_json::Value = serde_json::from_str(&input.attachment).unwrap();
@@ -179,7 +182,7 @@ mod tests {
 
     #[test]
     fn empty_text_and_missing_reply_id_are_rejected() {
-        assert!(build_send_input("1", "2", "   ", None, &profile()).is_err());
+        assert!(build_send_input("1", "2", "   ", None, &profile(), "0").is_err());
         let reply = ReplyTarget {
             msg_id_client: String::new(),
             sender_name: "x".into(),
@@ -187,7 +190,7 @@ mod tests {
             gift_info: None,
         };
         assert_eq!(
-            build_send_input("1", "2", "hi", Some(&reply), &profile()).unwrap_err(),
+            build_send_input("1", "2", "hi", Some(&reply), &profile(), "0").unwrap_err(),
             "缺少被回复消息 ID"
         );
     }
@@ -200,9 +203,19 @@ mod tests {
             text: "y".into(),
             gift_info: Some(serde_json::json!({ "giftId": 1 })),
         };
-        let input = build_send_input("1", "2", "谢谢", Some(&reply), &profile()).unwrap();
+        let input = build_send_input("1", "2", "谢谢", Some(&reply), &profile(), "0").unwrap();
         let attachment: serde_json::Value = serde_json::from_str(&input.attachment).unwrap();
         assert_eq!(attachment["messageType"], "GIFTREPLY");
         assert_eq!(attachment["giftReplyInfo"]["giftInfo"]["giftId"], 1);
+    }
+
+    #[test]
+    fn bubble_id_is_passed_through_and_blank_falls_back_to_zero() {
+        let ext: serde_json::Value =
+            serde_json::from_str(&build_sender_ext(&profile(), "338785331586015244")).unwrap();
+        assert_eq!(ext["bubbleId"], "338785331586015244");
+        let blank: serde_json::Value =
+            serde_json::from_str(&build_sender_ext(&profile(), "   ")).unwrap();
+        assert_eq!(blank["bubbleId"], "0");
     }
 }

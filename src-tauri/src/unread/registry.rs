@@ -193,6 +193,7 @@ impl UnreadTracker {
                             "serverType",
                             "bgImg",
                             "userChatConfigBgImg",
+                            "roomBgImg",
                             "bubbleId",
                         ] {
                             if let Some(value) = info.get(key).filter(|value| !value.is_null()) {
@@ -589,6 +590,7 @@ impl UnreadTracker {
             closed: channel.closed,
             bg_img: channel.bg_img.clone(),
             user_chat_config_bg_img: channel.user_chat_config_bg_img.clone(),
+            room_bg_img: channel.room_bg_img.clone(),
             bubble_id: channel.bubble_id.clone(),
         })
     }
@@ -1196,6 +1198,12 @@ impl UnreadTracker {
                                 entry.user_chat_config_bg_img = Some(bg_img.clone());
                                 changed = true;
                             }
+                            if let Some(bg_img) = &item.room_bg_img
+                                && entry.room_bg_img.as_ref() != Some(bg_img)
+                            {
+                                entry.room_bg_img = Some(bg_img.clone());
+                                changed = true;
+                            }
                             if let Some(bubble_id) = &item.bubble_id
                                 && entry.bubble_id.as_ref() != Some(bubble_id)
                             {
@@ -1231,6 +1239,7 @@ impl UnreadTracker {
                             channel_name: item.channel_name.clone(),
                             bg_img: item.bg_img.clone(),
                             user_chat_config_bg_img: item.user_chat_config_bg_img.clone(),
+                            room_bg_img: item.room_bg_img.clone(),
                             bubble_id: item.bubble_id.clone(),
                         },
                     );

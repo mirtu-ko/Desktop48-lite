@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use base64::Engine as _;
@@ -36,6 +36,8 @@ const FRIENDS_IDS_URL: &str = "https://pocketapi.48.cn/user/api/v1/friendships/f
 const FRIEND_ADD_URL: &str = "https://pocketapi.48.cn/user/api/v2/friendships/friends/add";
 const FRIEND_REMOVE_URL: &str = "https://pocketapi.48.cn/user/api/v2/friendships/friends/remove";
 const IM_USER_INFO_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/userinfo";
+/// 房间上下文生效装扮（头像框 + 气泡）：服务端按「房间专属 > 通用 > 默认」解析。
+const ROOM_DRESS_UP_USE_URL: &str = "https://pocketapi.48.cn/home/api/dress_up/v1/use";
 pub const LIVE_LIST_URL: &str = "https://pocketapi.48.cn/live/api/v1/live/getLiveList";
 const LIVE_ONE_URL: &str = "https://pocketapi.48.cn/live/api/v1/live/getLiveOne";
 const LIVE_RESULT_URL: &str = "https://pocketapi.48.cn/live/api/v1/live/result";
@@ -225,6 +227,40 @@ pub struct RoomSenderProfile {
     pub badge: Vec<String>,
 }
 
+/// 房间上下文生效装扮：头像框地址 + 气泡 ID（服务端已按房间专属 > 通用 > 默认解析）。
+#[derive(Clone, Debug, Default)]
+pub struct RoomEffectiveDressUp {
+    pub avatar_frame: String,
+    pub bubble_id: String,
+}
+
+/// 解析 `dress_up/use` 的 content：头像框 URL 与气泡 ID（'0'/空串归一为空串，保持数字 ID 原精度）。
+fn parse_room_effective_dress_up(content: &Value) -> RoomEffectiveDressUp {
+    let avatar_frame = content
+        .get("pictureFrame")
+        .and_then(|frame| frame.get("pfUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let raw_bubble = content
+        .get("roomBubble")
+        .and_then(|bubble| bubble.get("bubbleId"));
+    let bubble_text = match raw_bubble {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => String::new(),
+    };
+    RoomEffectiveDressUp {
+        avatar_frame,
+        bubble_id: if bubble_text.is_empty() || bubble_text == "0" {
+            String::new()
+        } else {
+            bubble_text
+        },
+    }
+}
+
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PocketSmsResult {
@@ -359,6 +395,8 @@ pub struct PocketAccount {
     switch_busy: AtomicBool,
     /// 房间发言资料快照：一次登录内只补全一次，换号 / 注销即作废。
     sender_profile: Mutex<Option<RoomSenderProfile>>,
+    /// 生效装扮按成员房间（starId）短缓存：装饰变化不频繁，发消息时避免每次都多一次请求。
+    dress_up_cache: Mutex<HashMap<i64, (Instant, RoomEffectiveDressUp)>>,
     app: OnceLock<AppHandle>,
 }
 
@@ -383,6 +421,7 @@ impl PocketAccount {
             account_ops: Mutex::new(()),
             switch_busy: AtomicBool::new(false),
             sender_profile: Mutex::new(None),
+            dress_up_cache: Mutex::new(HashMap::new()),
             app: OnceLock::new(),
         };
         account.unlock_vault();
@@ -1178,6 +1217,18 @@ impl PocketAccount {
                     format!("网络请求失败: {err}")
                 }
             })?;
+        self.finish_http_response(response, generation, token, uses_active_session)
+            .await
+    }
+
+    /// 响应收尾（POST / GET 共用）：回写动态签名头、保护会话不被换号回包污染、解析信封。
+    async fn finish_http_response(
+        &self,
+        response: reqwest::Response,
+        generation: u64,
+        token: Option<&str>,
+        uses_active_session: bool,
+    ) -> Result<Envelope, String> {
         // 服务端可能在任何响应里刷新 `klbrsk`（`postKey|postKeyVersion`）/ `klbrmk`（聊天室 imKey）。
         // 响应头只允许写回「当前激活会话」：游客态（尚无激活账号）的候选登录请求可以写；
         // 已有账号时，携带别的 token 的请求（含候选登录）不能碰当前账号的密钥。
@@ -1226,6 +1277,52 @@ impl PocketAccount {
             return Err(format!("接口异常（HTTP {}）", status.as_u16()));
         }
         serde_json::from_str::<Envelope>(&text).map_err(|err| format!("接口返回数据异常: {err}"))
+    }
+
+    /// 房间域 GET（气泡 DB 资源表等少量接口）：与 POST 同口径的会话防护与动态签名头回写。
+    async fn get_room_request(&self, url: &str, token: Option<&str>) -> Result<Envelope, String> {
+        if !url.starts_with(ORIGIN) {
+            return Err("账号接口地址越界".to_string());
+        }
+        let generation = self.inner().generation;
+        let current_token_at_start = self.token();
+        let uses_active_session = token.is_some() && current_token_at_start.as_deref() == token;
+        let mut headers = HeaderMap::new();
+        for (name, value) in identity::identity_headers(&self.device_id) {
+            insert_header(&mut headers, name, value);
+        }
+        if let Some(token) = token {
+            insert_header(&mut headers, "token", token.to_string());
+        }
+        let response = self
+            .http
+            .get(url)
+            .headers(headers)
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| {
+                if err.is_timeout() {
+                    "请求超时，请检查网络".to_string()
+                } else {
+                    format!("网络请求失败: {err}")
+                }
+            })?;
+        self.finish_http_response(response, generation, token, uses_active_session)
+            .await
+    }
+
+    /// 房间域 GET：未登录返回 `Ok(None)`；token 失效走统一 expire。
+    pub async fn get_room(&self, url: &str) -> Result<Option<Envelope>, String> {
+        let Some(token) = self.token() else {
+            return Ok(None);
+        };
+        let envelope = self.get_room_request(url, Some(&token)).await?;
+        if self.check_invalid(&envelope) {
+            self.expire();
+            return Err("登录已过期，请重新登录".to_string());
+        }
+        Ok(Some(envelope))
     }
 
     /// 礼物域普通请求：带指定 token 调 pocketapi，返回原始信封（失效状态由业务层统一处理）。
@@ -1940,6 +2037,9 @@ impl PocketAccount {
         if let Ok(mut guard) = self.sender_profile.lock() {
             *guard = None;
         }
+        if let Ok(mut guard) = self.dress_up_cache.lock() {
+            guard.clear();
+        }
     }
 
     /// 当前账号维度键（关注 / 未读等写操作据此拒绝「换号后的旧请求」）。
@@ -2150,6 +2250,51 @@ impl PocketAccount {
             *guard = Some(base.clone());
         }
         base
+    }
+
+    /// 查询当前账号在指定成员房间的生效头像框 / 气泡（dress_up/use 传 starId）。
+    /// 失败返回 None，由调用方回落到全局资料与 room/info 的 bubbleId，不阻断发言。
+    /// 生效装扮按房间短缓存 60 秒；换号 / 注销由 [`Self::reset_sender_profile`] 清空。
+    pub async fn room_effective_dress_up(
+        &self,
+        star_id: Option<i64>,
+    ) -> Option<RoomEffectiveDressUp> {
+        let id = star_id.filter(|id| *id > 0)?;
+        if let Ok(guard) = self.dress_up_cache.lock()
+            && let Some((at, value)) = guard.get(&id)
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return Some(value.clone());
+        }
+        let token = self.token()?;
+        let generation = self.session_generation();
+        let profile = self.current_profile();
+        let envelope = self
+            .post(
+                ROOM_DRESS_UP_USE_URL,
+                &json!({ "sourceTypeList": [1, 2, 5], "starId": id }),
+                Some(&token),
+                profile,
+                &[],
+            )
+            .await
+            .ok()?;
+        if self.session_generation() != generation {
+            return None;
+        }
+        if envelope.success != Some(true)
+            || envelope
+                .status
+                .is_some_and(|status| TOKEN_INVALID_STATUSES.contains(&status))
+        {
+            return None;
+        }
+        let content = envelope.content.unwrap_or_else(|| json!({}));
+        let value = parse_room_effective_dress_up(&content);
+        if let Ok(mut guard) = self.dress_up_cache.lock() {
+            guard.insert(id, (Instant::now(), value.clone()));
+        }
+        Some(value)
     }
 }
 
@@ -3088,5 +3233,25 @@ mod tests {
         let generation = pocket.session_generation();
         pocket.switch_to_guest().unwrap();
         assert!(pocket.session_generation() > generation);
+    }
+
+    #[test]
+    fn room_effective_dress_up_content_keeps_snowflake_precision() {
+        let parsed = parse_room_effective_dress_up(&json!({
+            "pictureFrame": { "pfUrl": " /frame.png " },
+            "roomBubble": { "bubbleId": 338785331586015244_i64 },
+        }));
+        assert_eq!(parsed.avatar_frame, "/frame.png");
+        assert_eq!(parsed.bubble_id, "338785331586015244");
+
+        let zero = parse_room_effective_dress_up(&json!({
+            "roomBubble": { "bubbleId": 0 },
+        }));
+        assert_eq!(zero.avatar_frame, "");
+        assert_eq!(zero.bubble_id, "");
+
+        let none = parse_room_effective_dress_up(&json!({}));
+        assert_eq!(none.avatar_frame, "");
+        assert_eq!(none.bubble_id, "");
     }
 }

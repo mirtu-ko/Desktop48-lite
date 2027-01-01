@@ -697,6 +697,7 @@ export function usePocketRooms() {
     roomChannelIcon,
     smallChannelIcon,
     selectedServerMeta: directory.selectedServerMeta,
+    roomPermission: session.roomPermission,
     channelMetaLoading: directory.channelMetaLoading,
     smallRequiresAnswer: gate.smallRequiresAnswer,
     smallGateConfirmed: gate.smallGateConfirmed,
