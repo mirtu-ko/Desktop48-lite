@@ -238,8 +238,9 @@ export function useRoomQChatClient(options: UseRoomQChatClientOptions) {
       // 同频道同订阅模式：连接正常 / 正在建连 / 自动重连中都不重复进房；
       // 同频道只读模式切换必须重新进房更新主进程订阅权限。
       if (previous.readOnly === nextReadOnly
-        && (qchatStatus.value === 'connected' || qchatStatus.value === 'connecting' || qchatStatus.value === 'reconnecting'))
+        && (qchatStatus.value === 'connected' || qchatStatus.value === 'connecting' || qchatStatus.value === 'reconnecting')) {
         return
+      }
       const attempt = ++qchatAttempt
       qchatStatus.value = 'connecting'
       qchatHint.value = ''

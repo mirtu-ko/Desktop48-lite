@@ -14,13 +14,13 @@ import type { TaskSnapshot } from '@preload/ipc-contract'
 import type { TaskChannelAdapter, TaskPayload, TaskState, TaskStatus } from '@renderer/services/task-runtime'
 import type { Ref } from 'vue'
 import { createTaskState, decideTaskMerge, isTaskActive, openSaveDirectory, restoreTask, startTask, stopTask } from '@renderer/services/task-runtime'
+import { debugLog } from '@renderer/utils/debug'
+import { ElMessage } from 'element-plus'
+import { reactive, ref } from 'vue'
 
 // 状态判据只有一份（见 services/task-runtime 的 isTaskActive / isTaskSettled），
 // 组件统一从 store 拿，避免各处再写 `status !== 'finished'`
 export { isTaskActive, isTaskSettled, isTaskStopping } from '@renderer/services/task-runtime'
-import { debugLog } from '@renderer/utils/debug'
-import { ElMessage } from 'element-plus'
-import { reactive, ref } from 'vue'
 
 export type TaskKind = 'download' | 'record'
 

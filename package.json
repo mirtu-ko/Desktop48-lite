@@ -1,8 +1,8 @@
 {
   "name": "Desktop48-lite",
-  "private": true,
-  "version": "0.2.10",
   "type": "module",
+  "version": "0.2.10",
+  "private": true,
   "description": "Desktop48 lite —— Desktop48 桌面端的 Tauri 重构版",
   "license": "MIT",
   "scripts": {
@@ -15,6 +15,8 @@
     "tauri": "tauri",
     "probe": "node scripts/tauri.mjs cargo run --manifest-path src-tauri/Cargo.toml --example probe",
     "check": "node scripts/check.mjs",
+    "lint": "eslint --cache .",
+    "lint:fix": "eslint --cache . --fix",
     "version:check": "node scripts/version.mjs check",
     "version:set": "node scripts/version.mjs set",
     "test": "vitest run",
@@ -34,8 +36,11 @@
     "vue-router": "^5.6.1"
   },
   "devDependencies": {
+    "@antfu/eslint-config": "^10.0.0",
     "@tauri-apps/cli": "~2.12.6",
     "@vitejs/plugin-vue": "^6.1.1",
+    "eslint": "^10.17.0",
+    "eslint-plugin-format": "^2.0.1",
     "jsdom": "^31.0.1",
     "typescript": "~6.0.3",
     "vite": "^8.4.0",

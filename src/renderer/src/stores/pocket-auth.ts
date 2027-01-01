@@ -77,6 +77,12 @@ export function pocketAccountKey(state: PocketAuthState): string {
 }
 
 /**
+ * 账号版本号：换号 / 重新登录时自增。异步流程（未读轮询、消息分页、关注同步）在每次
+ * await 之后对比它，避免把上一个账号的结果写进新账号的界面。
+ */
+export const authRevision = ref(0)
+
+/**
  * 登录态唯一写入口。身份一变就作废小房间暗号的解锁态（utils/small-room-unlock.ts）：
  * channelId 跨账号稳定，不清等于把上一个账号解锁过的小房间直接交给新账号——
  * 消息列表接口不带暗号，渲染层这道锁是唯一防线。
@@ -88,12 +94,6 @@ function applyAuthState(next: PocketAuthState): void {
   }
   pocketAuthState.value = next
 }
-
-/**
- * 账号版本号：换号 / 重新登录时自增。异步流程（未读轮询、消息分页、关注同步）在每次
- * await 之后对比它，避免把上一个账号的结果写进新账号的界面。
- */
-export const authRevision = ref(0)
 
 /** 拉取当前登录态（读主进程本地凭证，无网络请求） */
 export async function refreshPocketAuthState(): Promise<PocketAuthState> {

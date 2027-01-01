@@ -1,6 +1,6 @@
 import type { TaskPayload } from '@renderer/services/task-runtime'
-import { decideMediaTaskClick, isTaskActive, isTaskStopping } from '@renderer/services/task-runtime'
 import type { TaskKind } from '@renderer/stores/tasks'
+import { decideMediaTaskClick, isTaskActive, isTaskStopping } from '@renderer/services/task-runtime'
 import useTasksStore from '@renderer/stores/tasks'
 import Tools from '@renderer/utils/tools'
 import { ElMessage } from 'element-plus'

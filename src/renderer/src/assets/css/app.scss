@@ -154,10 +154,7 @@
   --glass-fill: rgba(255, 255, 255, 0.8);
   --glass-blur: blur(18px) saturate(165%);
   --glass-edge-rgb: 116, 103, 199;
-  --glass-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.9),
-    0 0 0 1px rgba(var(--glass-edge-rgb), 0.1),
-    var(--shadow-md);
+  --glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 0 0 1px rgba(var(--glass-edge-rgb), 0.1), var(--shadow-md);
 
   /* ===== 播放器深色控件 token ===== */
   --player-glass-bg: rgba(18, 16, 28, 0.82);

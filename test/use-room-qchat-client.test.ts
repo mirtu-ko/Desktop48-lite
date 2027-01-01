@@ -4,6 +4,9 @@ import type { PocketRoomMessageView } from '../src/renderer/src/utils/pocket-roo
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, ref } from 'vue'
 
+import { useRoomQChatClient } from '../src/renderer/src/composables/rooms/use-room-qchat'
+import { pocketAuthState } from '../src/renderer/src/stores/pocket-auth'
+
 vi.mock('@renderer/utils/debug', () => ({ debugLog: vi.fn(), perfLog: vi.fn() }))
 vi.mock('@renderer/stores/pocket-auth', async () => {
   const { ref: vueRef } = await import('vue')
@@ -12,11 +15,7 @@ vi.mock('@renderer/stores/pocket-auth', async () => {
   }
 })
 
-import { pocketAuthState } from '../src/renderer/src/stores/pocket-auth'
-import { useRoomQChatClient } from '../src/renderer/src/composables/rooms/use-room-qchat'
-
 const CHANNEL = { serverId: 's1', channelId: 'c1' }
-const OTHER = { serverId: 's1', channelId: 'c2' }
 
 function rawMessage(overrides: Partial<PocketRoomQChatMessage> = {}): PocketRoomQChatMessage {
   return {
@@ -242,7 +241,9 @@ describe('useRoomQChatClient 发送 / 回复 / 删除与冷却', () => {
 
     q.cooldownSeconds.value = 0
     let release!: (value: any) => void
-    q.mainAPI.pocketSendRoomMessage.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+    q.mainAPI.pocketSendRoomMessage.mockImplementationOnce(() => new Promise((resolve) => {
+      release = resolve
+    }))
     const pending = q.sendMessage('第二条')
     expect(await q.sendMessage('插队')).toEqual({ ok: false })
     release({ ok: true, message: rawMessage({ msgIdClient: 'client-2' }) })

@@ -13,13 +13,13 @@
 import type { FloatPlayerKind, FloatPlayerPayload } from '@preload/ipc-contract'
 import type { LiveAnnouncement } from '@renderer/utils/pocket-chat-message'
 import { isFloatTopmostPinned, nextFloatTopmost } from '@common/float-window'
+import LivePlayer from '@renderer/components/player/LivePlayer.vue'
 import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
-import { useEventListener } from '@vueuse/core'
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
+import EventBus from '@renderer/services/event-bus'
 import { copyText } from '@renderer/utils/clipboard'
 import { flushPlayDuration, openPlayDuration } from '@renderer/utils/play-duration'
-import LivePlayer from '@renderer/components/player/LivePlayer.vue'
-import EventBus from '@renderer/services/event-bus'
+import { useEventListener } from '@vueuse/core'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
 
 // `PlaybackPlayer` → `use-playback-engine` → hls.js（564 KB）只有录播浮窗用，
 // 静态 import 会把它塞进每扇直播窗的预加载清单。
@@ -38,6 +38,9 @@ openPlayDuration(kind)
 const payload = ref<FloatPlayerPayload | null | undefined>(undefined)
 const avatarUrl = ref('')
 const isMaximized = ref(false)
+// 全屏时标题栏虽不可见，其拖拽区仍可能吞点击：全屏期间停用 drag
+/** 窗口全屏（不是 DOM 全屏）：全屏时标题栏隐藏，只留画面 */
+const htmlFullscreen = ref(false)
 const hint = ref('')
 // 提示图标随语义换：图钉对应置顶，链环对应复制地址
 const hintIcon = ref<'pushpinFilled' | 'link'>('pushpinFilled')
@@ -296,10 +299,6 @@ const topmostTitle = computed(() => {
     ? '本窗不置顶 · 点击始终置顶'
     : '本窗已暂停，暂不置顶（设置页策略）· 点击始终置顶'
 })
-
-// 全屏时标题栏虽不可见，其拖拽区仍可能吞点击：全屏期间停用 drag
-/** 窗口全屏（不是 DOM 全屏）：全屏时标题栏隐藏，只留画面 */
-const htmlFullscreen = ref(false)
 
 async function syncWindowFullscreen() {
   try {

@@ -26,7 +26,6 @@ export function useLivePlayer(options: {
    */
   onError: (reason: string, isNetwork: boolean) => void
 }) {
-
   let player: ReturnType<typeof mpegts.createPlayer> | null = null
   let hls: Hls | null = null
   /** 每次重建递增：异步回调（HLS manifest/error、冻结守卫）据此忽略旧实例事件 */

@@ -5,8 +5,8 @@
  */
 import type { BilibiliCookieStatus, BilibiliCookieValidation } from '@preload/ipc-contract'
 import type { useAppConfig } from '@renderer/composables/use-app-config'
-import { BILIBILI_GLYPH } from '@renderer/data/setting-links'
 import { Folder, Position, VideoPlay } from '@element-plus/icons-vue'
+import { BILIBILI_GLYPH } from '@renderer/data/setting-links'
 import { floatTopmost, setFloatTopmost } from '@renderer/stores/float-topmost'
 import { trackEvent } from '@renderer/utils/umami'
 import { ElMessage } from 'element-plus'
@@ -42,7 +42,6 @@ async function onPickFloatTopmost(value: string | number | boolean | undefined) 
     result: floatTopmost.value === value ? 'ok' : 'fail',
   })
 }
-
 
 /** 公演直播源：pocket / bilibili，写盘失败由 composable 回滚并提示 */
 async function onPickShowLiveSource(value: string | number | boolean | undefined) {

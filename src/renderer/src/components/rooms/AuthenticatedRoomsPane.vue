@@ -11,10 +11,10 @@
 // 数据与连接编排见 composables/use-pocket-rooms.ts（本页只做展示与交互）。
 
 import type { MessageFontSize } from '@common/app-config'
+import type { PocketRoomAlerts } from '@preload/ipc-contract'
 import type { PocketRoom } from '@renderer/composables/use-pocket-rooms'
 import type { PocketRoomCopyKey, PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
 import type { MessageImageMeta } from '@renderer/utils/room-message-layout'
-import type { PocketRoomAlerts } from '@preload/ipc-contract'
 import type { Component } from 'vue'
 import { MESSAGE_FONT_TIERS } from '@common/app-config'
 import { ArrowRight, BellFilled, Calendar, ChatDotRound, Check, Delete, DocumentCopy, Link, Lock, Microphone, Picture, Refresh, StarFilled, VideoCamera } from '@element-plus/icons-vue'
@@ -32,20 +32,20 @@ import RoomProfileCard from '@renderer/components/rooms/RoomProfileCard.vue'
 import RoomSmallGateCard from '@renderer/components/rooms/RoomSmallGateCard.vue'
 import RoomsSectionSwitch from '@renderer/components/rooms/RoomsSectionSwitch.vue'
 import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
+import MemberDetailCard from '@renderer/components/ui/MemberDetailCard.vue'
 import { useRoomArrivals } from '@renderer/composables/rooms/use-room-arrivals'
 import { useRoomUnreadDivider } from '@renderer/composables/rooms/use-room-unread-divider'
 import { useRoomViewportScroll } from '@renderer/composables/rooms/use-room-viewport-scroll'
+import { useMemberDetail } from '@renderer/composables/use-member-detail'
 import { hasUnreadPocketMessages, refreshUnreadPocketMessages } from '@renderer/composables/use-pocket-messages'
 import { usePocketRooms } from '@renderer/composables/use-pocket-rooms'
-import MemberDetailCard from '@renderer/components/ui/MemberDetailCard.vue'
-import { useMemberDetail } from '@renderer/composables/use-member-detail'
 import { useMemberDirectoryStore } from '@renderer/stores/member-directory'
 import { useFollowedMembersStore } from '@renderer/stores/member-flags'
 import { ensureMessageFontSize, messageFontSize, setMessageFontSize } from '@renderer/stores/message-font'
+import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { markAllRoomsRead, markRoomRead, setRoomAlerts, unreadChannelOf, unreadCountOf, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
 import { resetRoomBubbleSkins } from '@renderer/stores/room-bubble-skins'
 import { ensureRoomMessageDisplay, roomMessageDisplay } from '@renderer/stores/room-message-display'
-import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
 import { useRoomPinsStore } from '@renderer/stores/room-pins'
 import { copyText } from '@renderer/utils/clipboard'
 import { debugLog } from '@renderer/utils/debug'
@@ -53,15 +53,15 @@ import { isDevRoomMessageDumpEnabled } from '@renderer/utils/dev-flags'
 import { startPerfSampler } from '@renderer/utils/perf-sampler'
 import { pocketAvatarUrl } from '@renderer/utils/pocket-avatar'
 import { pocketRoomCopyTargets } from '@renderer/utils/pocket-room-message'
-import { resolveDateChannel, resolveRoomArchiveStart } from '@renderer/utils/room-date-jump'
 import { resolveRoomBackground, resolveRoomBackgroundValue, roomBackgroundPositionForSize } from '@renderer/utils/room-background'
+import { resolveDateChannel, resolveRoomArchiveStart } from '@renderer/utils/room-date-jump'
 import { shouldTrackRoomEnter } from '@renderer/utils/room-enter-tracker'
 import { createRoomMessageDerived, syncRoomMessageDerived } from '@renderer/utils/room-message-derived'
 import { EMPTY_IMAGE_LIST_STATE, syncMessageImageList } from '@renderer/utils/room-message-layout'
 import { unreadBadgeLabel, unreadBadgeText as unreadText } from '@renderer/utils/room-unread'
-import { claimVideoSolo, pauseAllVideos, releaseVideoSolo } from '@renderer/utils/video-solo'
 import Tools from '@renderer/utils/tools'
 import { trackEvent } from '@renderer/utils/umami'
+import { claimVideoSolo, pauseAllVideos, releaseVideoSolo } from '@renderer/utils/video-solo'
 import { useDocumentVisibility, useEventListener, useResizeObserver } from '@vueuse/core'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, h, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
@@ -486,7 +486,6 @@ const selectedRoomOfficial = computed(() => isOfficialAccount(selectedUserId.val
 const fanpaiOpen = ref(false)
 /** 登录引导卡的功能提要（与消息页同一套视觉，图标各自贴合房间） */
 
-
 /**
  * 资料卡的两个关注开关：口袋关注写账号并并进本机名单，本地关注只写本机名单。
  * 两个来源都不再关注时房间移出左列，来源变更统一走 composable 的单一入口。
@@ -585,6 +584,7 @@ async function toggleLocalFollow() {
 }
 
 // ===== 视口滚动与未读分割线 =====
+let unreadDividerHandle: ReturnType<typeof useRoomUnreadDivider> | null = null
 const {
   listRef,
   contentRef,
@@ -610,9 +610,10 @@ const {
   messageTrimAllowed,
   loadMoreHistory,
   onUserScrolledUp: () => {
-    unreadDivider.unreadJumped.value = true
+    if (unreadDividerHandle)
+      unreadDividerHandle.unreadJumped.value = true
   },
-  onReachedBottom: () => unreadDivider.onReachedBottom(),
+  onReachedBottom: () => unreadDividerHandle?.onReachedBottom(),
   onRoomSwitched: () => resetCardState(),
   onDeactivate: () => {
     pauseAllVideos()
@@ -646,6 +647,7 @@ const unreadDivider = useRoomUnreadDivider({
   animateScrollTo,
   afterAnchorPlaced,
 })
+unreadDividerHandle = unreadDivider
 
 const {
   unreadAnchor,
@@ -1436,8 +1438,6 @@ function onRoomContextMenu(room: PocketRoom, event: MouseEvent) {
   openMenu(event, { kind: 'room', room })
 }
 
-
-
 /**
  * 折叠 / 到达高亮 / 右键菜单的整块复位：换房与页面切走共用。
  * 待高亮的定时器一并清掉，避免它在新房间的列表上把 id 撞亮。
@@ -1524,641 +1524,640 @@ onMounted(() => {
 
 <template>
   <div class="page-root rooms-page" :class="{ 'is-paused': !pageVisible }">
-
-      <!-- 左栏：关注成员房间 -->
-      <aside class="rooms-side">
-        <header class="side-head">
-          <span class="side-title-icon icon-tile" :style="{ '--tile-color': 'var(--color-rooms)' }">
-            <el-icon :size="18"><ChatDotRound /></el-icon>
-          </span>
-          <div class="side-title-text">
-            <h2 class="side-title">
-              关注房间
-            </h2>
-            <el-tooltip :content="sideSummaryTooltip" placement="bottom-start" :show-after="200">
-              <p class="side-sub ellipsis">
-                {{ rooms.length }} 个房间<template v-if="liveCount">
-                  · {{ liveCount }} 直播
-                </template>
-              </p>
-            </el-tooltip>
-          </div>
-          <div class="side-head-actions">
-            <!-- 一键已读：刷新左侧的紧凑图标钮；置灰态保留占位，不让刷新钮在有无未读间左右跳 -->
-            <el-tooltip :content="markAllReadHint" placement="top">
-              <span class="side-mark-all-wrap">
-                <el-button
-                  class="side-mark-all"
-                  size="small"
-                  circle
-                  :loading="markAllReadBusy"
-                  :disabled="markAllReadBusy || unreadRoomCount === 0"
-                  :aria-label="markAllReadHint"
-                  @click="onMarkAllRoomsRead"
-                >
-                  <MediaIcon v-if="!markAllReadBusy" name="checkDouble" :size="14" />
-                </el-button>
-              </span>
-            </el-tooltip>
-            <el-tooltip content="刷新列表与直播状态" placement="top">
+    <!-- 左栏：关注成员房间 -->
+    <aside class="rooms-side">
+      <header class="side-head">
+        <span class="side-title-icon icon-tile" :style="{ '--tile-color': 'var(--color-rooms)' }">
+          <el-icon :size="18"><ChatDotRound /></el-icon>
+        </span>
+        <div class="side-title-text">
+          <h2 class="side-title">
+            关注房间
+          </h2>
+          <el-tooltip :content="sideSummaryTooltip" placement="bottom-start" :show-after="200">
+            <p class="side-sub ellipsis">
+              {{ rooms.length }} 个房间<template v-if="liveCount">
+                · {{ liveCount }} 直播
+              </template>
+            </p>
+          </el-tooltip>
+        </div>
+        <div class="side-head-actions">
+          <!-- 一键已读：刷新左侧的紧凑图标钮；置灰态保留占位，不让刷新钮在有无未读间左右跳 -->
+          <el-tooltip :content="markAllReadHint" placement="top">
+            <span class="side-mark-all-wrap">
               <el-button
-                class="side-refresh"
+                class="side-mark-all"
                 size="small"
                 circle
-                :loading="loading"
-                @click="load(true)"
+                :loading="markAllReadBusy"
+                :disabled="markAllReadBusy || unreadRoomCount === 0"
+                :aria-label="markAllReadHint"
+                @click="onMarkAllRoomsRead"
               >
-                <el-icon v-if="!loading">
-                  <Refresh />
-                </el-icon>
+                <MediaIcon v-if="!markAllReadBusy" name="checkDouble" :size="14" />
               </el-button>
-            </el-tooltip>
+            </span>
+          </el-tooltip>
+          <el-tooltip content="刷新列表与直播状态" placement="top">
+            <el-button
+              class="side-refresh"
+              size="small"
+              circle
+              :loading="loading"
+              @click="load(true)"
+            >
+              <el-icon v-if="!loading">
+                <Refresh />
+              </el-icon>
+            </el-button>
+          </el-tooltip>
+        </div>
+      </header>
+
+      <!-- 房间 / 消息两栏切换：未读点分别在两个入口上（房间数 / 私信有无未读） -->
+      <RoomsSectionSwitch active="rooms" />
+
+      <p v-if="pocketFollowError" class="side-warn">
+        口袋关注获取失败，暂时仅显示本地关注
+      </p>
+
+      <div v-if="loadError" class="side-error">
+        <p>{{ loadError }}</p>
+        <el-button size="small" @click="load()">
+          重试
+        </el-button>
+      </div>
+
+      <div v-else-if="rooms.length" class="room-list detail-scroll">
+        <RoomListItem
+          v-for="room in displayRooms"
+          :key="room.userId"
+          :room="room"
+          :active="selectedRoom?.userId === room.userId"
+          :paused="!pageVisible"
+          @select="enterRoom(room.userId)"
+          @dblclick="onRoomWrapDblClick(room, $event)"
+          @contextmenu="onRoomContextMenu(room, $event)"
+          @close-temp="closeTempRoom"
+        />
+        <!-- 筛选说明：未开通 / 已关闭的房间不进列表，但条数要可见 -->
+        <p v-if="hiddenRoomCount" class="room-list-hidden">
+          已隐藏 {{ hiddenRoomCount }} 个未开通 / 已关闭房间
+        </p>
+      </div>
+
+      <div v-else-if="!loading" class="side-empty">
+        <el-icon :size="30">
+          <StarFilled />
+        </el-icon>
+        <template v-if="hiddenRoomCount">
+          <p>关注的成员暂未开通房间</p>
+          <p class="side-empty-hint">
+            已过滤 {{ hiddenRoomCount }} 个未开通 / 已关闭的房间
+          </p>
+        </template>
+        <template v-else>
+          <p>还没有关注任何成员</p>
+          <p class="side-empty-hint">
+            在成员页点「关注」，或到设置页同步口袋关注
+          </p>
+        </template>
+      </div>
+
+      <div v-else class="side-loading">
+        <el-icon class="is-loading" :size="22">
+          <Refresh />
+        </el-icon>
+      </div>
+    </aside>
+
+    <!-- 右栏：房间消息 -->
+    <main class="rooms-main">
+      <template v-if="selectedRoom">
+        <header class="main-head">
+          <span class="main-avatar">
+            <img v-if="selectedRoom.avatar" :src="selectedRoom.avatar" :alt="selectedRoom.nickname" referrerpolicy="no-referrer">
+            <span v-else class="main-avatar-fallback">{{ selectedRoom.nickname.slice(0, 1) }}</span>
+          </span>
+          <div class="main-head-text">
+            <div class="main-head-name-row">
+              <h3 class="main-head-name">
+                {{ selectedRoom.nickname }}
+              </h3>
+              <span
+                v-if="selectedRoom.teamName"
+                class="room-team"
+                :style="Tools.colorVarStyle('--tb-color', selectedRoom.teamColor)"
+              >{{ Tools.shortTeamName(selectedRoom.teamName) }}</span>
+              <span v-if="selectedRoom.temporary" class="room-temp-tag">临时</span>
+              <span v-if="selectedRoom.live" class="main-live-tag">直播中</span>
+            </div>
+            <p class="main-head-sub">
+              {{ roomHeadSubtitle }}
+            </p>
           </div>
+
+          <!-- 频道切换（大房间 / 小房间）：放头部右侧，页签显示服务端真实频道名；
+                 小房间未发现时也整条渲染（只剩大房间一个页签） -->
+          <div
+            v-if="roomTabs.length > 0"
+            class="room-tabs"
+            role="tablist"
+            aria-label="房间频道"
+          >
+            <button
+              v-for="tab in roomTabs"
+              :key="tab.mode"
+              type="button"
+              role="tab"
+              class="room-tab"
+              :class="{ 'is-active': viewMode === tab.mode, 'is-closed': tab.closed }"
+              :aria-selected="viewMode === tab.mode"
+              :title="roomTabTitle(tab)"
+              @click="onViewModeChange(tab.mode)"
+            >
+              <img
+                v-if="tabIconUrl(tab)"
+                class="room-tab-icon"
+                :src="tabIconUrl(tab)"
+                alt=""
+                referrerpolicy="no-referrer"
+                @error="markTabIconFailed(tab)"
+              >
+              <el-icon v-else class="room-tab-icon-fallback" :size="13">
+                <ChatDotRound />
+              </el-icon>
+              <span class="room-tab-name">{{ tab.name }}</span>
+              <el-icon v-if="tab.locked" :size="12" class="room-tab-lock">
+                <Lock />
+              </el-icon>
+              <MediaIcon v-if="tab.closed" class="room-tab-closed" name="ban" :size="14" />
+              <span v-if="tab.unread" class="unread-badge">{{ unreadText(tab.unread) }}</span>
+            </button>
+          </div>
+
+          <!-- 当前成员的提醒开关：与设置页共用主进程快照，对齐原版样式 -->
+          <el-popover
+            v-if="!selectedRoom.temporary && !isOfficialAccount(selectedRoom.userId)"
+            placement="bottom-end"
+            trigger="click"
+            :width="232"
+            popper-class="room-alerts-popper"
+          >
+            <template #reference>
+              <button
+                type="button"
+                class="head-pin-btn"
+                :class="{ 'is-on': selectedAlertCount > 0 }"
+                aria-label="管理这位成员的消息通知"
+                title="管理这位成员的消息通知"
+              >
+                <el-icon><BellFilled /></el-icon>
+                <span class="head-pin-label">通知</span>
+              </button>
+            </template>
+            <div class="room-alerts" :class="{ 'is-busy': changingAlert !== null }">
+              <div class="room-alerts-head">
+                <span class="room-alerts-title">消息通知</span>
+                <span class="room-alerts-state" :class="{ 'is-on': selectedAlertCount > 0 }">
+                  {{ selectedAlertCount ? `已开 ${selectedAlertCount} 项` : '未开启' }}
+                </span>
+              </div>
+              <label class="room-alert-row" :class="{ 'is-on': !!selectedAlerts.room }">
+                <span class="room-alert-label">大房间消息通知</span>
+                <el-switch
+                  size="small"
+                  :model-value="!!selectedAlerts.room"
+                  :loading="changingAlert === 'room'"
+                  :disabled="changingAlert !== null && changingAlert !== 'room'"
+                  @change="onToggleRoomAlert('room')"
+                />
+              </label>
+              <label v-if="smallAlertsAvailable || !!selectedAlerts.small" class="room-alert-row" :class="{ 'is-on': !!selectedAlerts.small }">
+                <span class="room-alert-label">小房间消息通知</span>
+                <el-switch
+                  size="small"
+                  :model-value="!!selectedAlerts.small"
+                  :loading="changingAlert === 'small'"
+                  :disabled="(changingAlert !== null && changingAlert !== 'small') || (!selectedAlerts.small && !smallAlertsAvailable)"
+                  @change="onToggleRoomAlert('small')"
+                />
+              </label>
+              <label class="room-alert-row" :class="{ 'is-on': !!selectedAlerts.live }">
+                <span class="room-alert-label">开播通知</span>
+                <el-switch
+                  size="small"
+                  :model-value="!!selectedAlerts.live"
+                  :loading="changingAlert === 'live'"
+                  :disabled="changingAlert !== null && changingAlert !== 'live'"
+                  @change="onToggleRoomAlert('live')"
+                />
+              </label>
+              <div v-if="isDev" class="room-alert-tests">
+                <el-button link size="small" type="primary" @click="onSendTestRoomAlert">
+                  发送测试通知
+                </el-button>
+              </div>
+            </div>
+          </el-popover>
+
+          <!-- 置顶入口：右键菜单之外的可发现入口，落在头部右端。
+                 左列的图钉是「已置顶」状态，这里是操作，同一枚图标串起两者；
+                 带文字是因为纯图标没人认得出来（藏起来就等于没有入口） -->
+          <button
+            type="button"
+            class="head-pin-btn"
+            :class="{ 'is-on': selectedRoomPinned }"
+            :aria-label="selectedRoomPinned ? '取消置顶' : '置顶'"
+            :title="selectedRoomPinned ? '取消置顶：不再排在左列最前' : '置顶：把该房间排到左列最前'"
+            @click="onToggleRoomPin(selectedRoom.userId, 'header')"
+          >
+            <MediaIcon name="pushpinFilled" :size="13" />
+            <span class="head-pin-label">{{ selectedRoomPinned ? '已置顶' : '置顶' }}</span>
+          </button>
         </header>
 
-        <!-- 房间 / 消息两栏切换：未读点分别在两个入口上（房间数 / 私信有无未读） -->
-        <RoomsSectionSwitch active="rooms" />
-
-        <p v-if="pocketFollowError" class="side-warn">
-          口袋关注获取失败，暂时仅显示本地关注
-        </p>
-
-        <div v-if="loadError" class="side-error">
-          <p>{{ loadError }}</p>
-          <el-button size="small" @click="load()">
-            重试
-          </el-button>
-        </div>
-
-        <div v-else-if="rooms.length" class="room-list detail-scroll">
-          <RoomListItem
-            v-for="room in displayRooms"
-            :key="room.userId"
-            :room="room"
-            :active="selectedRoom?.userId === room.userId"
-            :paused="!pageVisible"
-            @select="enterRoom(room.userId)"
-            @dblclick="onRoomWrapDblClick(room, $event)"
-            @contextmenu="onRoomContextMenu(room, $event)"
-            @close-temp="closeTempRoom"
-          />
-          <!-- 筛选说明：未开通 / 已关闭的房间不进列表，但条数要可见 -->
-          <p v-if="hiddenRoomCount" class="room-list-hidden">
-            已隐藏 {{ hiddenRoomCount }} 个未开通 / 已关闭房间
-          </p>
-        </div>
-
-        <div v-else-if="!loading" class="side-empty">
-          <el-icon :size="30">
-            <StarFilled />
-          </el-icon>
-          <template v-if="hiddenRoomCount">
-            <p>关注的成员暂未开通房间</p>
-            <p class="side-empty-hint">
-              已过滤 {{ hiddenRoomCount }} 个未开通 / 已关闭的房间
-            </p>
-          </template>
-          <template v-else>
-            <p>还没有关注任何成员</p>
-            <p class="side-empty-hint">
-              在成员页点「关注」，或到设置页同步口袋关注
-            </p>
-          </template>
-        </div>
-
-        <div v-else class="side-loading">
-          <el-icon class="is-loading" :size="22">
-            <Refresh />
-          </el-icon>
-        </div>
-      </aside>
-
-      <!-- 右栏：房间消息 -->
-      <main class="rooms-main">
-        <template v-if="selectedRoom">
-          <header class="main-head">
-            <span class="main-avatar">
-              <img v-if="selectedRoom.avatar" :src="selectedRoom.avatar" :alt="selectedRoom.nickname" referrerpolicy="no-referrer">
-              <span v-else class="main-avatar-fallback">{{ selectedRoom.nickname.slice(0, 1) }}</span>
-            </span>
-            <div class="main-head-text">
-              <div class="main-head-name-row">
-                <h3 class="main-head-name">
-                  {{ selectedRoom.nickname }}
-                </h3>
-                <span
-                  v-if="selectedRoom.teamName"
-                  class="room-team"
-                  :style="Tools.colorVarStyle('--tb-color', selectedRoom.teamColor)"
-                >{{ Tools.shortTeamName(selectedRoom.teamName) }}</span>
-                <span v-if="selectedRoom.temporary" class="room-temp-tag">临时</span>
-                <span v-if="selectedRoom.live" class="main-live-tag">直播中</span>
+        <!-- 右区双栏：左侧聊天流，右侧成员信息卡 + 相册 -->
+        <div class="main-body">
+          <section class="main-chat" :data-bg-tone="roomBackgroundTone">
+            <div
+              v-if="roomBackground?.kind === 'color'"
+              class="room-bg"
+              :style="{ backgroundColor: roomBackground.color }"
+              aria-hidden="true"
+            />
+            <div
+              v-else-if="roomBackground?.kind === 'image' && roomBackgroundImageState !== 'error'"
+              class="room-bg room-bg--image"
+              :class="{ 'is-loaded': roomBackgroundImageState === 'loaded' }"
+              aria-hidden="true"
+            >
+              <img
+                :key="roomBackground.url"
+                class="room-bg__img"
+                :style="{ objectPosition: roomBackgroundPosition }"
+                :src="roomBackground.url"
+                alt=""
+                referrerpolicy="no-referrer"
+                @load="onRoomBackgroundLoad(roomBackground.url, $event)"
+                @error="onRoomBackgroundError(roomBackground.url)"
+              >
+            </div>
+            <!-- 消息范围（只看房主 / 全部消息）：聊天区右上角。
+                   与头部的频道页签分两层——频道是导航、范围是次级筛选，故用中性配色 -->
+            <div v-if="showRoomMessages" class="chat-tools">
+              <!-- 精华消息：房间顶部置顶条，展示最新一条精华；点击打开完整列表。
+                     房间没有精华时整条不渲染，不占位、不留空壳 -->
+              <button
+                v-if="!smallLocked && newestEssence"
+                type="button"
+                class="essence-bar"
+                :title="essenceBarTitle"
+                @click="essenceOpen = true"
+              >
+                <span class="essence-tag">
+                  <el-icon :size="11"><StarFilled /></el-icon>
+                  精华
+                </span>
+                <span class="essence-bar-nick">{{ newestEssence.nick }}：</span>
+                <span class="essence-bar-text">{{ essenceSummary }}</span>
+                <span v-if="essenceMessages.length > 1" class="essence-bar-count">{{ essenceMessages.length }}</span>
+              </button>
+              <button
+                v-if="!smallLocked"
+                type="button"
+                class="date-jump-btn"
+                aria-label="按日期查看历史消息"
+                title="按日期查看历史消息"
+                @click="openDateDialog"
+              >
+                <el-icon :size="12">
+                  <Calendar />
+                </el-icon>
+                <span class="tool-label">按日期</span>
+              </button>
+              <!-- 消息字号：与设置页「内容与可见性」同一个配置项，就地可试。
+                     popover 内容会 teleport 到 body，样式在文件末尾的非 scoped 块里 -->
+              <el-popover
+                placement="bottom-end"
+                :width="168"
+                trigger="click"
+                popper-class="msg-font-popper"
+              >
+                <template #reference>
+                  <button
+                    type="button"
+                    class="font-btn"
+                    :aria-label="`消息字号：${messageFontLabel}`"
+                    :title="`消息字号：${messageFontLabel}，点击切换`"
+                  >
+                    <span class="font-btn-sample">Aa</span>
+                    <span class="tool-label">{{ messageFontLabel }}</span>
+                  </button>
+                </template>
+                <div class="msg-font-menu" role="radiogroup" aria-label="消息字号">
+                  <button
+                    v-for="tier in MESSAGE_FONT_TIERS"
+                    :key="tier.value"
+                    type="button"
+                    role="radio"
+                    class="msg-font-item"
+                    :class="{ 'is-active': messageFontSize === tier.value }"
+                    :aria-checked="messageFontSize === tier.value"
+                    @click="pickMessageFont(tier.value)"
+                  >
+                    <span class="msg-font-sample" :style="{ fontSize: `${tier.px}px` }">Aa</span>
+                    <span class="msg-font-name">{{ tier.label }}</span>
+                    <span class="msg-font-px">{{ tier.px }}px</span>
+                  </button>
+                </div>
+              </el-popover>
+              <div class="scope-tabs" role="tablist" aria-label="消息范围">
+                <button
+                  type="button"
+                  role="tab"
+                  class="scope-tab"
+                  :class="{ 'is-active': messageScope === 'member' }"
+                  :aria-selected="messageScope === 'member'"
+                  :disabled="scopeSwitchDisabled"
+                  title="只看房主：仅显示房主 / 成员发言，不含粉丝留言；切换后重新拉取"
+                  @click="messageScope = 'member'"
+                >
+                  只看房主
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="scope-tab"
+                  :class="{ 'is-active': messageScope === 'all' }"
+                  :aria-selected="messageScope === 'all'"
+                  :disabled="scopeSwitchDisabled"
+                  title="全部消息：包含粉丝发言、回复与其他成员串门；切换后重新拉取"
+                  @click="messageScope = 'all'"
+                >
+                  全部消息
+                </button>
               </div>
-              <p class="main-head-sub">
-                {{ roomHeadSubtitle }}
+            </div>
+
+            <div
+              v-show="showRoomMessages && messages.length > 0"
+              ref="listRef"
+              class="msg-scroll detail-scroll"
+              :style="{ '--arrive-flash': `${ARRIVE_FLASH_MS}ms` }"
+              @scroll="onListScroll"
+              @play.capture="onListVideoPlay"
+              @pause.capture="onListVideoPause"
+              @ended.capture="onListVideoPause"
+            >
+              <div class="msg-more">
+                <span v-if="loadingMore" class="msg-more-text">
+                  <el-icon class="is-loading"><Refresh /></el-icon>
+                  正在加载更早的消息…
+                </span>
+                <span v-else-if="historyExhausted" class="msg-more-text">没有更早的消息了</span>
+              </div>
+              <!-- 聊天气泡卡片：真实 DOM + CSS content-visibility 渲染（消息窗上限 800 条） -->
+              <div :ref="bindContentRef" class="msg-rows">
+                <RoomMessageRow
+                  v-for="(message, index) in messages"
+                  :key="message.id"
+                  :data-msg-id="message.id"
+                  :message="message"
+                  :divider="messageDerived.dividers.get(message.id) ?? ''"
+                  :unread-text="unreadAnchor && unreadIndex === index ? unreadDividerText : ''"
+                  :compact="messageDerived.compactIds.has(message.id)"
+                  :arriving-ids="arrivingIds"
+                  :is-owner="isRoomOwner(message)"
+                  :quote-tone="messageDerived.quoteTones.get(message.id) ?? 'fan'"
+                  :preview-list="message.imageUrl ? messageImageUrls : EMPTY_PREVIEW_LIST"
+                  :preview-index="message.imageUrl ? (messageImageIndex.get(message.id) ?? 0) : 0"
+                  :preview-metas="message.imageUrl ? messageImageMetas : EMPTY_PREVIEW_METAS"
+                  :live-on-air="message.kind === 'live' ? isSharedLiveOnAir(message.liveId) : null"
+                  :gift-failed="message.giftImage ? failedGiftImages.has(message.giftImage) : false"
+                  :set-anchor="setUnreadAnchorEl"
+                  @menu="openMessageMenu"
+                  @copy="copyPrimary"
+                  @media-load="onMediaLoad"
+                  @gift-error="markGiftImageFailed"
+                  @open-live="openSharedLive"
+                  @open-share="openSharedWeb"
+                />
+              </div>
+            </div>
+
+            <div v-if="showRoomMessages && !messages.length && chatStatus === 'error'" class="msg-empty">
+              <el-icon :size="30">
+                <ChatDotRound />
+              </el-icon>
+              <p>
+                {{ smallPreviewMode ? '只读预览加载失败，可稍后重试或通过下方入房验证恢复' : (chatStatusText || '房间消息加载失败') }}
+              </p>
+              <p v-if="!smallPreviewMode" class="msg-empty-hint">
+                点击左侧房间可重试
               </p>
             </div>
 
-            <!-- 频道切换（大房间 / 小房间）：放头部右侧，页签显示服务端真实频道名；
-                 小房间未发现时也整条渲染（只剩大房间一个页签） -->
-            <div
-              v-if="roomTabs.length > 0"
-              class="room-tabs"
-              role="tablist"
-              aria-label="房间频道"
-            >
-              <button
-                v-for="tab in roomTabs"
-                :key="tab.mode"
-                type="button"
-                role="tab"
-                class="room-tab"
-                :class="{ 'is-active': viewMode === tab.mode, 'is-closed': tab.closed }"
-                :aria-selected="viewMode === tab.mode"
-                :title="roomTabTitle(tab)"
-                @click="onViewModeChange(tab.mode)"
-              >
-                <img
-                  v-if="tabIconUrl(tab)"
-                  class="room-tab-icon"
-                  :src="tabIconUrl(tab)"
-                  alt=""
-                  referrerpolicy="no-referrer"
-                  @error="markTabIconFailed(tab)"
-                >
-                <el-icon v-else class="room-tab-icon-fallback" :size="13">
-                  <ChatDotRound />
-                </el-icon>
-                <span class="room-tab-name">{{ tab.name }}</span>
-                <el-icon v-if="tab.locked" :size="12" class="room-tab-lock">
-                  <Lock />
-                </el-icon>
-                <MediaIcon v-if="tab.closed" class="room-tab-closed" name="ban" :size="14" />
-                <span v-if="tab.unread" class="unread-badge">{{ unreadText(tab.unread) }}</span>
-              </button>
+            <div v-else-if="showRoomMessages && !messages.length" class="msg-empty">
+              <el-icon :size="30">
+                <ChatDotRound />
+              </el-icon>
+              <template v-if="chatStatus === 'loading'">
+                <p>{{ smallPreviewMode ? '正在加载历史消息…' : LOADING_TEXT }}</p>
+              </template>
+              <template v-else-if="roomClosed">
+                <p>该房间已关闭</p>
+                <p class="msg-empty-hint">
+                  房间关闭后不再有新消息
+                </p>
+              </template>
+              <template v-else>
+                <p>{{ smallPreviewMode ? '暂无可预览的历史消息' : '暂无消息' }}</p>
+                <p class="msg-empty-hint">
+                  {{ smallPreviewMode ? '通过下方入房验证后，可继续接收实时消息并参与发言' : '成员在房间里发送的文字、图片、语音与回复会显示在这里' }}
+                </p>
+              </template>
             </div>
 
-            <!-- 当前成员的提醒开关：与设置页共用主进程快照，对齐原版样式 -->
-            <el-popover
-              v-if="!selectedRoom.temporary && !isOfficialAccount(selectedRoom.userId)"
-              placement="bottom-end"
-              trigger="click"
-              :width="232"
-              popper-class="room-alerts-popper"
+            <!-- 小房间门禁层：门禁未通过时展示；只读预览时压缩为底部的一条入房验证栏 -->
+            <RoomSmallGateCard
+              v-if="smallLocked"
+              :compact="smallPreviewMode"
+              :channel-name="smallChannelName"
+              :preview="smallRoomPreview"
+              :gate-notice="smallGateNotice"
+              :question="smallQuestion"
+              :question-loading="smallQuestionLoading"
+              :reset-key="smallGateResetKey"
+              :unlock-small="unlockSmall"
+              @submitting-change="smallSubmitting = $event"
+            />
+
+            <!-- 发言输入条：房间就绪后常驻消息区底部。进房即订阅，未就绪时占位文案即状态 -->
+            <RoomComposer
+              v-if="composerVisible"
+              ref="composerRef"
+              v-model:draft="draft"
+              :reply-target="replyTarget"
+              :send-busy="sendBusy"
+              :blocked="!!speakBlock"
+              :muted="composerMuted"
+              :placeholder="composerPlaceholder"
+              :can-send="canSend"
+              :usable="composerUsable"
+              :send-hint="sendButtonHint"
+              :send-label="sendButtonLabel"
+              :show-retry="showQChatRetry"
+              :retry-busy="qchatRetryBusy"
+              :can-gift="canSendGift"
+              :gift-open="giftOpen"
+              @cancel-reply="cancelReply"
+              @composer-click="onComposerClick"
+              @draft-enter="onDraftEnter"
+              @send="onSendClick('button')"
+              @retry="onRetryQChat"
+              @gift="toggleGiftPanel"
+            />
+
+            <!-- 房间送礼面板：复用直播礼物面板的交互，但按 room/info 的房主与 sendGift 权限独立加载 -->
+            <div
+              v-if="giftOpen && currentChannelId && (canSendGift || giftPanel?.hasOrder)"
+              class="room-gift-layer"
+              :style="roomGiftLayerStyle"
             >
-              <template #reference>
-                <button
-                  type="button"
-                  class="head-pin-btn"
-                  :class="{ 'is-on': selectedAlertCount > 0 }"
-                  aria-label="管理这位成员的消息通知"
-                  title="管理这位成员的消息通知"
-                >
-                  <el-icon><BellFilled /></el-icon>
-                  <span class="head-pin-label">通知</span>
-                </button>
-              </template>
-              <div class="room-alerts" :class="{ 'is-busy': changingAlert !== null }">
-                <div class="room-alerts-head">
-                  <span class="room-alerts-title">消息通知</span>
-                  <span class="room-alerts-state" :class="{ 'is-on': selectedAlertCount > 0 }">
-                    {{ selectedAlertCount ? `已开 ${selectedAlertCount} 项` : '未开启' }}
-                  </span>
-                </div>
-                <label class="room-alert-row" :class="{ 'is-on': !!selectedAlerts.room }">
-                  <span class="room-alert-label">大房间消息通知</span>
-                  <el-switch
-                    size="small"
-                    :model-value="!!selectedAlerts.room"
-                    :loading="changingAlert === 'room'"
-                    :disabled="changingAlert !== null && changingAlert !== 'room'"
-                    @change="onToggleRoomAlert('room')"
-                  />
-                </label>
-                <label v-if="smallAlertsAvailable || !!selectedAlerts.small" class="room-alert-row" :class="{ 'is-on': !!selectedAlerts.small }">
-                  <span class="room-alert-label">小房间消息通知</span>
-                  <el-switch
-                    size="small"
-                    :model-value="!!selectedAlerts.small"
-                    :loading="changingAlert === 'small'"
-                    :disabled="(changingAlert !== null && changingAlert !== 'small') || (!selectedAlerts.small && !smallAlertsAvailable)"
-                    @change="onToggleRoomAlert('small')"
-                  />
-                </label>
-                <label class="room-alert-row" :class="{ 'is-on': !!selectedAlerts.live }">
-                  <span class="room-alert-label">开播通知</span>
-                  <el-switch
-                    size="small"
-                    :model-value="!!selectedAlerts.live"
-                    :loading="changingAlert === 'live'"
-                    :disabled="changingAlert !== null && changingAlert !== 'live'"
-                    @change="onToggleRoomAlert('live')"
-                  />
-                </label>
-                <div v-if="isDev" class="room-alert-tests">
-                  <el-button link size="small" type="primary" @click="onSendTestRoomAlert">
-                    发送测试通知
-                  </el-button>
-                </div>
-              </div>
-            </el-popover>
-
-            <!-- 置顶入口：右键菜单之外的可发现入口，落在头部右端。
-                 左列的图钉是「已置顶」状态，这里是操作，同一枚图标串起两者；
-                 带文字是因为纯图标没人认得出来（藏起来就等于没有入口） -->
-            <button
-              type="button"
-              class="head-pin-btn"
-              :class="{ 'is-on': selectedRoomPinned }"
-              :aria-label="selectedRoomPinned ? '取消置顶' : '置顶'"
-              :title="selectedRoomPinned ? '取消置顶：不再排在左列最前' : '置顶：把该房间排到左列最前'"
-              @click="onToggleRoomPin(selectedRoom.userId, 'header')"
-            >
-              <MediaIcon name="pushpinFilled" :size="13" />
-              <span class="head-pin-label">{{ selectedRoomPinned ? '已置顶' : '置顶' }}</span>
-            </button>
-          </header>
-
-          <!-- 右区双栏：左侧聊天流，右侧成员信息卡 + 相册 -->
-          <div class="main-body">
-            <section class="main-chat" :data-bg-tone="roomBackgroundTone">
-              <div
-                v-if="roomBackground?.kind === 'color'"
-                class="room-bg"
-                :style="{ backgroundColor: roomBackground.color }"
-                aria-hidden="true"
+              <LiveGiftPanel
+                ref="giftPanel"
+                kind="room"
+                :channel-id="currentChannelId"
+                :account="giftAccount"
+                :can-send="canSendGift"
+                :nickname="pocketAuthState.nickname || pocketAuthState.mobileMasked || pocketAuthState.userId"
+                @close="giftOpen = false"
               />
-              <div
-                v-else-if="roomBackground?.kind === 'image' && roomBackgroundImageState !== 'error'"
-                class="room-bg room-bg--image"
-                :class="{ 'is-loaded': roomBackgroundImageState === 'loaded' }"
-                aria-hidden="true"
-              >
-                <img
-                  :key="roomBackground.url"
-                  class="room-bg__img"
-                  :style="{ objectPosition: roomBackgroundPosition }"
-                  :src="roomBackground.url"
-                  alt=""
-                  referrerpolicy="no-referrer"
-                  @load="onRoomBackgroundLoad(roomBackground.url, $event)"
-                  @error="onRoomBackgroundError(roomBackground.url)"
-                >
-              </div>
-              <!-- 消息范围（只看房主 / 全部消息）：聊天区右上角。
-                   与头部的频道页签分两层——频道是导航、范围是次级筛选，故用中性配色 -->
-              <div v-if="showRoomMessages" class="chat-tools">
-                <!-- 精华消息：房间顶部置顶条，展示最新一条精华；点击打开完整列表。
-                     房间没有精华时整条不渲染，不占位、不留空壳 -->
-                <button
-                  v-if="!smallLocked && newestEssence"
-                  type="button"
-                  class="essence-bar"
-                  :title="essenceBarTitle"
-                  @click="essenceOpen = true"
-                >
-                  <span class="essence-tag">
-                    <el-icon :size="11"><StarFilled /></el-icon>
-                    精华
-                  </span>
-                  <span class="essence-bar-nick">{{ newestEssence.nick }}：</span>
-                  <span class="essence-bar-text">{{ essenceSummary }}</span>
-                  <span v-if="essenceMessages.length > 1" class="essence-bar-count">{{ essenceMessages.length }}</span>
-                </button>
-                <button
-                  v-if="!smallLocked"
-                  type="button"
-                  class="date-jump-btn"
-                  aria-label="按日期查看历史消息"
-                  title="按日期查看历史消息"
-                  @click="openDateDialog"
-                >
-                  <el-icon :size="12">
-                    <Calendar />
-                  </el-icon>
-                  <span class="tool-label">按日期</span>
-                </button>
-                <!-- 消息字号：与设置页「内容与可见性」同一个配置项，就地可试。
-                     popover 内容会 teleport 到 body，样式在文件末尾的非 scoped 块里 -->
-                <el-popover
-                  placement="bottom-end"
-                  :width="168"
-                  trigger="click"
-                  popper-class="msg-font-popper"
-                >
-                  <template #reference>
-                    <button
-                      type="button"
-                      class="font-btn"
-                      :aria-label="`消息字号：${messageFontLabel}`"
-                      :title="`消息字号：${messageFontLabel}，点击切换`"
-                    >
-                      <span class="font-btn-sample">Aa</span>
-                      <span class="tool-label">{{ messageFontLabel }}</span>
-                    </button>
-                  </template>
-                  <div class="msg-font-menu" role="radiogroup" aria-label="消息字号">
-                    <button
-                      v-for="tier in MESSAGE_FONT_TIERS"
-                      :key="tier.value"
-                      type="button"
-                      role="radio"
-                      class="msg-font-item"
-                      :class="{ 'is-active': messageFontSize === tier.value }"
-                      :aria-checked="messageFontSize === tier.value"
-                      @click="pickMessageFont(tier.value)"
-                    >
-                      <span class="msg-font-sample" :style="{ fontSize: `${tier.px}px` }">Aa</span>
-                      <span class="msg-font-name">{{ tier.label }}</span>
-                      <span class="msg-font-px">{{ tier.px }}px</span>
-                    </button>
-                  </div>
-                </el-popover>
-                <div class="scope-tabs" role="tablist" aria-label="消息范围">
-                  <button
-                    type="button"
-                    role="tab"
-                    class="scope-tab"
-                    :class="{ 'is-active': messageScope === 'member' }"
-                    :aria-selected="messageScope === 'member'"
-                    :disabled="scopeSwitchDisabled"
-                    title="只看房主：仅显示房主 / 成员发言，不含粉丝留言；切换后重新拉取"
-                    @click="messageScope = 'member'"
-                  >
-                    只看房主
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    class="scope-tab"
-                    :class="{ 'is-active': messageScope === 'all' }"
-                    :aria-selected="messageScope === 'all'"
-                    :disabled="scopeSwitchDisabled"
-                    title="全部消息：包含粉丝发言、回复与其他成员串门；切换后重新拉取"
-                    @click="messageScope = 'all'"
-                  >
-                    全部消息
-                  </button>
-                </div>
-              </div>
+            </div>
 
-              <div
-                v-show="showRoomMessages && messages.length > 0"
-                ref="listRef"
-                class="msg-scroll detail-scroll"
-                :style="{ '--arrive-flash': `${ARRIVE_FLASH_MS}ms` }"
-                @scroll="onListScroll"
-                @play.capture="onListVideoPlay"
-                @pause.capture="onListVideoPause"
-                @ended.capture="onListVideoPause"
-              >
-                <div class="msg-more">
-                  <span v-if="loadingMore" class="msg-more-text">
-                    <el-icon class="is-loading"><Refresh /></el-icon>
-                    正在加载更早的消息…
-                  </span>
-                  <span v-else-if="historyExhausted" class="msg-more-text">没有更早的消息了</span>
-                </div>
-                <!-- 聊天气泡卡片：真实 DOM + CSS content-visibility 渲染（消息窗上限 800 条） -->
-                <div :ref="bindContentRef" class="msg-rows">
-                  <RoomMessageRow
-                    v-for="(message, index) in messages"
-                    :key="message.id"
-                    :data-msg-id="message.id"
-                    :message="message"
-                    :divider="messageDerived.dividers.get(message.id) ?? ''"
-                    :unread-text="unreadAnchor && unreadIndex === index ? unreadDividerText : ''"
-                    :compact="messageDerived.compactIds.has(message.id)"
-                    :arriving-ids="arrivingIds"
-                    :is-owner="isRoomOwner(message)"
-                    :quote-tone="messageDerived.quoteTones.get(message.id) ?? 'fan'"
-                    :preview-list="message.imageUrl ? messageImageUrls : EMPTY_PREVIEW_LIST"
-                    :preview-index="message.imageUrl ? (messageImageIndex.get(message.id) ?? 0) : 0"
-                    :preview-metas="message.imageUrl ? messageImageMetas : EMPTY_PREVIEW_METAS"
-                    :live-on-air="message.kind === 'live' ? isSharedLiveOnAir(message.liveId) : null"
-                    :gift-failed="message.giftImage ? failedGiftImages.has(message.giftImage) : false"
-                    :set-anchor="setUnreadAnchorEl"
-                    @menu="openMessageMenu"
-                    @copy="copyPrimary"
-                    @media-load="onMediaLoad"
-                    @gift-error="markGiftImageFailed"
-                    @open-live="openSharedLive"
-                    @open-share="openSharedWeb"
-                  />
-                </div>
-              </div>
+            <!-- 列表里有内容时状态贴底提示；列表为空时中部空态已承担展示，避免同一句出现两次 -->
+            <footer v-if="statusText && messages.length" class="main-foot">
+              {{ statusText }}
+            </footer>
 
-              <div v-if="showRoomMessages && !messages.length && chatStatus === 'error'" class="msg-empty">
-                <el-icon :size="30">
-                  <ChatDotRound />
-                </el-icon>
-                <p>
-                  {{ smallPreviewMode ? '只读预览加载失败，可稍后重试或通过下方入房验证恢复' : (chatStatusText || '房间消息加载失败') }}
-                </p>
-                <p v-if="!smallPreviewMode" class="msg-empty-hint">
-                  点击左侧房间可重试
-                </p>
-              </div>
-
-              <div v-else-if="showRoomMessages && !messages.length" class="msg-empty">
-                <el-icon :size="30">
-                  <ChatDotRound />
-                </el-icon>
-                <template v-if="chatStatus === 'loading'">
-                  <p>{{ smallPreviewMode ? '正在加载历史消息…' : LOADING_TEXT }}</p>
-                </template>
-                <template v-else-if="roomClosed">
-                  <p>该房间已关闭</p>
-                  <p class="msg-empty-hint">
-                    房间关闭后不再有新消息
-                  </p>
-                </template>
-                <template v-else>
-                  <p>{{ smallPreviewMode ? '暂无可预览的历史消息' : '暂无消息' }}</p>
-                  <p class="msg-empty-hint">
-                    {{ smallPreviewMode ? '通过下方入房验证后，可继续接收实时消息并参与发言' : '成员在房间里发送的文字、图片、语音与回复会显示在这里' }}
-                  </p>
-                </template>
-              </div>
-
-              <!-- 小房间门禁层：门禁未通过时展示；只读预览时压缩为底部的一条入房验证栏 -->
-              <RoomSmallGateCard
-                v-if="smallLocked"
-                :compact="smallPreviewMode"
-                :channel-name="smallChannelName"
-                :preview="smallRoomPreview"
-                :gate-notice="smallGateNotice"
-                :question="smallQuestion"
-                :question-loading="smallQuestionLoading"
-                :reset-key="smallGateResetKey"
-                :unlock-small="unlockSmall"
-                @submitting-change="smallSubmitting = $event"
-              />
-
-              <!-- 发言输入条：房间就绪后常驻消息区底部。进房即订阅，未就绪时占位文案即状态 -->
-              <RoomComposer
-                v-if="composerVisible"
-                ref="composerRef"
-                v-model:draft="draft"
-                :reply-target="replyTarget"
-                :send-busy="sendBusy"
-                :blocked="!!speakBlock"
-                :muted="composerMuted"
-                :placeholder="composerPlaceholder"
-                :can-send="canSend"
-                :usable="composerUsable"
-                :send-hint="sendButtonHint"
-                :send-label="sendButtonLabel"
-                :show-retry="showQChatRetry"
-                :retry-busy="qchatRetryBusy"
-                :can-gift="canSendGift"
-                :gift-open="giftOpen"
-                @cancel-reply="cancelReply"
-                @composer-click="onComposerClick"
-                @draft-enter="onDraftEnter"
-                @send="onSendClick('button')"
-                @retry="onRetryQChat"
-                @gift="toggleGiftPanel"
-              />
-
-              <!-- 房间送礼面板：复用直播礼物面板的交互，但按 room/info 的房主与 sendGift 权限独立加载 -->
-              <div
-                v-if="giftOpen && currentChannelId && (canSendGift || giftPanel?.hasOrder)"
-                class="room-gift-layer"
-                :style="roomGiftLayerStyle"
-              >
-                <LiveGiftPanel
-                  ref="giftPanel"
-                  kind="room"
-                  :channel-id="currentChannelId"
-                  :account="giftAccount"
-                  :can-send="canSendGift"
-                  :nickname="pocketAuthState.nickname || pocketAuthState.mobileMasked || pocketAuthState.userId"
-                  @close="giftOpen = false"
-                />
-              </div>
-
-              <!-- 列表里有内容时状态贴底提示；列表为空时中部空态已承担展示，避免同一句出现两次 -->
-              <footer v-if="statusText && messages.length" class="main-foot">
-                {{ statusText }}
-              </footer>
-
-              <!-- 进房遗留未读的跳转浮标：贴底且分割线不在视口内才出现，点它滚到那里。
+            <!-- 进房遗留未读的跳转浮标：贴底且分割线不在视口内才出现，点它滚到那里。
                    与下面的「新消息」浮标互斥（一个只在贴底、一个只在离开底部时出现） -->
-              <Transition name="msg-float">
-                <button
-                  v-if="atBottom && unreadAnchor && unreadIndex >= 0 && !unreadJumped && !unreadAnchorVisible"
-                  type="button"
-                  class="new-msg-float new-msg-float--up"
-                  :style="newMsgFloatStyle"
-                  title="跳到未读消息的起点"
-                  @click="jumpToUnread"
-                >
-                  <el-icon :size="12">
-                    <ArrowRight />
-                  </el-icon>
-                  {{ unreadShownLabel }} 条未读
-                </button>
-              </Transition>
+            <Transition name="msg-float">
+              <button
+                v-if="atBottom && unreadAnchor && unreadIndex >= 0 && !unreadJumped && !unreadAnchorVisible"
+                type="button"
+                class="new-msg-float new-msg-float--up"
+                :style="newMsgFloatStyle"
+                title="跳到未读消息的起点"
+                @click="jumpToUnread"
+              >
+                <el-icon :size="12">
+                  <ArrowRight />
+                </el-icon>
+                {{ unreadShownLabel }} 条未读
+              </button>
+            </Transition>
 
-              <!-- 上翻历史时收到新消息的浮标：点击回底（贴在输入条上方，见 newMsgFloatStyle） -->
-              <Transition name="msg-float">
-                <button
-                  v-if="newCount > 0 && !atBottom"
-                  type="button"
-                  class="new-msg-float"
-                  :style="newMsgFloatStyle"
-                  title="回到最新消息"
-                  @click="scrollToBottom(true)"
-                >
-                  <el-icon :size="12">
-                    <ArrowRight />
-                  </el-icon>
-                  {{ newCount }} 条新消息
-                </button>
-              </Transition>
-            </section>
+            <!-- 上翻历史时收到新消息的浮标：点击回底（贴在输入条上方，见 newMsgFloatStyle） -->
+            <Transition name="msg-float">
+              <button
+                v-if="newCount > 0 && !atBottom"
+                type="button"
+                class="new-msg-float"
+                :style="newMsgFloatStyle"
+                title="回到最新消息"
+                @click="scrollToBottom(true)"
+              >
+                <el-icon :size="12">
+                  <ArrowRight />
+                </el-icon>
+                {{ newCount }} 条新消息
+              </button>
+            </Transition>
+          </section>
 
-            <aside class="rooms-aside detail-scroll">
-              <RoomChannelCard
-                v-if="selectedServerMeta || channelMetaLoading"
-                :server="selectedServerMeta"
-                :loading="channelMetaLoading && !selectedServerMeta"
-              />
-              <RoomProfileCard
-                :user-id="selectedRoom.userId"
-                :nickname="selectedRoom.nickname"
-                :avatar="selectedRoom.avatar"
-                :team-name="selectedRoom.teamName"
-                :team-color="selectedRoom.teamColor"
-                :live="selectedRoom.live"
-                :pocket-followed="selectedPocketFollowed"
-                :local-followed="selectedLocalFollowed"
-                :pocket-follow-busy="pocketFollowBusy"
-                :local-follow-busy="localFollowBusy"
-                :pocket-unavailable="!!pocketFollowError"
-                :official="selectedRoomOfficial"
-                @toggle-pocket-follow="togglePocketFollow"
-                @toggle-local-follow="toggleLocalFollow"
-                @open-fanpai="fanpaiOpen = true"
-                @open-detail="openMemberDetail(selectedRoom.userId, 'room')"
-              />
-              <RoomAlbum :messages="messages" :owner-name="selectedRoom?.nickname ?? ''" />
-            </aside>
-          </div>
-
-          <!-- 发翻牌：入口在资料卡（仅口袋已关注的非官方成员），校验与提交都在主进程兜底 -->
-          <FanpaiComposer
-            v-if="selectedRoom && !selectedRoomOfficial"
-            v-model="fanpaiOpen"
-            :member-id="String(selectedRoom.userId)"
-            :member-name="selectedRoom.nickname"
-            @sent="load()"
-          />
-
-          <!-- 成员完整资料：与成员页 / 直播页共用同一张详情卡（点资料卡头像或昵称打开） -->
-          <MemberDetailCard
-            :member="selectedMember"
-            :blocked="detailBlocked"
-            :followed="detailFollowed"
-            @close="closeMemberDetail"
-            @toggle-block="toggleBlockMember"
-            @toggle-follow="toggleFollowMember"
-          />
-
-          <!-- 精华消息弹层：完整列表（数据与翻页在 use-pocket-rooms，展示收在组件内） -->
-          <RoomEssenceDialog
-            v-model="essenceOpen"
-            :room-name="selectedRoom?.nickname ?? ''"
-            :owner-user-id="selectedRoom?.userId"
-            :messages="essenceMessages"
-            :loading="essenceLoading"
-            :exhausted="essenceExhausted"
-            @load-more="loadMoreEssence"
-          />
-
-          <!-- 按日期查看弹层：独立只读轨道，不进主消息流、不碰已读与轮询 -->
-          <RoomDateDialog
-            v-model="dateOpen"
-            :channel="dateTarget.channel"
-            :scope="messageScope"
-            :room-name="selectedRoom?.nickname ?? ''"
-            :owner-user-id="selectedRoom?.userId"
-            :archive-start="roomArchiveStart"
-            :empty-reason="dateTarget.missing ? '该房间已关闭，暂未取到关闭前的留言频道' : ''"
-          />
-        </template>
-
-        <div v-else class="main-placeholder">
-          <el-icon :size="34">
-            <ChatDotRound />
-          </el-icon>
-          <p>从左侧选择一位关注的成员</p>
-          <p class="main-placeholder-hint">
-            查看 TA 的房间，浏览成员们发送的消息
-          </p>
+          <aside class="rooms-aside detail-scroll">
+            <RoomChannelCard
+              v-if="selectedServerMeta || channelMetaLoading"
+              :server="selectedServerMeta"
+              :loading="channelMetaLoading && !selectedServerMeta"
+            />
+            <RoomProfileCard
+              :user-id="selectedRoom.userId"
+              :nickname="selectedRoom.nickname"
+              :avatar="selectedRoom.avatar"
+              :team-name="selectedRoom.teamName"
+              :team-color="selectedRoom.teamColor"
+              :live="selectedRoom.live"
+              :pocket-followed="selectedPocketFollowed"
+              :local-followed="selectedLocalFollowed"
+              :pocket-follow-busy="pocketFollowBusy"
+              :local-follow-busy="localFollowBusy"
+              :pocket-unavailable="!!pocketFollowError"
+              :official="selectedRoomOfficial"
+              @toggle-pocket-follow="togglePocketFollow"
+              @toggle-local-follow="toggleLocalFollow"
+              @open-fanpai="fanpaiOpen = true"
+              @open-detail="openMemberDetail(selectedRoom.userId, 'room')"
+            />
+            <RoomAlbum :messages="messages" :owner-name="selectedRoom?.nickname ?? ''" />
+          </aside>
         </div>
-      </main>
+
+        <!-- 发翻牌：入口在资料卡（仅口袋已关注的非官方成员），校验与提交都在主进程兜底 -->
+        <FanpaiComposer
+          v-if="selectedRoom && !selectedRoomOfficial"
+          v-model="fanpaiOpen"
+          :member-id="String(selectedRoom.userId)"
+          :member-name="selectedRoom.nickname"
+          @sent="load()"
+        />
+
+        <!-- 成员完整资料：与成员页 / 直播页共用同一张详情卡（点资料卡头像或昵称打开） -->
+        <MemberDetailCard
+          :member="selectedMember"
+          :blocked="detailBlocked"
+          :followed="detailFollowed"
+          @close="closeMemberDetail"
+          @toggle-block="toggleBlockMember"
+          @toggle-follow="toggleFollowMember"
+        />
+
+        <!-- 精华消息弹层：完整列表（数据与翻页在 use-pocket-rooms，展示收在组件内） -->
+        <RoomEssenceDialog
+          v-model="essenceOpen"
+          :room-name="selectedRoom?.nickname ?? ''"
+          :owner-user-id="selectedRoom?.userId"
+          :messages="essenceMessages"
+          :loading="essenceLoading"
+          :exhausted="essenceExhausted"
+          @load-more="loadMoreEssence"
+        />
+
+        <!-- 按日期查看弹层：独立只读轨道，不进主消息流、不碰已读与轮询 -->
+        <RoomDateDialog
+          v-model="dateOpen"
+          :channel="dateTarget.channel"
+          :scope="messageScope"
+          :room-name="selectedRoom?.nickname ?? ''"
+          :owner-user-id="selectedRoom?.userId"
+          :archive-start="roomArchiveStart"
+          :empty-reason="dateTarget.missing ? '该房间已关闭，暂未取到关闭前的留言频道' : ''"
+        />
+      </template>
+
+      <div v-else class="main-placeholder">
+        <el-icon :size="34">
+          <ChatDotRound />
+        </el-icon>
+        <p>从左侧选择一位关注的成员</p>
+        <p class="main-placeholder-hint">
+          查看 TA 的房间，浏览成员们发送的消息
+        </p>
+      </div>
+    </main>
 
     <!-- 右键菜单（Teleport 到 body，定位在光标处）：目标为消息或左列房间条目，
          动作按 menu.target.kind 分发；两类共用一个状态，同时只会有一个 -->
@@ -3013,7 +3012,6 @@ onMounted(() => {
     padding-inline: 10px;
   }
 
-
   /* 聊天列比设置页 / 列表页更挤：右栏资料卡与相册已收起，左列还要保住条目宽度 */
   .rooms-main {
     --chat-pad-x: 12px;
@@ -3139,7 +3137,6 @@ onMounted(() => {
   font-size: 11px;
   color: var(--el-text-color-secondary);
 }
-
 </style>
 
 <style lang="scss">

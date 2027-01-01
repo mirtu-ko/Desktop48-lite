@@ -15,8 +15,8 @@
  */
 import type { PocketRoomChannel } from '@preload/ipc-contract'
 import type { PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
-import type { ChannelSession } from './rooms/use-room-message-session'
 import type { ChannelRef, PocketRoomChatStatus, PocketRoomViewMode, RoomMessagePageSource } from './rooms/types'
+import type { ChannelSession } from './rooms/use-room-message-session'
 import { OFFICIAL_POCKET_USER_ID } from '@common/pocket-rooms'
 import { createRoomQChatPreview } from '@renderer/dev/room-qchat-preview'
 import { resolveMemberRoomChannel } from '@renderer/services/room-channel'
@@ -105,6 +105,8 @@ export function usePocketRooms() {
     },
   })
 
+  let getSmallRoomClosed = () => false
+
   const gate = useSmallRoomGate({
     smallChannel,
     getSelectedUserId: () => selectedUserId.value,
@@ -116,7 +118,7 @@ export function usePocketRooms() {
     getChatStatus: () => chatStatus.value,
     getActiveChannel: () => activeSession.value?.channel ?? null,
     getIsPreviewMode: () => smallPreviewMode.value,
-    isSmallRoomClosed: () => smallRoomClosed.value,
+    isSmallRoomClosed: () => getSmallRoomClosed(),
     invalidateChannelMeta: directory.invalidateChannelMeta,
     ensureChannelMeta: directory.ensureChannelMeta,
     clearChat: clearRoomSession,
@@ -143,6 +145,7 @@ export function usePocketRooms() {
       return true
     return channel.closed === true
   })
+  getSmallRoomClosed = () => smallRoomClosed.value
 
   const smallRoomPreview = computed(() => directory.smallRoomPreviewOf(smallChannel.value))
 

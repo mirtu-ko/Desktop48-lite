@@ -7,6 +7,7 @@ src-tauri/gen/
 # 日志与系统杂项
 *.log
 .DS_Store
+.eslintcache
 
 # 本地构建的安装包副本
 /bundle/

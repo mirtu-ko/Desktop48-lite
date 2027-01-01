@@ -5,19 +5,19 @@ import AppDock from '@renderer/components/app/AppDock.vue'
 import AppTitleBar from '@renderer/components/app/AppTitleBar.vue'
 import BackTopButton from '@renderer/components/app/BackTopButton.vue'
 import DownloadsEntry from '@renderer/components/app/DownloadsEntry.vue'
-import DownloadsCard from '@renderer/components/ui/DownloadsCard.vue'
-import { installTasks } from '@renderer/stores/tasks'
-import { useFloatPlayersStore } from '@renderer/stores/float-players'
-import { mediaConfig } from '@renderer/stores/remote-config'
 import FloatAudioBar from '@renderer/components/floats/FloatAudioBar.vue'
-import EventBus from '@renderer/services/event-bus'
-import { installPocketUnread, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
+import DownloadsCard from '@renderer/components/ui/DownloadsCard.vue'
 import { useAppShortcuts } from '@renderer/composables/use-app-shortcuts'
 import { useNativeTitle } from '@renderer/composables/use-native-title'
+import EventBus from '@renderer/services/event-bus'
+import { useFloatPlayersStore } from '@renderer/stores/float-players'
+import { installPocketUnread, usePocketUnreadStore } from '@renderer/stores/pocket-unread'
+import { mediaConfig } from '@renderer/stores/remote-config'
+import { installTasks } from '@renderer/stores/tasks'
 import { copyDevPocketToken } from '@renderer/utils/dev-token'
 import { scrollPageToTop } from '@renderer/utils/page-scroll'
 import { useEventListener } from '@vueuse/core'
-import { computed, KeepAlive, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 /** 主窗口骨架：自定义标题栏 + 页面层 + 底部悬浮 Dock + 全局浮层。 */
@@ -138,7 +138,6 @@ function onDockRevisit(path: string) {
   if (path === '/lives')
     EventBus.emit('lives-refresh')
 }
-
 </script>
 
 <template>

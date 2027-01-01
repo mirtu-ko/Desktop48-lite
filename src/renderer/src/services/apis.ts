@@ -6,10 +6,10 @@ import type {
   LiveDetail,
   LiveListContent,
   MusicAlbum,
-  OpenLive,
-  OpenLiveDetail,
   OfficialVideoDetailContent,
   OfficialVideoListContent,
+  OpenLive,
+  OpenLiveDetail,
   SyncInfoContent,
 } from './api-types'
 import {

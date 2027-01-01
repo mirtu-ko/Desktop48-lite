@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
 import { isSelfEcho, normalizePocketChatMessage } from '@renderer/utils/pocket-chat-message'
+import { describe, expect, it } from 'vitest'
 
 /** 发送弹幕的乐观上屏 + 回推认领：判据一旦放宽就会吞别人的同文弹幕。 */
 describe('isSelfEcho', () => {
@@ -9,7 +9,7 @@ describe('isSelfEcho', () => {
     expect(isSelfEcho({ uuid: 'u-1', userId: '99', text: '改写' }, claim)).toBe(true)
   })
 
-  it('ID 缺失时按正文 + userId 认领', () => {
+  it('iD 缺失时按正文 + userId 认领', () => {
     expect(isSelfEcho({ text: '666', userId: '42' }, claim)).toBe(true)
   })
 

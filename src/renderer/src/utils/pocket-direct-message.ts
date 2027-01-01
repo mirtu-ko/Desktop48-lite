@@ -61,7 +61,7 @@ function mediaUrl(value: unknown, base = 'https://mp4.48.cn'): URL | undefined {
     return isAllowedUrl(url) ? url : undefined
   }
   catch {
-    return
+
   }
 }
 

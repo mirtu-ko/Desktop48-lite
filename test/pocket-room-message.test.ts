@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import type { PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
 import {
   isPlaceholderText,
   liveShareTitle,
@@ -6,10 +6,11 @@ import {
   normalizePocketRoomPreview,
   normalizePocketRoomQChatMessage,
   pocketRoomCopyTargets,
+
   resolvePocketRoomQuoteTone,
   webShareTitle,
-  type PocketRoomMessageView,
 } from '@renderer/utils/pocket-room-message'
+import { describe, expect, it } from 'vitest'
 
 /**
  * 房间消息归一化回归。
@@ -122,7 +123,7 @@ describe('normalizePocketRoomMessage', () => {
     expect(message.userId).toBe('')
   })
 
-  it('DELETE 通知不展示', () => {
+  it('dELETE 通知不展示', () => {
     expect(normalizePocketRoomMessage({ msgType: 'DELETE' })).toBeNull()
   })
 
@@ -234,7 +235,7 @@ describe('normalizePocketRoomMessage', () => {
       .toBe('system')
   })
 
-  it('SHARE_LIVE 的 liveId 从 jumpPath 里提取', () => {
+  it('sHARE_LIVE 的 liveId 从 jumpPath 里提取', () => {
     const raw = {
       msgType: 'SHARE_LIVE',
       bodys: JSON.stringify({
@@ -249,7 +250,7 @@ describe('normalizePocketRoomMessage', () => {
     expect(message.liveIsPlayback).toBe(false)
   })
 
-  it('PLAYBACK 类分享标记为回放', () => {
+  it('pLAYBACK 类分享标记为回放', () => {
     const raw = {
       msgType: 'SHARE_PLAYBACK',
       bodys: JSON.stringify({ shareInfo: { liveId: '42' } }),
@@ -258,7 +259,7 @@ describe('normalizePocketRoomMessage', () => {
     expect(normalizePocketRoomMessage(raw)!.liveIsPlayback).toBe(true)
   })
 
-  it('SHARE_WEB 展示 [分享] 标题并提取封面/摘要/http(s) 链接（真实年度报告报文）', () => {
+  it('sHARE_WEB 展示 [分享] 标题并提取封面/摘要/http(s) 链接（真实年度报告报文）', () => {
     const raw = {
       msgType: 'SHARE_WEB',
       bodys: JSON.stringify({
@@ -283,7 +284,7 @@ describe('normalizePocketRoomMessage', () => {
     expect(normalizePocketRoomPreview(raw.bodys)).toBe('[分享] 杨心渝的年度星光报告')
   })
 
-  it('SHARE_WEB 缺字段降级只读：无标题兜底 [分享]，非 http(s) 链接不落入 shareUrl', () => {
+  it('sHARE_WEB 缺字段降级只读：无标题兜底 [分享]，非 http(s) 链接不落入 shareUrl', () => {
     const bare = normalizePocketRoomMessage({
       msgType: 'SHARE_WEB',
       bodys: JSON.stringify({ messageType: 'SHARE_WEB', shareInfo: {} }),

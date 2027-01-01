@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
 import { MESSAGE_POLL_MS, MESSAGE_POLL_QCHAT_MS, shouldSkipMessagePoll } from '@renderer/utils/room-message-poll'
+import { describe, expect, it } from 'vitest'
 
 /** 房间消息轮询节流（纯函数）：QChat 覆盖当前频道时把 5s 轮询放宽到 30s */
 
@@ -9,7 +9,7 @@ describe('shouldSkipMessagePoll', () => {
     expect(shouldSkipMessagePoll({ qchatCovered: false, sinceLastPollMs: MESSAGE_POLL_MS - 1 })).toBe(false)
   })
 
-  it('QChat 覆盖当前频道时 30s 内跳过轮询', () => {
+  it('qChat 覆盖当前频道时 30s 内跳过轮询', () => {
     expect(shouldSkipMessagePoll({ qchatCovered: true, sinceLastPollMs: MESSAGE_POLL_MS })).toBe(true)
     expect(shouldSkipMessagePoll({ qchatCovered: true, sinceLastPollMs: MESSAGE_POLL_QCHAT_MS - 1 })).toBe(true)
   })

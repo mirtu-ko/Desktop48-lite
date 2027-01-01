@@ -10,14 +10,14 @@ const ROOT = resolve(__dirname, '..')
 const read = (rel: string) => readFileSync(resolve(ROOT, rel), 'utf8')
 
 describe('房间模块架构边界', () => {
-  it('Rooms.vue 保持薄壳登录守卫，不直接实例化 usePocketRooms', () => {
+  it('rooms.vue 保持薄壳登录守卫，不直接实例化 usePocketRooms', () => {
     const content = read('src/renderer/src/pages/Rooms.vue')
     expect(content.split('\n').length).toBeLessThanOrEqual(80)
     expect(content).toContain('AuthenticatedRoomsPane')
     expect(content).not.toMatch(/import.*usePocketRooms/)
   })
 
-  it('AuthenticatedRoomsPane 复用子组件与房间 DOM/视口 composables', () => {
+  it('authenticatedRoomsPane 复用子组件与房间 DOM/视口 composables', () => {
     const content = read('src/renderer/src/components/rooms/AuthenticatedRoomsPane.vue')
     expect(content).toContain('RoomSmallGateCard')
     expect(content).toContain('RoomComposer')
@@ -46,7 +46,7 @@ describe('房间模块架构边界', () => {
     expect(essenceDialog).toContain('RoomDialogMessageList')
   })
 
-  it('IPC 契约与 Rust bridge 不再保留零调用的废弃旧查询通道', () => {
+  it('iPC 契约与 Rust bridge 不再保留零调用的废弃旧查询通道', () => {
     const ipc = read('src/preload/ipc-contract.d.ts')
     const bridgeMod = read('src-tauri/src/bridge/mod.rs')
     const bridgeRooms = read('src-tauri/src/bridge/channels/rooms.rs')
@@ -57,7 +57,7 @@ describe('房间模块架构边界', () => {
     }
   })
 
-  it('Rust 未读模块拆分到 src-tauri/src/unread 子模块并复用 room_channel_cached', () => {
+  it('rust 未读模块拆分到 src-tauri/src/unread 子模块并复用 room_channel_cached', () => {
     const unreadMod = read('src-tauri/src/unread/mod.rs')
     const unreadMarks = read('src-tauri/src/unread/marks.rs')
     const unreadRegistry = read('src-tauri/src/unread/registry.rs')

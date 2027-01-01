@@ -58,7 +58,7 @@ export interface UseSmallRoomGateOptions {
   getChatStatus: () => SmallRoomGateChatStatus
   getActiveChannel: () => SmallRoomGateChannelRef | null
   getIsPreviewMode: () => boolean
-  /** 小房间是否已关闭（含服务端 archive / 门禁关闭态），省略时回退到 channel.closed || smallGateClosed */ 
+  /** 小房间是否已关闭（含服务端 archive / 门禁关闭态），省略时回退到 channel.closed || smallGateClosed */
   isSmallRoomClosed?: () => boolean
   invalidateChannelMeta: (serverId: string) => void
   ensureChannelMeta: (serverId: string, force?: boolean) => Promise<void>
@@ -369,8 +369,8 @@ export function useSmallRoomGate(options: UseSmallRoomGateOptions) {
         const cached = smallGateCache.get(channelId)
         const hasConfirmedState = (cached !== undefined
           && (cached.gate === null || cached.gate.kind !== 'unknown' || cached.question !== null || cached.closed))
-          || (smallChannel.value?.channelId === channelId
-            && ((smallGate.value !== null && smallGate.value.kind !== 'unknown') || smallQuestion.value !== null))
+        || (smallChannel.value?.channelId === channelId
+          && ((smallGate.value !== null && smallGate.value.kind !== 'unknown') || smallQuestion.value !== null))
         if (hasConfirmedState) {
           debugLog('pocket-rooms', '房间门禁重查失败（保留已确认状态）', channelId, error)
           return

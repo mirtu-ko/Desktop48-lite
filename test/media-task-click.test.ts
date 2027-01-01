@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
 import { decideMediaTaskClick } from '@renderer/services/task-runtime'
+import { describe, expect, it } from 'vitest'
 
 describe('decideMediaTaskClick（录制/下载单按钮点击判决）', () => {
   const base = { running: false, busy: false, now: 10_000, startedAt: 0, stoppedAt: 0 }

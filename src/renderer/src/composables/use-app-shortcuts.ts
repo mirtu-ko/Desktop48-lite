@@ -75,7 +75,8 @@ export function useAppShortcuts(handlers: AppShortcutHandlers) {
       // 回顶：Home（与浏览器默认一致但作用在应用滚动容器上）
       case 'Home':
         handlers.scrollTop()
-        return
+        break
+
       default:
         break
     }

@@ -66,7 +66,6 @@ const fallbackDate = computed(() => {
   return nearest ? dayjs(nearest.msgTime).format('YYYY-MM-DD') : ''
 })
 
-
 /** 空态主文案：没有可查频道时优先说明原因，避免「请选择日期」把用户引到无效操作上 */
 const emptyText = computed(() => {
   if (loading.value)
@@ -80,8 +79,6 @@ const emptyText = computed(() => {
 function disableDate(date: Date): boolean {
   return !isRoomDateQueryable(date, Date.now(), props.archiveStart)
 }
-
-
 
 /** 接口原始消息 → 视图；只看房主时与消息流同口径剔除官方系统账号 */
 function normalizeViews(raw: unknown[]): PocketRoomMessageView[] {

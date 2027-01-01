@@ -6,8 +6,9 @@
  * 未实现的通道仍会走桥并由 Rust 返回「未知通道」，渲染层无需维护第二份能力清单。
  */
 import type { mainAPI } from '@preload/ipc-contract'
+import type { UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 
 /** 事件通道（与 Electron `IpcEventMap` 同名）。 */

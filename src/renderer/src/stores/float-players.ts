@@ -6,8 +6,8 @@
  */
 import type { BilibiliFollowedRoom } from '@common/bilibili-rooms'
 import type { FloatPlayerKind, FloatPlayerPayload } from '@preload/ipc-contract'
-import { ElMessage } from 'element-plus'
 import EventBus from '@renderer/services/event-bus'
+import { ElMessage } from 'element-plus'
 
 export function useFloatPlayersStore() {
   /** 打开直播播放窗；同一路直播已打开时由主进程聚焦复用 */

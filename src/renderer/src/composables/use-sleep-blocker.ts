@@ -1,5 +1,5 @@
-import { ref } from 'vue'
 import { debugLog } from '@renderer/utils/debug'
+import { ref } from 'vue'
 
 /**
  * 播放防休眠：持有主进程的 powerSaveBlocker id，

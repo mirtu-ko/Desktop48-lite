@@ -183,8 +183,6 @@ function handlePasswordTabTrigger() {
 }
 
 onBeforeUnmount(resetPasswordTabClicks)
-
-
 </script>
 
 <template>
@@ -494,186 +492,186 @@ onBeforeUnmount(resetPasswordTabClicks)
         </div>
 
         <div class="detail-dialog-body detail-scroll">
-        <el-tabs
-          v-model="loginTab"
-          class="login-tabs"
-        >
-          <el-tab-pane
-            label="短信验证码"
-            name="sms"
+          <el-tabs
+            v-model="loginTab"
+            class="login-tabs"
           >
-            <div class="login-form">
-              <div class="login-mobile-row">
-                <el-select
-                  v-model="smsForm.area"
-                  class="login-area"
-                  :disabled="smsForm.loggingIn || smsForm.areaLocked"
-                >
-                  <el-option
-                    v-for="area in areaOptions"
-                    :key="area.value"
-                    :label="area.label"
-                    :value="area.value"
-                  />
-                </el-select>
-                <el-input
-                  ref="smsMobileRef"
-                  v-model="smsForm.mobile"
-                  class="login-mobile"
-                  placeholder="手机号"
-                  :maxlength="smsForm.area === '86' ? 11 : 15"
-                  :disabled="smsForm.loggingIn"
-                />
-              </div>
-              <div
-                v-if="smsForm.captcha"
-                class="login-captcha"
-              >
-                <div class="captcha-question">
-                  <el-icon><WarningFilled /></el-icon>
-                  {{ smsForm.captcha.question }}
-                </div>
-                <el-radio-group
-                  v-model="smsForm.captcha.answer"
-                  class="captcha-options"
-                >
-                  <el-radio
-                    v-for="option in smsForm.captcha.options"
-                    :key="option"
-                    :value="option"
+            <el-tab-pane
+              label="短信验证码"
+              name="sms"
+            >
+              <div class="login-form">
+                <div class="login-mobile-row">
+                  <el-select
+                    v-model="smsForm.area"
+                    class="login-area"
+                    :disabled="smsForm.loggingIn || smsForm.areaLocked"
                   >
-                    {{ option }}
-                  </el-radio>
-                </el-radio-group>
-              </div>
-              <div class="login-code-row">
-                <el-input
-                  v-model="smsForm.code"
-                  placeholder="验证码"
-                  maxlength="8"
-                  :disabled="smsForm.loggingIn"
-                  @keyup.enter="smsLoginable && submitSmsLogin()"
-                />
-                <el-button
-                  class="login-code-btn"
-                  :disabled="!smsSendable || smsForm.countdown > 0 || captchaPending"
-                  :loading="smsForm.sending"
-                  @click="sendCode"
+                    <el-option
+                      v-for="area in areaOptions"
+                      :key="area.value"
+                      :label="area.label"
+                      :value="area.value"
+                    />
+                  </el-select>
+                  <el-input
+                    ref="smsMobileRef"
+                    v-model="smsForm.mobile"
+                    class="login-mobile"
+                    placeholder="手机号"
+                    :maxlength="smsForm.area === '86' ? 11 : 15"
+                    :disabled="smsForm.loggingIn"
+                  />
+                </div>
+                <div
+                  v-if="smsForm.captcha"
+                  class="login-captcha"
                 >
-                  {{ smsForm.countdown > 0 ? `${smsForm.countdown}s` : (smsForm.captcha ? '重新发送' : '发送验证码') }}
+                  <div class="captcha-question">
+                    <el-icon><WarningFilled /></el-icon>
+                    {{ smsForm.captcha.question }}
+                  </div>
+                  <el-radio-group
+                    v-model="smsForm.captcha.answer"
+                    class="captcha-options"
+                  >
+                    <el-radio
+                      v-for="option in smsForm.captcha.options"
+                      :key="option"
+                      :value="option"
+                    >
+                      {{ option }}
+                    </el-radio>
+                  </el-radio-group>
+                </div>
+                <div class="login-code-row">
+                  <el-input
+                    v-model="smsForm.code"
+                    placeholder="验证码"
+                    maxlength="8"
+                    :disabled="smsForm.loggingIn"
+                    @keyup.enter="smsLoginable && submitSmsLogin()"
+                  />
+                  <el-button
+                    class="login-code-btn"
+                    :disabled="!smsSendable || smsForm.countdown > 0 || captchaPending"
+                    :loading="smsForm.sending"
+                    @click="sendCode"
+                  >
+                    {{ smsForm.countdown > 0 ? `${smsForm.countdown}s` : (smsForm.captcha ? '重新发送' : '发送验证码') }}
+                  </el-button>
+                </div>
+                <el-button
+                  type="primary"
+                  class="login-submit"
+                  :disabled="!smsLoginable"
+                  :loading="smsForm.loggingIn"
+                  @click="submitSmsLogin"
+                >
+                  登录
                 </el-button>
               </div>
-              <el-button
-                type="primary"
-                class="login-submit"
-                :disabled="!smsLoginable"
-                :loading="smsForm.loggingIn"
-                @click="submitSmsLogin"
-              >
-                登录
-              </el-button>
-            </div>
-          </el-tab-pane>
-          <el-tab-pane
-            v-if="passwordTabVisible"
-            label="密码登录"
-            name="password"
-          >
-            <div class="login-form">
-              <el-input
-                v-model="passwordForm.mobile"
-                placeholder="手机号（大陆 11 位）"
-                maxlength="11"
-                autocomplete="username"
-                :disabled="passwordForm.loggingIn"
-                @keyup.enter="passwordLoginable && submitPasswordLogin()"
-              />
-              <el-input
-                v-model="passwordForm.password"
-                type="password"
-                show-password
-                placeholder="登录密码"
-                autocomplete="current-password"
-                :disabled="passwordForm.loggingIn"
-                @keyup.enter="passwordLoginable && submitPasswordLogin()"
-              />
-              <el-button
-                type="primary"
-                class="login-submit"
-                :disabled="!passwordLoginable"
-                :loading="passwordForm.loggingIn"
-                @click="submitPasswordLogin"
-              >
-                登录
-              </el-button>
-              <p class="login-password-tip">
-                密码按官方客户端同款 AES 加密后提交，不会保存在本机。
-              </p>
-            </div>
-          </el-tab-pane>
-          <el-tab-pane
-            label="丝瓜账号"
-            name="sigua"
-          >
-            <div class="login-form login-sigua">
-              <div class="login-sigua-copy">
-                <p class="login-sigua-title">
-                  使用 SNH48 丝瓜账号登录
-                </p>
-                <p class="login-sigua-desc">
-                  点击下方按钮打开官方授权页，登录成功后会自动返回。账号密码只在官方页面中输入，本应用不会保存。
+            </el-tab-pane>
+            <el-tab-pane
+              v-if="passwordTabVisible"
+              label="密码登录"
+              name="password"
+            >
+              <div class="login-form">
+                <el-input
+                  v-model="passwordForm.mobile"
+                  placeholder="手机号（大陆 11 位）"
+                  maxlength="11"
+                  autocomplete="username"
+                  :disabled="passwordForm.loggingIn"
+                  @keyup.enter="passwordLoginable && submitPasswordLogin()"
+                />
+                <el-input
+                  v-model="passwordForm.password"
+                  type="password"
+                  show-password
+                  placeholder="登录密码"
+                  autocomplete="current-password"
+                  :disabled="passwordForm.loggingIn"
+                  @keyup.enter="passwordLoginable && submitPasswordLogin()"
+                />
+                <el-button
+                  type="primary"
+                  class="login-submit"
+                  :disabled="!passwordLoginable"
+                  :loading="passwordForm.loggingIn"
+                  @click="submitPasswordLogin"
+                >
+                  登录
+                </el-button>
+                <p class="login-password-tip">
+                  密码按官方客户端同款 AES 加密后提交，不会保存在本机。
                 </p>
               </div>
-              <el-button
-                type="primary"
-                class="login-submit"
-                :loading="siguaForm.loggingIn"
-                @click="submitSiguaLogin"
-              >
-                打开丝瓜登录
-              </el-button>
-              <p class="login-password-tip">
-                授权 code 一次性使用，仅用于换取口袋 token。
-              </p>
-            </div>
-          </el-tab-pane>
-          <el-tab-pane
-            label="Token 粘贴"
-            name="token"
-          >
-            <div class="login-form">
-              <el-input
-                v-model="tokenForm.token"
-                type="textarea"
-                :rows="6"
-                placeholder="粘贴口袋48 token（抓包或从其他工具获取）"
-                class="login-token-input"
-              />
-              <el-input
-                v-model="tokenForm.mobile"
-                placeholder="手机号（选填，用于下次登录预填）"
-                maxlength="15"
-              />
-              <el-button
-                type="primary"
-                class="login-submit"
-                :disabled="!tokenLoginable"
-                :loading="tokenForm.loggingIn"
-                @click="submitTokenLogin"
-              >
-                登录
-              </el-button>
-            </div>
-          </el-tab-pane>
-        </el-tabs>
-        <div class="login-hint">
-          <el-icon class="login-hint-icon">
-            <Lock />
-          </el-icon>
-          <p>
-            凭证仅保存在本机（safeStorage 加密），不会上传。凭证由服务端掌控有效性，失效需重新登录。
-          </p>
-        </div>
+            </el-tab-pane>
+            <el-tab-pane
+              label="丝瓜账号"
+              name="sigua"
+            >
+              <div class="login-form login-sigua">
+                <div class="login-sigua-copy">
+                  <p class="login-sigua-title">
+                    使用 SNH48 丝瓜账号登录
+                  </p>
+                  <p class="login-sigua-desc">
+                    点击下方按钮打开官方授权页，登录成功后会自动返回。账号密码只在官方页面中输入，本应用不会保存。
+                  </p>
+                </div>
+                <el-button
+                  type="primary"
+                  class="login-submit"
+                  :loading="siguaForm.loggingIn"
+                  @click="submitSiguaLogin"
+                >
+                  打开丝瓜登录
+                </el-button>
+                <p class="login-password-tip">
+                  授权 code 一次性使用，仅用于换取口袋 token。
+                </p>
+              </div>
+            </el-tab-pane>
+            <el-tab-pane
+              label="Token 粘贴"
+              name="token"
+            >
+              <div class="login-form">
+                <el-input
+                  v-model="tokenForm.token"
+                  type="textarea"
+                  :rows="6"
+                  placeholder="粘贴口袋48 token（抓包或从其他工具获取）"
+                  class="login-token-input"
+                />
+                <el-input
+                  v-model="tokenForm.mobile"
+                  placeholder="手机号（选填，用于下次登录预填）"
+                  maxlength="15"
+                />
+                <el-button
+                  type="primary"
+                  class="login-submit"
+                  :disabled="!tokenLoginable"
+                  :loading="tokenForm.loggingIn"
+                  @click="submitTokenLogin"
+                >
+                  登录
+                </el-button>
+              </div>
+            </el-tab-pane>
+          </el-tabs>
+          <div class="login-hint">
+            <el-icon class="login-hint-icon">
+              <Lock />
+            </el-icon>
+            <p>
+              凭证仅保存在本机（safeStorage 加密），不会上传。凭证由服务端掌控有效性，失效需重新登录。
+            </p>
+          </div>
         </div>
       </div>
 
@@ -832,7 +830,6 @@ onBeforeUnmount(resetPasswordTabClicks)
       </button>
     </div>
   </el-dialog>
-
 </template>
 
 <style scoped lang="scss">
@@ -845,9 +842,6 @@ onBeforeUnmount(resetPasswordTabClicks)
   user-select: none;
 }
 /* 头部：品牌色图标磁贴 + 主副标题，替代默认的单行标题 */
-
-
-
 
 /* 登录方式 Tab：等宽平分弹窗宽度，视觉重心稳定 */
 .login-tabs {

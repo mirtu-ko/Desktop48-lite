@@ -141,8 +141,9 @@ export function usePocketAccount(onLoginSuccess?: () => void) {
       active ? `确定退出账号「${name}」？退出后会从已保存列表移除，需要重新登录。` : `确定移除账号「${name}」？移除后需要重新登录。`,
       active ? '退出账号' : '移除账号',
       { confirmButtonText: active ? '退出' : '移除' },
-    ))
+    )) {
       return
+    }
     removingAccountId.value = accountId
     try {
       await removePocketAccount(accountId)

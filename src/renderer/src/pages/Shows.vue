@@ -246,7 +246,6 @@ const showSkeleton = computed(() =>
           :image-size="120"
           description="暂无演出信息，换个团体看看吧"
         />
-
       </div>
       <div v-if="noMore && historyNoMore" class="list-end">
         没有更多公演了

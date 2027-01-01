@@ -56,7 +56,7 @@ describe('任务事件参数展开', () => {
     installMainAPI()
   })
 
-  it('End / Progress / Error 把数组 payload 展开成多个实参', () => {
+  it('end / Progress / Error 把数组 payload 展开成多个实参', () => {
     for (const event of [
       'recordTaskEnd',
       'recordTaskProgress',
@@ -71,7 +71,7 @@ describe('任务事件参数展开', () => {
     }
   })
 
-  it('Started 保持单个快照参数（跨窗镜像据此并入本地列表）', () => {
+  it('started 保持单个快照参数（跨窗镜像据此并入本地列表）', () => {
     const channel = subscribe('recordTaskStarted')
     const snapshot = { liveId: 'live-1', status: 'running' }
     channel.push(snapshot)

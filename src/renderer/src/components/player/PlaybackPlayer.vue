@@ -16,9 +16,9 @@ import { useVideoRotation } from '@renderer/composables/use-video-rotation'
 import { loadLiveDetail } from '@renderer/services/live-detail'
 import { danmakuPlacement, ensureDanmakuPlacement, setDanmakuPlacement } from '@renderer/stores/danmaku-placement'
 import { debugLog } from '@renderer/utils/debug'
-import { readStoredRaw, writeStoredRaw } from '@renderer/utils/storage'
 import { resolveCarouselImages } from '@renderer/utils/live-stream'
 import { flushPlayDuration, markPlayDurationStarted } from '@renderer/utils/play-duration'
+import { readStoredRaw, writeStoredRaw } from '@renderer/utils/storage'
 import Tools from '@renderer/utils/tools'
 import { trackEvent } from '@renderer/utils/umami'
 import { useEventListener } from '@vueuse/core'
@@ -42,7 +42,6 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['avatar', 'aspect', 'playing', 'source'])
-
 
 const playStreamPath = ref('')
 // 复制入口需要回放原始 VOD 地址（m3u8 / mp4），详情解析后上报

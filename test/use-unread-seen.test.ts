@@ -1,7 +1,7 @@
 import type { PocketRoomViewMode } from '@renderer/composables/use-pocket-rooms'
+import { useUnreadSeenGuard } from '@renderer/composables/use-unread-seen'
 import { describe, expect, it, vi } from 'vitest'
 import { computed, nextTick, ref } from 'vue'
-import { useUnreadSeenGuard } from '@renderer/composables/use-unread-seen'
 
 /**
  * 贴底自愈的连线：镜像里当前房间当前频道冒出未读 → 再标一次已读。

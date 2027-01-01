@@ -35,7 +35,7 @@ describe('直播列表会话级成员信息缓存', () => {
     let resolveOld!: (value: MemberInfo | null) => void
     const loader = vi.fn()
       .mockResolvedValueOnce(member(10001, '旧'))
-      .mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve }))
       .mockResolvedValue(member(10001, '新'))
     const cache = createLiveMemberInfoCache(loader)
     expect((await cache.get(10001))?.nickname).toBe('旧')

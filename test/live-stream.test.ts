@@ -1,4 +1,3 @@
-import { describe, expect, it } from 'vitest'
 import {
   BilibiliStreamError,
   buildPlaybackUrl,
@@ -16,8 +15,9 @@ import {
   readPlaybackProgress,
   resolveRecordSourceUrl,
 } from '@renderer/utils/live-stream'
-import { formatMediaTime } from '@renderer/utils/time-format'
 import { isRoomClosed } from '@renderer/utils/room-status'
+import { formatMediaTime } from '@renderer/utils/time-format'
+import { describe, expect, it } from 'vitest'
 
 /**
  * 直播 / 回放链路的纯函数回归。

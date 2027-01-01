@@ -118,6 +118,7 @@ describe('useRoomViewportScroll', () => {
       constructor(cb: ResizeObserverCallback) {
         resizeCallbacks.push(cb)
       }
+
       observe(): void {}
       unobserve(): void {}
       disconnect(): void {}

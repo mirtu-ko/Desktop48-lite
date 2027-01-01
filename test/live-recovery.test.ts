@@ -53,8 +53,12 @@ function setup(options: {
   const activeStreamSource = ref<'pocket' | 'bilibili'>(options.source === 'bilibili' ? 'bilibili' : 'pocket')
   const fetchLiveDetail = vi.fn(async () => detailOf())
   const resolveStream = vi.fn(async () => {})
-  const onEnded = vi.fn(() => { liveEnded.value = true })
-  const onUnavailable = vi.fn(() => { isDisposed.value = true })
+  const onEnded = vi.fn(() => {
+    liveEnded.value = true
+  })
+  const onUnavailable = vi.fn(() => {
+    isDisposed.value = true
+  })
   const stopBilibiliProbeSession = vi.fn()
   const probeBilibiliRoom = options.probeBilibiliRoom ?? vi.fn(async () => ({ ok: true as const, session: { liveId: 'probe-1' } }))
   const acquireSleepBlocker = vi.fn()
@@ -189,7 +193,9 @@ describe('useLiveRecovery 起播看门狗与风控恢复', () => {
   it('详情请求未完成时旧看门狗已停止；手动重试重新申请防休眠且耗尽预算归零', async () => {
     const state = setup()
     let finishDetail!: (detail: LiveDetailView) => void
-    state.fetchLiveDetail.mockImplementationOnce(() => new Promise((resolve) => { finishDetail = resolve }))
+    state.fetchLiveDetail.mockImplementationOnce(() => new Promise((resolve) => {
+      finishDetail = resolve
+    }))
     state.armStallWatchdog()
     const recovering = state.recoverStream()
     await vi.advanceTimersByTimeAsync(15_000)
@@ -256,7 +262,7 @@ describe('useLiveRecovery lite HLS 兜底与恢复终态', () => {
     expect(state.mediaLoading.value).toBe(true)
   })
 
-  it('FLV 环境不支持时兜底 HLS；HLS 也不支持才提示错误；新地址复位兜底与首帧标记', () => {
+  it('fLV 环境不支持时兜底 HLS；HLS 也不支持才提示错误；新地址复位兜底与首帧标记', () => {
     const state = setup({
       hlsUrl: 'https://cdn.example/live.m3u8',
       setupPlayer: (_path, format) => format === 'hls',
@@ -295,7 +301,7 @@ describe('useLiveRecovery lite HLS 兜底与恢复终态', () => {
     expect(changed.player.setupPlayer).toHaveBeenCalledWith('/next', 'flv')
   })
 
-  it('B 站重试耗尽：not_live 判定下播；仍在开播回收探测会话并进失败卡；not_found 关窗', async () => {
+  it('b 站重试耗尽：not_live 判定下播；仍在开播回收探测会话并进失败卡；not_found 关窗', async () => {
     const notLive = setup({
       source: 'bilibili',
       bilibiliRoomId: 63727,
@@ -303,7 +309,8 @@ describe('useLiveRecovery lite HLS 兜底与恢复终态', () => {
     })
     notLive.retry.retryCount.value = 3
     notLive.retry.schedule()
-    await Promise.resolve(); await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
     expect(notLive.probeBilibiliRoom).toHaveBeenCalledWith(63727, 'live-1', undefined)
     expect(notLive.onEnded).toHaveBeenCalledWith('list')
 
@@ -314,7 +321,8 @@ describe('useLiveRecovery lite HLS 兜底与恢复终态', () => {
     })
     stillLive.retry.retryCount.value = 3
     stillLive.retry.schedule()
-    await Promise.resolve(); await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
     expect(stillLive.stopBilibiliProbeSession).toHaveBeenCalledWith('probe-1')
     expect(stillLive.loadFailureKind.value).toBe('stream')
 
@@ -325,7 +333,8 @@ describe('useLiveRecovery lite HLS 兜底与恢复终态', () => {
     })
     removed.retry.retryCount.value = 3
     removed.retry.schedule()
-    await Promise.resolve(); await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
     expect(removed.session.stopStreamNow).toHaveBeenCalled()
     expect(removed.onUnavailable).toHaveBeenCalled()
   })

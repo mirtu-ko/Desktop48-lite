@@ -1,5 +1,11 @@
 <script lang="ts">
 import type { PocketRoom } from '@renderer/composables/use-pocket-rooms'
+</script>
+
+<script setup lang="ts">
+import { BellFilled, Close } from '@element-plus/icons-vue'
+import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
+import Tools from '@renderer/utils/tools'
 
 export interface RoomListEntry extends PocketRoom {
   pinned: boolean
@@ -12,12 +18,6 @@ export interface RoomListEntry extends PocketRoom {
   /** 房间已关闭 */
   closed: boolean
 }
-</script>
-
-<script setup lang="ts">
-import { BellFilled, Close } from '@element-plus/icons-vue'
-import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
-import Tools from '@renderer/utils/tools'
 
 /**
  * 左列条目：房间本体 + 页面已派生好的展示字段。

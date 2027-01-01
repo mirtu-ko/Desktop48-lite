@@ -72,11 +72,11 @@ function importClosure(entry: string): string[] {
 
 /** `<el-carousel-item` → `ElCarouselItem` */
 function toComponentName(tag: string): string {
-  return 'El' + tag
+  return `El${tag
     .replace(/^el-/, '')
     .split('-')
     .map(part => part.charAt(0).toUpperCase() + part.slice(1))
-    .join('')
+    .join('')}`
 }
 
 function templateComponentsOf(files: string[]): Set<string> {

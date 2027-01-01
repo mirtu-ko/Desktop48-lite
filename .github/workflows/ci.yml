@@ -68,8 +68,9 @@ jobs:
 
       - run: npm ci
 
-      - name: 前端单测 + 类型 + 构建
+      - name: 前端 lint + 单测 + 类型 + 构建
         run: |
+          npm run lint
           npm run test
           npm run typecheck
           npm run build:web

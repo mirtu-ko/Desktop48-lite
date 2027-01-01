@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import type { PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
+import { isSmallImage, SMALL_IMAGE_MIN_SIDE } from '@common/image-download'
 import { Download, Filter, Loading } from '@element-plus/icons-vue'
 import ImageViewerToolbar from '@renderer/components/ui/ImageViewerToolbar.vue'
 import { debugLog } from '@renderer/utils/debug'
-import { isSmallImage, SMALL_IMAGE_MIN_SIDE } from '@common/image-download'
 import { countBucket, trackEvent } from '@renderer/utils/umami'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, h, onMounted, onUnmounted, reactive, ref } from 'vue'
@@ -42,8 +42,9 @@ const photos = computed(() => {
       || cached.width !== message.imageWidth
       || cached.height !== message.imageHeight
       || cached.msgTime !== message.msgTime
-      || cached.nickname !== message.nick))
+      || cached.nickname !== message.nick)) {
       same = false
+    }
     count += 1
   }
   if (same && count === photosCache.length)

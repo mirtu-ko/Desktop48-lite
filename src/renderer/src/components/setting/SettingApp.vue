@@ -23,7 +23,9 @@ function openReleasesPage() {
 }
 
 onMounted(() => {
-  void window.mainAPI.getAppVersion().then((v) => { appVersion.value = v })
+  void window.mainAPI.getAppVersion().then((v) => {
+    appVersion.value = v
+  })
 })
 
 // ===== 网络诊断 =====
@@ -95,8 +97,6 @@ async function handleCopyDiagnose() {
   await navigator.clipboard.writeText(text)
   ElMessage({ message: '诊断结果已复制，可粘贴发给开发者', type: 'success' })
 }
-
-
 </script>
 
 <template>

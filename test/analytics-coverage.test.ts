@@ -39,30 +39,30 @@ describe('danmaku:room 一场只报一条', () => {
   it('没等到裁决就结束报 abort，且只有已开始匹配才报', () => {
     const stop = BILIBILI_ROOM.match(/function stop\(\)[\s\S]*?\n {2}\}/)?.[0] ?? ''
     expect(stop).toContain('if (started)')
-    expect(stop).toContain("report('abort', attempt)")
+    expect(stop).toContain('report(\'abort\', attempt)')
   })
 
   it('耗尽时按末次是否抛异常分报 error / none，且不带 attempt（恒等于上限）', () => {
-    expect(BILIBILI_ROOM).toContain("report(lastAttemptErrored ? 'error' : 'none')")
+    expect(BILIBILI_ROOM).toContain('report(lastAttemptErrored ? \'error\' : \'none\')')
     expect(BILIBILI_ROOM).toContain('lastAttemptErrored = true')
   })
 
   it('命中时报 attempt 与 result，便于看「第几次才匹配上」', () => {
-    expect(BILIBILI_ROOM).toContain("report('ok', attempt)")
-    expect(BILIBILI_ROOM).toContain("trackEvent('danmaku:room', attemptNo === undefined ? { result } : { result, attempt: attemptNo })")
+    expect(BILIBILI_ROOM).toContain('report(\'ok\', attempt)')
+    expect(BILIBILI_ROOM).toContain('trackEvent(\'danmaku:room\', attemptNo === undefined ? { result } : { result, attempt: attemptNo })')
   })
 })
 
 describe('翻牌付费链路四段都有上报', () => {
   it('打开、被风控拦、拉价格失败、提交都有点', () => {
-    expect(FANPAI_COMPOSER).toContain("trackEvent('fanpai:compose_open'")
-    expect(FANPAI_COMPOSER).toContain("trackEvent('fanpai:blocked'")
-    expect(FANPAI_COMPOSER).toContain("trackEvent('fanpai:costs_fail'")
+    expect(FANPAI_COMPOSER).toContain('trackEvent(\'fanpai:compose_open\'')
+    expect(FANPAI_COMPOSER).toContain('trackEvent(\'fanpai:blocked\'')
+    expect(FANPAI_COMPOSER).toContain('trackEvent(\'fanpai:costs_fail\'')
     expect(FANPAI_COMPOSER.match(/trackEvent\('fanpai:submit'/g) ?? []).toHaveLength(2)
   })
 
   it('blocked 带 reason，否则不知道卡在哪道闸', () => {
-    expect(FANPAI_COMPOSER).toContain("reason: permission.reason || 'unknown'")
+    expect(FANPAI_COMPOSER).toContain('reason: permission.reason || \'unknown\'')
   })
 
   it('submit 不带提问内容与鸡腿数额（付费内容 + 高基数）', () => {
@@ -76,8 +76,8 @@ describe('翻牌付费链路四段都有上报', () => {
 
   it('成功上报夹在「记住偏好」与「提示成功」之间：顺序换了就看不出偏好是否生效', () => {
     const saved = FANPAI_COMPOSER.indexOf('saveFanpaiPreference({ answerType')
-    const report = FANPAI_COMPOSER.indexOf("trackEvent('fanpai:submit', { starName: props.memberName, result: 'ok'")
-    const toast = FANPAI_COMPOSER.indexOf("ElMessage.success('提问成功')")
+    const report = FANPAI_COMPOSER.indexOf('trackEvent(\'fanpai:submit\', { starName: props.memberName, result: \'ok\'')
+    const toast = FANPAI_COMPOSER.indexOf('ElMessage.success(\'提问成功\')')
     expect(saved).toBeGreaterThan(-1)
     expect(report).toBeGreaterThan(saved)
     expect(toast).toBeGreaterThan(report)

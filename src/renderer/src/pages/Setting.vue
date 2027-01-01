@@ -224,7 +224,6 @@ function scrollToGroup(id: string) {
   if (target)
     scrollToElement(target, id)
 }
-
 </script>
 
 <template>

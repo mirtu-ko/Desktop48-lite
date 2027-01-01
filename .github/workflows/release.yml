@@ -31,18 +31,18 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - platform: 'macos-latest' # Apple Silicon（M1 及以上）
-            target: 'aarch64-apple-darwin'
-            label: 'macos-arm64'
-          - platform: 'macos-latest' # Intel
-            target: 'x86_64-apple-darwin'
-            label: 'macos-x64'
-          - platform: 'ubuntu-22.04'
+          - platform: macos-latest # Apple Silicon（M1 及以上）
+            target: aarch64-apple-darwin
+            label: macos-arm64
+          - platform: macos-latest # Intel
+            target: x86_64-apple-darwin
+            label: macos-x64
+          - platform: ubuntu-22.04
             target: ''
-            label: 'linux-x64'
-          - platform: 'windows-latest'
+            label: linux-x64
+          - platform: windows-latest
             target: ''
-            label: 'windows-x64'
+            label: windows-x64
     env:
       CARGO_TERM_COLOR: always
     steps:

@@ -105,7 +105,7 @@ describe('跨窗口任务镜像', () => {
     expect(tasks.recordTasks.value[0].filePath).toBe('D:/videos/a.flv')
   })
 
-  it('Progress 广播刷新镜像的已录制时长', async () => {
+  it('progress 广播刷新镜像的已录制时长', async () => {
     const store = await loadStore()
     broadcast('recordTaskStarted', snapshot())
     broadcast('recordTaskProgress', [LIVE_ID, '00:01:23.45'])
@@ -115,7 +115,7 @@ describe('跨窗口任务镜像', () => {
     expect(store.useTasksStore().recordTasks.value[0].elapsed).toBeUndefined()
   })
 
-  it('Error 事件带 cancelled=true：是「已取消」而不是「失败」', async () => {
+  it('error 事件带 cancelled=true：是「已取消」而不是「失败」', async () => {
     const store = await loadStore()
     broadcast('recordTaskStarted', snapshot())
 
@@ -128,7 +128,7 @@ describe('跨窗口任务镜像', () => {
     expect(task.error).toBeUndefined()
   })
 
-  it('Error 事件带 cancelled=false：记为失败并保留原因', async () => {
+  it('error 事件带 cancelled=false：记为失败并保留原因', async () => {
     const store = await loadStore()
     broadcast('recordTaskStarted', snapshot())
 

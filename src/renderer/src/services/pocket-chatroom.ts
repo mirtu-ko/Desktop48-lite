@@ -1,3 +1,4 @@
+import type { PocketChatMessage } from '@renderer/utils/pocket-chat-message'
 /**
  * 口袋48直播聊天室会话（渲染侧接线）。
  *
@@ -14,7 +15,6 @@
  * 失败一律静默降级：连接不上只回调 status，不影响直播播放（与 B 站弹幕同一策略）。
  */
 import { pocketAccountKey, pocketAuthState } from '@renderer/stores/pocket-auth'
-import type { PocketChatMessage } from '@renderer/utils/pocket-chat-message'
 import { debugLog } from '@renderer/utils/debug'
 import { normalizePocketChatMessage } from '@renderer/utils/pocket-chat-message'
 import { watch } from 'vue'

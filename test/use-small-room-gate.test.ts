@@ -1,12 +1,12 @@
 import type { PocketRoomChannel, PocketRoomChannelState, PocketRoomGate, PocketRoomQuestion } from '../src/preload/ipc-contract'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { effectScope, nextTick, ref } from 'vue'
+import { effectScope, ref } from 'vue'
+
+import { useSmallRoomGate } from '../src/renderer/src/composables/rooms/use-small-room-gate'
+import { pocketAuthState } from '../src/renderer/src/stores/pocket-auth'
+import { clearSmallRoomUnlocks, isSmallRoomUnlocked } from '../src/renderer/src/utils/small-room-unlock'
 
 vi.mock('@renderer/utils/debug', () => ({ debugLog: vi.fn() }))
-
-import { pocketAuthState } from '../src/renderer/src/stores/pocket-auth'
-import { useSmallRoomGate } from '../src/renderer/src/composables/rooms/use-small-room-gate'
-import { clearSmallRoomUnlocks, isSmallRoomUnlocked } from '../src/renderer/src/utils/small-room-unlock'
 
 const USER = 10001
 const CHANNEL_ID = 'ch-10001-small'
@@ -154,8 +154,8 @@ describe('useSmallRoomGate 发现与原子快照', () => {
     let resolveOld!: (value: PocketRoomChannel | null) => void
     let resolveNew!: (value: PocketRoomChannel | null) => void
     s.mainAPI.pocketRefreshSmallChannel
-      .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
-      .mockImplementationOnce(() => new Promise(resolve => { resolveNew = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveNew = resolve }))
     const oldTask = s.gate.ensureSmallChannel(USER)
     await flush()
     const newTask = s.gate.ensureSmallChannel(USER, true)
@@ -237,7 +237,7 @@ describe('useSmallRoomGate 解锁 / 403 / 关闭', () => {
   it('同一频道换题重新验证；答题 force 确认成功才记录 channelId+questionId 并打开频道', async () => {
     const s = setup()
     let unlockedOnServer = false
-    s.mainAPI.pocketInspectRoomChannel.mockImplementation(async (_id, force) => {
+    s.mainAPI.pocketInspectRoomChannel.mockImplementation(async (_id, _force) => {
       if (!unlockedOnServer)
         return gatedState(questionGate, question)
       return okState()

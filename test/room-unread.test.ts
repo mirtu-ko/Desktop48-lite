@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
 import { shouldAutoMarkSeen, unreadBadgeLabel, unreadBadgeText, unreadShownCount, unreadShownText } from '@renderer/utils/room-unread'
+import { describe, expect, it } from 'vitest'
 
 /** 未读展示口径（纯函数）：数字文案、分割线/胶囊共用条数、贴底自愈判定 */
 

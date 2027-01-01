@@ -192,7 +192,11 @@ describe('直播弹幕 / 成员房间禁言判定', () => {
     expect(await second).toBe(false)
 
     let resolveOld!: (value: PocketRoomChannelState) => void
-    const switchState = setup({ inspectChannel: () => new Promise((resolve) => { resolveOld = resolve }) })
+    const switchState = setup({
+      inspectChannel: () => new Promise((resolve) => {
+        resolveOld = resolve
+      }),
+    })
     await flushMicrotasks()
     const task = switchState.detectMemberRoomMute()
     await flushMicrotasks()
@@ -338,7 +342,7 @@ describe('useLiveDanmakuCompose 发送与 DISABLE_SPEAK', () => {
     expect(ElMessage.warning).toHaveBeenCalledWith('你已被禁言，暂时不能发送弹幕')
   })
 
-  it('DISABLE_SPEAK 后，在途旧检测回包不得把 roomMuted 写回 false', async () => {
+  it('dISABLE_SPEAK 后，在途旧检测回包不得把 roomMuted 写回 false', async () => {
     const pending: Array<(value: PocketRoomChannelState) => void> = []
     const state = setup({ inspectChannel: () => new Promise(resolve => pending.push(resolve)) })
     await flushMicrotasks()

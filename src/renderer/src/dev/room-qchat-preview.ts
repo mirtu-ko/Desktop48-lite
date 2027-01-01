@@ -1,8 +1,8 @@
 import type { PocketRoomQChatMessage } from '@preload/ipc-contract'
 import type { PocketRoomMessageView } from '@renderer/utils/pocket-room-message'
+import type { ComputedRef } from 'vue'
 import { isDevSmallRoomQChatPreviewEnabled } from '@renderer/utils/dev-flags'
 import { normalizePocketRoomQChatMessage } from '@renderer/utils/pocket-room-message'
-import type { ComputedRef } from 'vue'
 import { computed } from 'vue'
 
 export interface RoomQChatPreviewChannel {
@@ -72,7 +72,7 @@ export function createRoomQChatPreview<Channel extends RoomQChatPreviewChannel>(
     params: RoomQChatHistoryFetchParams,
   ): Promise<RoomQChatHistoryPageViews> {
     if (typeof window.mainAPI?.devPocketRoomQChatHistory !== 'function')
-      throw new Error('开发调试桥不可用，无法使用 QChat 历史直读')
+      throw new TypeError('开发调试桥不可用，无法使用 QChat 历史直读')
     const ownerId = String(options.getSelectedUserId() ?? '')
     const memberOnly = params.scope === 'member'
     const keepMessage = (view: PocketRoomMessageView) =>

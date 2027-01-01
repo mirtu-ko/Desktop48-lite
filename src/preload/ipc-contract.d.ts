@@ -183,9 +183,9 @@ export type FloatPlayerKind = 'live' | 'playback' | 'video'
  * 播放窗渲染进程再经 floatPlayerGetPayload 回取。必须可结构化克隆。
  */
 /** 开独立播放窗结果：limit 表示已达同时打开上限 */
-export type FloatWindowOpenResult =
-  | { ok: true, focused?: boolean }
-  | { ok: false, reason: 'limit', limit: number }
+export type FloatWindowOpenResult
+  = | { ok: true, focused?: boolean }
+    | { ok: false, reason: 'limit', limit: number }
 
 export interface FloatPlayerPayload {
   liveId: string
@@ -206,8 +206,10 @@ export interface FloatPlayerPayload {
   cover?: string
   /** kind=video 时的可播放 MP4 地址（渲染端已把详情接口的相对 filePath 补成完整 URL） */
   videoUrl?: string
-  /** 该公演在 B 站直播间的匹配线索。只带线索不带房间号：房间该不该接，由播放窗按
-   * 实时标题 + 开播态裁决（见 utils/bilibili-room.ts），个人直播缺省 */
+  /**
+   * 该公演在 B 站直播间的匹配线索。只带线索不带房间号：房间该不该接，由播放窗按
+   * 实时标题 + 开播态裁决（见 utils/bilibili-room.ts），个人直播缺省
+   */
   bilibiliHint?: import('../common/bilibili-rooms').BilibiliRoomHint
   /** source=bilibili 时对应的 B 站房间号（弹幕与播放共用，跳过标题匹配） */
   bilibiliRoomId?: number

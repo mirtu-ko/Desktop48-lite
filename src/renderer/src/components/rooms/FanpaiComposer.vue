@@ -177,7 +177,8 @@ watch(() => props.modelValue, (open) => {
     return
   }
   // 与 fanpai:submit 对比可看出「进来了没提交」卡在哪一步；没有成员就没有翻牌对象，不计入
-  if (props.memberId) trackEvent('fanpai:compose_open', { starName: props.memberName })
+  if (props.memberId)
+    trackEvent('fanpai:compose_open', { starName: props.memberName })
   void prepare()
 })
 

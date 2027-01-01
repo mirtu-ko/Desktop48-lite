@@ -47,12 +47,12 @@ describe('浮窗标题栏曲线', () => {
 })
 
 describe('浮窗尺寸轴跨端同源', () => {
-  it('TS 与 Rust 的栏高常量和宽度终点一致', () => {
+  it('tS 与 Rust 的栏高常量和宽度终点一致', () => {
     expect(FLOAT_WINDOW_RS).toContain('const FLOAT_BAR_HEIGHT: f64 = 34.0;')
     expect(FLOAT_WINDOW_RS).toContain('const FLOAT_BAR_WIDTH_END: f64 = 1200.0;')
   })
 
-  it('SCSS 使用 320 → 1200 的共享步长和 1.3 的统一续长', () => {
+  it('sCSS 使用 320 → 1200 的共享步长和 1.3 的统一续长', () => {
     expect(APP_SCSS).toContain('--fp-step: calc((100vw - 320px) / 880);')
     expect(FLUID_SCSS).toContain('$growth: 1.3;')
   })

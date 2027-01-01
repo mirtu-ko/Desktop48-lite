@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
 import { pickClosureHints, resolveRoomClosure } from '@renderer/utils/room-closure'
+import { describe, expect, it } from 'vitest'
 
 /** 关闭态归属（纯函数）：快照线索 vs 当前频道 room/info 复核结论 vs 进房实时结论 */
 

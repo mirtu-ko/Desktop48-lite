@@ -5,17 +5,18 @@
  * - 弹幕开关只管气泡层显隐；房间 QChat 连接由 use-pocket-rooms 进房即订阅，不在此处。
  */
 import type { BilibiliRoomHint } from '@common/bilibili-rooms'
+import type { LiveRecoverySource } from '@renderer/composables/live/use-live-recovery'
 import type { LiveResultView } from '@renderer/services/live-result'
 import type { LiveAnnouncement, PocketCohostUser, PocketRankUser } from '@renderer/utils/pocket-chat-message'
 import type { PropType } from 'vue'
 import { formatBilibiliQnLabel } from '@common/bilibili-rooms'
+import { POCKET_DANMAKU_MAX_LENGTH } from '@common/live-danmaku'
 import MediaIcon from '@renderer/components/ui/MediaIcon.vue'
+import { useLiveDanmakuCompose } from '@renderer/composables/live/use-live-danmaku-compose'
+import { useLiveRecovery } from '@renderer/composables/live/use-live-recovery'
 import { useBilibiliRoom } from '@renderer/composables/use-bilibili-room'
 import { useDanmakuLayer } from '@renderer/composables/use-danmaku-layer'
 import { useLiveDanmaku } from '@renderer/composables/use-live-danmaku'
-import { useLiveDanmakuCompose } from '@renderer/composables/live/use-live-danmaku-compose'
-import { useLiveRecovery } from '@renderer/composables/live/use-live-recovery'
-import type { LiveRecoverySource } from '@renderer/composables/live/use-live-recovery'
 import { useLivePanelExpansion, useLivePanelVisibility } from '@renderer/composables/use-live-panel-visibility'
 import { useLivePlayer } from '@renderer/composables/use-live-player'
 import { useLiveSession } from '@renderer/composables/use-live-session'
@@ -39,7 +40,6 @@ import { formatMediaTime } from '@renderer/utils/time-format'
 import Tools from '@renderer/utils/tools'
 import { trackEvent } from '@renderer/utils/umami'
 import { formatViewNum } from '@renderer/utils/view-num'
-import { POCKET_DANMAKU_MAX_LENGTH } from '@common/live-danmaku'
 
 import { useDocumentVisibility, useEventListener, useIntervalFn } from '@vueuse/core'
 
@@ -358,6 +358,8 @@ const danmakuRoomMissing = computed(() =>
   && danmakuRoomId.value === undefined
   && !liveEnded.value)
 
+const danmakuExpanded = ref(false)
+
 /** 弹幕开关：只切气泡层显隐，不断开连接 */
 function toggleDanmaku() {
   danmakuEnabled.value = !danmakuEnabled.value
@@ -504,7 +506,6 @@ function getDanmakuHistory() {
   return danmakuHistory.value
 }
 
-const danmakuExpanded = ref(false)
 function setDanmakuExpanded(next: boolean) {
   if (next && !showDanmaku.value)
     return

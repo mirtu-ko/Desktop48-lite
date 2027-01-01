@@ -1,7 +1,8 @@
+import type { Plugin } from 'vite'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath, URL } from 'node:url'
 import vue from '@vitejs/plugin-vue'
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig } from 'vite'
 
 /**
  * libpag WASM 注入（仅渲染层）：打包页不能 fetch 本地 wasm 文件。
