@@ -37,7 +37,7 @@ pub fn resolve_data_dir() -> Result<ResolvedDataDir, String> {
     let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
     Ok(ResolvedDataDir {
         dir: std::env::temp_dir().join(format!(
-            "desktop48-lite-nsh-data-{}-{seq}",
+            "desktop48-native-nsh-data-{}-{seq}",
             std::process::id()
         )),
         import_legacy: false,

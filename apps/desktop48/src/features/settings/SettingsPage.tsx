@@ -1,4 +1,4 @@
-import { Clipboard, Image, Scroll, Text, View, WebView, effect, openUrl, signal, windowSize, type ScrollEvent, type ScrollRef } from "nsh";
+import { Clipboard, Image, Notifications, Scroll, Text, View, WebView, effect, fpsEnabled, openUrl, platform, setFpsEnabled, signal, windowSize, type ScrollEvent, type ScrollRef } from "nsh";
 import { AlertDialog, Dialog, Input } from "nsh/base";
 import { openPath, revealPath } from "nsh/desktop";
 import type {
@@ -6,15 +6,17 @@ import type {
   BilibiliCookieStatus,
   BilibiliCookieValidation,
   BilibiliLoginQr,
+  DevChatroomSession,
   DiagnoseItem,
   LinkedAccount,
   LinkedAccountList,
+  RoomAlertMember,
   SpeakPermission,
   VerifyResult,
 } from "desktop48-native";
 import { dockReserve } from "../../shared/lib/layout-view";
 import { registerPageRefresh, registerPageScroller, reportPageScroll, unregisterPageRefresh, unregisterPageScroller } from "../../shared/lib/page-control";
-import type { AppStore } from "../../app/store";
+import { DANMAKU_DISPLAY_OPTIONS, ROOM_MESSAGE_DISPLAY_OPTIONS, type AppStore, type DanmakuDisplayKey, type RoomMessageDisplayKey } from "../../app/store";
 import { Button } from "../../shared/ui/button";
 import { UI_ICONS } from "../../shared/ui/icons";
 import { memberTeamAccent, readableInk } from "../members/member-view";
@@ -24,7 +26,7 @@ import { showToast } from "../../shared/ui/toast";
 import { invalidateBilibiliAccess } from "../live/bilibili-access";
 import { countBucket, trackEvent } from "../../shared/lib/umami";
 
-const NAV_GROUPS = [
+const BASE_NAV_GROUPS = [
   { id: "account", label: "账号" },
   { id: "media", label: "播放与文件" },
   { id: "content", label: "内容与可见性" },
@@ -32,7 +34,154 @@ const NAV_GROUPS = [
   { id: "about", label: "关于" },
 ] as const;
 
-type GroupId = (typeof NAV_GROUPS)[number]["id"];
+type GroupId = (typeof BASE_NAV_GROUPS)[number]["id"] | "dev";
+
+const DEV_CHATROOM_PRESETS = [
+  {
+    key: "closeLive",
+    label: "CLOSELIVE · 下播",
+    raw: { type: "custom", custom: { messageType: "CLOSELIVE" } },
+  },
+  {
+    key: "announce",
+    label: "LIVE_ANNOUNCE · 公告",
+    raw: { type: "custom", custom: { messageType: "LIVE_ANNOUNCE", text: "开发测试公告" } },
+  },
+  {
+    key: "disableSpeak",
+    label: "禁言（本人）",
+    raw: { type: "custom", custom: { messageType: "DISABLE_SPEAK", opType: 1, operatorType: 1 } },
+  },
+  {
+    key: "block",
+    label: "拉黑（本人，关窗）",
+    raw: { type: "custom", custom: { messageType: "DISABLE_SPEAK", opType: 2, operatorType: 1 } },
+  },
+  {
+    key: "barrageNormal",
+    label: "BARRAGE_NORMAL · 带进场描述",
+    raw: {
+      type: "text",
+      msgType: 0,
+      attach: "开发测试弹幕",
+      text: "开发测试弹幕",
+      custom: {
+        messageType: "BARRAGE_NORMAL",
+        text: "开发测试弹幕",
+        liveIntoPromptDescribe: "来了",
+        user: { userId: "1", nickName: "开发测试用户", level: 15 },
+      },
+    },
+  },
+  {
+    key: "barrageMember",
+    label: "BARRAGE_MEMBER · 成员弹幕",
+    raw: {
+      type: "text",
+      msgType: 0,
+      attach: "成员测试弹幕",
+      text: "成员测试弹幕",
+      custom: {
+        messageType: "BARRAGE_MEMBER",
+        text: "成员测试弹幕",
+        user: { userId: "1", nickName: "开发测试用户", roleId: 3 },
+      },
+    },
+  },
+  {
+    key: "eventEntryEffectVip",
+    label: "EVENT_VIP_ENTER · 进场特效（VIP）",
+    raw: {
+      type: "custom",
+      custom: {
+        messageType: "EVENT_VIP_ENTER",
+        liveIntoPromptId: "670674533628006400",
+        liveIntoPromptIosUrl: "/backstage/2026/0819/m78x24cgt69f48bih1lqbg1.zip",
+        liveIntoPromptAndroidUrl: "https://source.48.cn/bubble/20191128/vip_20211125_01.zip",
+        liveIntoPromptDescribe: "进入了房间",
+        liveIntoPromptNameTextColor: "#ffffff",
+        liveIntoPromptDescribeTextColor: "#ffffff",
+        specialBadge: ["/backstage/2026/0810/bqe95vkspp5qr9qbncr5334.png"],
+        user: {
+          userId: "1",
+          nickName: "开发测试用户",
+          avatar: "/avatar/2026/1216/108987315xig9mydftket76by4f9c6nxn.jpg",
+          pfUrl: "/backstage/2026/1217/91plnzo6o88xenkyl66bzi0.png",
+          level: 16,
+          vip: true,
+          badge: ["/mediasource/badge/small/shz_1_s.png"],
+        },
+      },
+    },
+  },
+  {
+    key: "eventEntryEffectGold",
+    label: "EVENT_NOHEAD_ENTER · 进场特效（金色）",
+    raw: {
+      type: "custom",
+      custom: {
+        messageType: "EVENT_NOHEAD_ENTER",
+        liveIntoPromptId: "1308429631977492480",
+        liveIntoPromptIosUrl: "/backstage/2026/0923/5zx8dvk46953q90p6nb97ca.zip",
+        liveIntoPromptAndroidUrl: "/backstage/2026/0923/p1yoenvi24cbuz3eq2nbi3y.zip",
+        liveIntoPromptDescribe: "来了",
+        liveIntoPromptNameTextColor: "#FFE3AC",
+        liveIntoPromptDescribeTextColor: "#FFE3AC",
+        specialBadge: ["/backstage/2026/0810/bqe95vkspp5qr9qbncr5334.png"],
+        user: {
+          userId: "1",
+          nickName: "开发测试用户",
+          avatar: "/avatar/2026/1216/108987315xig9mydftket76by4f9c6nxn.jpg",
+          pfUrl: "/backstage/2026/1217/91plnzo6o88xenkyl66bzi0.png",
+          level: 20,
+          vip: true,
+          badge: ["/mediasource/badge/small/shz_1_s.png"],
+        },
+      },
+    },
+  },
+  {
+    key: "giftFullscreen",
+    label: "PRESENT_FULLSCREEN_TWO · 全屏礼物特效",
+    raw: {
+      type: "custom",
+      custom: {
+        messageType: "PRESENT_FULLSCREEN_TWO",
+        giftInfo: {
+          giftId: 1161700584686686200,
+          giftName: "心锁",
+          picPath: "/backstage/2025/0811/s40wvtlo0e434qjx0dr7dar.png",
+          giftNum: 1,
+          special: true,
+          click: false,
+          resourceType: 3,
+          playTime: 5,
+          money: 480,
+          zipPath: "/backstage/2025/0811/27ykzx93spf65vvmwf30iqe.zip",
+          zipMd5: "8fa3043911eaedcae0b36154f5eaa7d9",
+        },
+        specialBadge: ["/backstage/2026/0810/plpuit9w411wqqe727x04gb.png"],
+        user: {
+          userId: "1",
+          nickName: "开发测试用户",
+          level: 15,
+          vip: true,
+          badge: ["/mediasource/badge/small/shz_1_s.png"],
+        },
+      },
+    },
+  },
+  {
+    key: "restream",
+    label: "INFORM_PULL_STREAM · 换流",
+    raw: { type: "custom", custom: { messageType: "INFORM_PULL_STREAM" } },
+  },
+  {
+    key: "custom",
+    label: "自定义 JSON",
+    raw: null,
+  },
+] as const;
 
 const CARD_STYLE = {
   paddingLeft: 20,
@@ -60,7 +209,6 @@ const DANGER_BG = "#fff1f2";
 const DANGER_LINE = "#fecdd3";
 const OK = "#15803d";
 const OK_BG = "#eef7e8";
-const OK_LINE = "#cfe3c0";
 const WARN = "#b45309";
 const WARN_BG = "#fff8e6";
 const WARN_LINE = "#fde7b0";
@@ -255,9 +403,47 @@ function RadioPill(props: { testID?: string; accessibilityLabel?: string; label:
   );
 }
 
-function Spinner(props: { size?: number }) {
+  function Spinner(props: { size?: number }) {
   const size = props.size ?? 26;
   return <View class={SPIN_LOOP} style={{ width: size, height: size, borderRadius: 999, borderWidth: 3, borderColor: "#e7e2f5", borderTopColor: BRAND }} />;
+}
+
+function ToggleSwitch(props: {
+  testID?: string;
+  accessibilityLabel?: string;
+  checked: boolean;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Button
+      testID={props.testID}
+      accessibilityLabel={props.accessibilityLabel}
+      disabled={props.disabled}
+      onPress={props.onPress}
+      class={`flex-row items-center rounded-full ${MOTION_SURFACE}`}
+      style={{
+        width: 40,
+        height: 22,
+        padding: 2,
+        borderRadius: 999,
+        backgroundColor: props.checked ? BRAND : "#d6d1e6",
+        justifyContent: props.checked ? "flex-end" : "flex-start",
+        opacity: props.disabled ? 0.45 : 1,
+        flexShrink: 0,
+      }}
+    >
+      <View
+        style={{
+          width: 18,
+          height: 18,
+          borderRadius: 999,
+          backgroundColor: "#ffffff",
+          boxShadow: [{ x: 0, y: 1, blur: 2, spread: 0, color: "rgba(31,27,46,0.22)" }],
+        }}
+      />
+    </Button>
+  );
 }
 
 const OVERLAY_DIALOG_STYLE = {
@@ -315,6 +501,34 @@ export function SettingsPage(props: {
     return true;
   }
 
+  const isDebug = () => props.store.dev.isDebug();
+  const navGroups = (): ReadonlyArray<{ id: GroupId; label: string }> =>
+    isDebug() ? [...BASE_NAV_GROUPS, { id: "dev", label: "开发" }] : BASE_NAV_GROUPS;
+
+  function toggleDanmakuDisplay(key: DanmakuDisplayKey, label: string) {
+    const current = props.store.danmakuDisplay()[key];
+    const nextValue = current ? "off" : "on";
+    const result = props.store.setConfig(key, nextValue);
+    trackEvent("setting:change", { key, value: nextValue, result: result.ok ? "ok" : "fail" });
+    if (!result.ok) {
+      showError(`保存弹幕显示设置失败：${result.error}`);
+      return;
+    }
+    showOk(`${label}已${nextValue === "on" ? "开启" : "关闭"}`);
+  }
+
+  function toggleRoomMessageDisplay(key: RoomMessageDisplayKey, label: string) {
+    const current = props.store.roomMessageDisplay()[key];
+    const nextValue = current ? "off" : "on";
+    const result = props.store.setConfig(key, nextValue);
+    trackEvent("setting:change", { key, value: nextValue, result: result.ok ? "ok" : "fail" });
+    if (!result.ok) {
+      showError(`保存房间消息设置失败：${result.error}`);
+      return;
+    }
+    showOk(`${label}已${nextValue === "on" ? "开启" : "关闭"}`);
+  }
+
   // ===== 滚动联动导航（原版 Setting.vue 的 nav 同步口径）=====
   const activeGroup = signal<GroupId>("account");
   const groupTops = new Map<GroupId, number>();
@@ -337,8 +551,9 @@ export function SettingsPage(props: {
       if (arrived || Date.now() > navLockUntil) navTargetId = null;
       else return;
     }
-    let current: GroupId = NAV_GROUPS[0].id;
-    for (const group of NAV_GROUPS) {
+    const groups = navGroups();
+    let current: GroupId = groups[0].id;
+    for (const group of groups) {
       const top = groupTops.get(group.id);
       if (top === undefined) continue;
       if (top - 40 > offset) break;
@@ -346,7 +561,7 @@ export function SettingsPage(props: {
     }
     const { contentSize, size } = event;
     if (contentSize.height - size.height > 40 && offset + size.height >= contentSize.height - 4) {
-      current = NAV_GROUPS[NAV_GROUPS.length - 1].id;
+      current = groups[groups.length - 1].id;
     }
     if (current !== activeGroup()) activeGroup.set(current);
   }
@@ -387,7 +602,19 @@ export function SettingsPage(props: {
   const verifyFailedMessage = () => verifyError() || verifyResult()?.message || "登录已失效，请重新登录";
 
   const loginOpen = signal(false);
-  const loginTab = signal<"sms" | "password" | "token">("sms");
+  const loginTab = signal<"sms" | "password" | "sigua" | "token">("sms");
+  const siguaOpen = signal(false);
+  const siguaLoading = signal(false);
+  const SIGUA_OAUTH_URL = "https://user.48.cn/Oauth2/authorize?client_id=2020060301358&response_type=code";
+  const SIGUA_BRIDGE_SCRIPT = `(() => {
+    if (location.hostname !== "user.48.cn" && location.hostname !== "h5.48.cn") return;
+    window._dsbridge = { call(method, argsJson) {
+      if (method === "snhSiguaLoginParams") {
+        try { window.nsh.postMessage(JSON.stringify({ method: String(method), args: String(argsJson == null ? "{}" : argsJson) })); } catch (error) {}
+      }
+      return JSON.stringify({ data: null });
+    } };
+  })();`;
   const passwordTabVisible = signal(false);
   const smsArea = signal("86");
   const areaMenuOpen = signal(false);
@@ -663,9 +890,41 @@ export function SettingsPage(props: {
     }
   }
 
-  function switchLoginTab(tab: "sms" | "password" | "token") {
+  function switchLoginTab(tab: "sms" | "password" | "sigua" | "token") {
     loginTab.set(tab);
     clearLoginFeedback();
+  }
+
+  function extractSiguaCode(method: string, raw: string): string {
+    if (method !== "snhSiguaLoginParams") return "";
+    try {
+      const parsed = JSON.parse(raw) as { data?: { code?: unknown }; code?: unknown };
+      const code = parsed?.data?.code ?? parsed?.code;
+      return typeof code === "string" ? code.trim() : "";
+    } catch {
+      return "";
+    }
+  }
+
+  async function submitSiguaCode(method: string, raw: string) {
+    if (siguaLoading()) return;
+    const code = extractSiguaCode(method, raw);
+    if (!code) return;
+    siguaLoading.set(true);
+    siguaOpen.set(false);
+    loggingIn.set(true);
+    clearLoginFeedback();
+    try {
+      const next = await props.store.auth.loginWithSiguaCode(code);
+      trackEvent("pocket:login", { method: "sigua", profile: "pocket48", result: "ok" });
+      afterLogin(next);
+    } catch (caught) {
+      trackEvent("pocket:login", { method: "sigua", profile: "pocket48", result: "fail" });
+      loginError.set(pocketAuthErrorMessage(caught));
+    } finally {
+      loggingIn.set(false);
+      siguaLoading.set(false);
+    }
   }
 
   function selectArea(value: string) {
@@ -1115,6 +1374,153 @@ export function SettingsPage(props: {
 
   // ===== 内容与可见性 =====
   const blockedMembers = () => snapshot().members.filter((member) => member.blocked);
+  const roomAlertsMap = () => props.store.unread.alertsMap();
+  const alertMemberCount = () => Object.keys(roomAlertsMap()).length;
+  const alertsDialogOpen = signal(false);
+  const alertsMembers = signal<RoomAlertMember[]>([]);
+  const alertsSavingIds = signal<Set<number>>(new Set<number>());
+  const ALERT_COLUMNS = [
+    { key: "room", label: "大房间" },
+    { key: "small", label: "小房间" },
+    { key: "live", label: "个人开播" },
+  ] as const;
+  const alertCollator = new Intl.Collator("zh-CN", { numeric: true });
+
+  let lastAlertsSessionKey = props.store.accountSessionKey();
+  effect(() => {
+    const nextKey = props.store.accountSessionKey();
+    if (nextKey === lastAlertsSessionKey) return;
+    lastAlertsSessionKey = nextKey;
+    alertsDialogOpen.set(false);
+    alertsMembers.set([]);
+  });
+
+  function openAlertsDialog() {
+    try {
+      const raw = props.store.unread.alertMembers();
+      const catalog = props.store.membersSnapshot().members;
+      const named = raw
+        .map((entry) => {
+          const found = catalog.find((item) => item.userId === entry.userId);
+          return {
+            ...entry,
+            name: found?.name || found?.stageName || entry.name || `成员 ${entry.userId}`,
+          };
+        })
+        .sort((a, b) => alertCollator.compare(a.name, b.name));
+      alertsMembers.set(named);
+      alertsDialogOpen.set(true);
+    } catch {
+      showError("读取消息通知设置失败");
+    }
+  }
+
+  function isAlertSmallLocked(member: RoomAlertMember): boolean {
+    return !member.smallUnlocked && !roomAlertsMap()[member.userId]?.small;
+  }
+
+  async function toggleMemberAlert(member: RoomAlertMember, kind: "room" | "small" | "live") {
+    const userId = member.userId;
+    if (!alertsDialogOpen() || alertsSavingIds().has(userId)) return;
+    if (kind === "small" && isAlertSmallLocked(member)) {
+      showWarn("请先进入该成员的小房间解锁");
+      return;
+    }
+    const current = roomAlertsMap()[userId] ?? { room: false, live: false };
+    const nextEnabled = !Boolean(current[kind]);
+    if (nextEnabled) {
+      try {
+        const perm = await Notifications.permission();
+        if (perm === "default") await Notifications.requestPermission();
+      } catch {
+        // 终端或无签名环境忽略
+      }
+    }
+    const startedSession = props.store.accountSessionKey();
+    const nextSaving = new Set(alertsSavingIds());
+    nextSaving.add(userId);
+    alertsSavingIds.set(nextSaving);
+    try {
+      await props.store.unread.setAlerts(userId, {
+        room: kind === "room" ? nextEnabled : current.room,
+        small: kind === "small" ? nextEnabled : current.small,
+        live: kind === "live" ? nextEnabled : current.live,
+      });
+    } catch (caught) {
+      if (props.store.accountSessionKey() === startedSession) {
+        showError(pocketAuthErrorMessage(caught));
+      }
+    } finally {
+      const done = new Set(alertsSavingIds());
+      done.delete(userId);
+      alertsSavingIds.set(done);
+    }
+  }
+
+  // ===== 开发分组（仅开发构建启用） =====
+  const devShortcutLabel = platform.os === "macos" ? "⌘⇧T" : "Ctrl+Shift+T";
+  const devSessions = signal<DevChatroomSession[]>([]);
+  const devSelectedChatroomId = signal("");
+  const devPresetKey = signal<string>("closeLive");
+  const devRawJson = signal(JSON.stringify(DEV_CHATROOM_PRESETS[0].raw, null, 2));
+  const devInjectNotice = signal<{ ok: boolean; message: string } | null>(null);
+  const devCaptureState = signal(props.store.dev.getDanmakuCapture());
+
+  function refreshDevSessions() {
+    if (!isDebug()) return;
+    const list = props.store.dev.listChatrooms();
+    devSessions.set(list);
+    if (devSelectedChatroomId() && !list.some((item) => item.chatroomId === devSelectedChatroomId())) {
+      devSelectedChatroomId.set("");
+    }
+  }
+
+  function selectDevPreset(key: string) {
+    devPresetKey.set(key);
+    const preset = DEV_CHATROOM_PRESETS.find((item) => item.key === key);
+    if (preset?.raw) devRawJson.set(JSON.stringify(preset.raw, null, 2));
+    devInjectNotice.set(null);
+  }
+
+  function handleDevCopyToken() {
+    const res = props.store.dev.copyPocketToken();
+    if (res.ok) showOk("已复制当前口袋48 Token");
+    else showWarn(res.reason || "复制调试 Token 失败");
+  }
+
+  function handleDevInjectRaw() {
+    const res = props.store.dev.injectRaw(devRawJson(), devSelectedChatroomId() || undefined);
+    devInjectNotice.set({ ok: res.ok, message: res.message });
+    if (res.ok) showOk(res.message);
+    else showWarn(res.message);
+    refreshDevSessions();
+  }
+
+  function handleToggleDevCapture() {
+    try {
+      const next = props.store.dev.setDanmakuCapture(!devCaptureState().enabled);
+      devCaptureState.set(next);
+      showOk(next.enabled ? "已开启口袋聊天原始报文抓包" : "已关闭口袋聊天原始报文抓包");
+    } catch (caught) {
+      showError(`切换报文抓包失败：${errorText(caught)}`);
+    }
+  }
+
+  async function copyDevCapturePath() {
+    const file = devCaptureState().file;
+    if (!file) return;
+    try {
+      await Clipboard.writeText(file);
+      showOk("已复制抓包路径");
+    } catch {
+      showError("复制失败：剪贴板不可用");
+    }
+  }
+
+  if (isDebug()) {
+    refreshDevSessions();
+    devCaptureState.set(props.store.dev.getDanmakuCapture());
+  }
 
   function handleUnblock(userId: number, name: string) {
     const result = props.store.setBlocked(userId, false);
@@ -1292,7 +1698,7 @@ export function SettingsPage(props: {
       <If when={!narrow()}>
         <View class="gap-0.5" style={{ width: 152, alignSelf: "flex-start", position: "sticky", top: 20, padding: 10, borderRadius: 18, backgroundColor: "rgba(255,255,255,0.82)", borderWidth: 1, borderColor: "rgba(255,255,255,0.85)", boxShadow: [{ x: 0, y: 2, blur: 6, spread: 0, color: "rgba(55,42,108,0.06)" }, { x: 0, y: 6, blur: 16, spread: -4, color: "rgba(55,42,108,0.09)" }] }}>
           <Text style={{ paddingLeft: 10, paddingRight: 10, paddingTop: 2, paddingBottom: 8, fontSize: 12, fontWeight: 600, color: MUTED }}>设置</Text>
-          {NAV_GROUPS.map((group) => {
+          {navGroups().map((group) => {
             const active = activeGroup() === group.id;
             return (
               <Button testID={`settings-nav-${group.id}`} accessibilityLabel={`settings-nav-${group.id}`} onPress={() => scrollToGroup(group.id)} class="flex-row items-center" style={{ width: "100%", height: 36, paddingLeft: 8, paddingRight: 10, borderRadius: 10, backgroundColor: active ? "rgba(116,103,199,0.11)" : "transparent", gap: 6 }}>
@@ -1470,18 +1876,128 @@ export function SettingsPage(props: {
           <View class="gap-3.5" testID="settings-group-content" onLayout={recordGroupTop("content")}>
             <GroupHeader title="内容与可见性" />
 
+            <View class="rounded-2xl gap-3" style={CARD_STYLE} testID="settings-danmaku-display">
+              <View class="flex-row items-center flex-wrap gap-3.5">
+                <IconTile icon={UI_ICONS.magic} color="#f43f5e" />
+                <View class="gap-0.5" style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={{ fontSize: 14, fontWeight: 600, color: INK }}>弹幕显示</Text>
+                  <Text style={{ fontSize: 12, lineHeight: 17, color: MUTED }}>单独控制直播弹幕中的装饰与动效展示，修改后对已打开的播放窗实时生效</Text>
+                </View>
+              </View>
+              <View class="flex-row flex-wrap" style={{ gap: 10 }}>
+                {DANMAKU_DISPLAY_OPTIONS.map((option) => {
+                  const enabled = props.store.danmakuDisplay()[option.key];
+                  return (
+                    <View
+                      class="flex-row items-center justify-between rounded-xl"
+                      style={{
+                        width: windowSize().width <= 680 ? "100%" : "48.8%",
+                        minWidth: 230,
+                        flexGrow: 1,
+                        paddingLeft: 12,
+                        paddingRight: 12,
+                        paddingTop: 10,
+                        paddingBottom: 10,
+                        gap: 12,
+                        backgroundColor: SOFT_BG,
+                        borderWidth: 1,
+                        borderColor: LINE,
+                      }}
+                    >
+                      <View class="gap-0.5" style={{ flex: 1, minWidth: 0 }}>
+                        <Text style={{ fontSize: 13, fontWeight: 600, color: INK }}>{option.label}</Text>
+                        <Text style={{ fontSize: 11.5, lineHeight: 16, color: MUTED }}>{option.description}</Text>
+                      </View>
+                      <ToggleSwitch
+                        testID={`settings-toggle-${option.key}`}
+                        accessibilityLabel={`显示${option.label}`}
+                        checked={enabled}
+                        onPress={() => toggleDanmakuDisplay(option.key, option.label)}
+                      />
+                    </View>
+                  );
+                })}
+              </View>
+            </View>
+
             <If when={account().loggedIn}>
-              <View class="rounded-2xl" style={CARD_STYLE}>
-                <View class="flex-row items-center flex-wrap gap-3.5">
+              <View class="rounded-2xl" style={CARD_STYLE} testID="settings-room-message-card">
+                <View class="flex-row items-center gap-3.5" style={{ marginBottom: 14 }}>
                   <IconTile icon={UI_ICONS.chatLine} color="#e36d4c" />
                   <View class="gap-0.5" style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={{ fontSize: 14, fontWeight: 600, color: INK }}>消息字号</Text>
-                    <Text style={{ fontSize: 12, lineHeight: 17, color: MUTED }}>房间聊天里消息文字的大小。昵称、时间这类辅助文字会跟着一起缩放</Text>
+                    <Text style={{ fontSize: 14, fontWeight: 600, color: INK }}>房间消息</Text>
+                    <Text style={{ fontSize: 12, lineHeight: 17, color: MUTED }}>房间聊天里消息文字、头像框、气泡皮肤与背景的展示设置，修改后实时生效</Text>
                   </View>
-                  <View class="flex-row items-center flex-wrap gap-2" style={{ flexShrink: 0, marginLeft: "auto" }}>
-                    {MESSAGE_FONT_TIERS.map((option) => (
-                      <RadioPill testID={`settings-messageFontSize-${option.value}`} label={option.label} selected={(valueOf("messageFontSize") || "normal") === option.value} onPress={() => saveConfigChoice("messageFontSize", option.value, option.label)} />
-                    ))}
+                </View>
+                <View class="flex-row flex-wrap" style={{ gap: 10 }}>
+                  <View
+                    class="flex-row items-center justify-between gap-2 rounded-xl"
+                    style={{
+                      width: "48.8%",
+                      minWidth: 260,
+                      paddingLeft: 12,
+                      paddingRight: 12,
+                      paddingTop: 10,
+                      paddingBottom: 10,
+                      backgroundColor: SOFT_BG,
+                      borderWidth: 1,
+                      borderColor: LINE,
+                    }}
+                  >
+                    <View class="gap-0.5" style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={{ fontSize: 13, fontWeight: 600, color: INK }}>字号</Text>
+                      <Text style={{ fontSize: 11.5, lineHeight: 16, color: MUTED }}>消息文字大小，提供紧凑 / 标准 / 大三档</Text>
+                    </View>
+                    <View class="flex-row items-center gap-1" style={{ flexShrink: 0 }}>
+                      {MESSAGE_FONT_TIERS.map((option) => (
+                        <RadioPill testID={`settings-messageFontSize-${option.value}`} label={option.label} selected={(valueOf("messageFontSize") || "normal") === option.value} onPress={() => saveConfigChoice("messageFontSize", option.value, option.label)} />
+                      ))}
+                    </View>
+                  </View>
+                  {ROOM_MESSAGE_DISPLAY_OPTIONS.map((option) => {
+                    const enabled = props.store.roomMessageDisplay()[option.key];
+                    return (
+                      <View
+                        class="flex-row items-center justify-between gap-3 rounded-xl"
+                        style={{
+                          width: "48.8%",
+                          minWidth: 260,
+                          paddingLeft: 12,
+                          paddingRight: 12,
+                          paddingTop: 10,
+                          paddingBottom: 10,
+                          backgroundColor: SOFT_BG,
+                          borderWidth: 1,
+                          borderColor: LINE,
+                        }}
+                      >
+                        <View class="gap-0.5" style={{ flex: 1, minWidth: 0 }}>
+                          <Text style={{ fontSize: 13, fontWeight: 600, color: INK }}>{option.label}</Text>
+                          <Text style={{ fontSize: 11.5, lineHeight: 16, color: MUTED }}>{option.description}</Text>
+                        </View>
+                        <ToggleSwitch
+                          testID={`settings-toggle-${option.key}`}
+                          accessibilityLabel={`显示房间消息${option.label}`}
+                          checked={enabled}
+                          onPress={() => toggleRoomMessageDisplay(option.key, option.label)}
+                        />
+                      </View>
+                    );
+                  })}
+                </View>
+              </View>
+
+              <View class="rounded-2xl" style={CARD_STYLE} testID="settings-room-alerts-card">
+                <View class="flex-row items-center flex-wrap gap-3.5">
+                  <IconTile icon={UI_ICONS.bell} color="#06b6d4" />
+                  <View class="gap-0.5" style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={{ fontSize: 14, fontWeight: 600, color: INK }}>消息通知</Text>
+                    <Text style={{ fontSize: 12, lineHeight: 17, color: MUTED }}>{`已为 ${alertMemberCount()} 名成员开启通知`}</Text>
+                  </View>
+                  <View class="flex-row items-center gap-2" style={{ marginLeft: "auto" }}>
+                    <Button testID="settings-open-room-alerts" accessibilityLabel="管理消息通知" onPress={openAlertsDialog} class={`rounded-full ${MOTION_SURFACE}`} style={PILL_PRIMARY}>
+                      <Text style={{ fontSize: 12.5, fontWeight: 600, color: "#ffffff" }}>管理</Text>
+                    </Button>
                   </View>
                 </View>
               </View>
@@ -1694,9 +2210,261 @@ export function SettingsPage(props: {
               </If>
             </View>
           </View>
+
+          {/* ===== 开发（仅调试构建） ===== */}
+          <If when={isDebug()}>
+            <View class="gap-3.5" testID="settings-group-dev" onLayout={recordGroupTop("dev")}>
+              <GroupHeader title="开发" />
+
+              <View class="rounded-2xl" style={CARD_STYLE}>
+                <View class="flex-row items-center flex-wrap gap-3.5">
+                  <IconTile icon={UI_ICONS.tools} color="#b7791f" />
+                  <View class="gap-0.5" style={{ flex: 1, minWidth: 180 }}>
+                    <Text style={{ fontSize: 14, fontWeight: 600, color: INK }}>复制调试 Token</Text>
+                    <Text style={{ fontSize: 12, lineHeight: 17, color: MUTED }}>
+                      {account().loggedIn
+                        ? `复制当前口袋48账号 Token 到剪贴板（快捷键 ${devShortcutLabel}）`
+                        : `登录口袋48账号后可复制 Token（快捷键 ${devShortcutLabel}）`}
+                    </Text>
+                  </View>
+                  <Button
+                    testID="settings-dev-copy-token"
+                    accessibilityLabel="复制调试 Token"
+                    disabled={!account().loggedIn}
+                    onPress={handleDevCopyToken}
+                    class={`rounded-full ${MOTION_SURFACE}`}
+                    style={account().loggedIn ? PILL_SOFT : PILL_DISABLED}
+                  >
+                    <Text style={{ fontSize: 12.5, fontWeight: 600, color: account().loggedIn ? BRAND_DEEP : "#a7a1b5" }}>复制调试 Token</Text>
+                  </Button>
+                </View>
+              </View>
+
+              <View class="rounded-2xl gap-3" style={CARD_STYLE}>
+                <View class="flex-row items-center flex-wrap gap-3.5">
+                  <IconTile icon={UI_ICONS.chatLine} color="#2b7fff" />
+                  <View class="gap-0.5" style={{ flex: 1, minWidth: 180 }}>
+                    <Text style={{ fontSize: 14, fontWeight: 600, color: INK }}>模拟口袋聊天室推送</Text>
+                    <Text style={{ fontSize: 12, lineHeight: 17, color: MUTED }}>伪造原始报文，走真实弹幕归一、进场横幅与礼物特效链路；不会向服务端发送</Text>
+                  </View>
+                  <Button testID="settings-dev-refresh-chatrooms" accessibilityLabel="刷新会话" onPress={refreshDevSessions} class={`rounded-full ${MOTION_SURFACE}`} style={PILL_SOFT}>
+                    <Text style={{ fontSize: 12.5, fontWeight: 600, color: BRAND_DEEP }}>刷新会话</Text>
+                  </Button>
+                </View>
+
+                <View class="gap-2">
+                  <Text style={{ fontSize: 11.5, fontWeight: 600, color: MUTED }}>目标会话</Text>
+                  <If when={devSessions().length === 0}>
+                    <Text style={{ fontSize: 12, color: FAINT }}>当前没有已连接的直播聊天室，请先打开一场口袋直播再点「刷新会话」</Text>
+                  </If>
+                  <If when={devSessions().length > 0}>
+                    <View class="flex-row flex-wrap gap-1.5">
+                      {devSessions().map((session) => {
+                        const selected = (devSelectedChatroomId() || devSessions()[0]?.chatroomId) === session.chatroomId;
+                        return (
+                          <RadioPill
+                            label={`${session.chatroomId} · live ${session.liveId} · ${session.status}`}
+                            selected={selected}
+                            onPress={() => devSelectedChatroomId.set(session.chatroomId)}
+                          />
+                        );
+                      })}
+                    </View>
+                  </If>
+                </View>
+
+                <View class="gap-2">
+                  <Text style={{ fontSize: 11.5, fontWeight: 600, color: MUTED }}>报文模板</Text>
+                  <View class="flex-row flex-wrap gap-1.5">
+                    {DEV_CHATROOM_PRESETS.map((preset) => (
+                      <RadioPill
+                        testID={`settings-dev-preset-${preset.key}`}
+                        label={preset.label}
+                        selected={devPresetKey() === preset.key}
+                        onPress={() => selectDevPreset(preset.key)}
+                      />
+                    ))}
+                  </View>
+                </View>
+
+                <View class="rounded-xl overflow-hidden" style={{ minHeight: 128, backgroundColor: SOFT_BG, borderWidth: 1, borderColor: "#e3dff0" }}>
+                  <Input
+                    testID="settings-dev-raw-json"
+                    accessibilityLabel="模拟聊天室报文 JSON"
+                    multiline
+                    value={devRawJson()}
+                    onChange={(event) => devRawJson.set(event.value)}
+                    style={{ flex: 1, minHeight: 124, padding: 10, fontSize: 11.5, color: INK }}
+                  />
+                </View>
+
+                <View class="flex-row items-center flex-wrap gap-2.5">
+                  <Button
+                    testID="settings-dev-inject-raw"
+                    accessibilityLabel="注入报文"
+                    disabled={devSessions().length === 0}
+                    onPress={handleDevInjectRaw}
+                    class={`rounded-full ${MOTION_SURFACE}`}
+                    style={devSessions().length > 0 ? PILL_PRIMARY : PILL_DISABLED}
+                  >
+                    <Text style={{ fontSize: 12.5, fontWeight: 600, color: devSessions().length > 0 ? "#ffffff" : "#a7a1b5" }}>注入报文</Text>
+                  </Button>
+                  <If when={devInjectNotice() !== null}>
+                    <Text style={{ fontSize: 12, color: devInjectNotice()!.ok ? OK : WARN }}>{devInjectNotice()!.message}</Text>
+                  </If>
+                </View>
+              </View>
+
+              <View class="rounded-2xl gap-3" style={CARD_STYLE}>
+                <View class="flex-row items-center flex-wrap gap-3.5">
+                  <IconTile icon={UI_ICONS.eye} color="#0ea5a4" />
+                  <View class="gap-0.5" style={{ flex: 1, minWidth: 180 }}>
+                    <Text style={{ fontSize: 14, fontWeight: 600, color: INK }}>开发调试开关</Text>
+                    <Text style={{ fontSize: 12, lineHeight: 17, color: MUTED }}>小房间只读预览、13/7 聊天室报文抓包与帧率面板</Text>
+                  </View>
+                </View>
+
+                <View class="gap-2.5" style={{ paddingTop: 4, borderTopWidth: 1, borderTopColor: LINE, borderStyle: "dashed" }}>
+                  <View class="flex-row items-center justify-between gap-3">
+                    <View class="gap-0.5" style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={{ fontSize: 13, fontWeight: 600, color: INK }}>小房间只读预览</Text>
+                      <Text style={{ fontSize: 11.5, lineHeight: 16, color: MUTED }}>门禁未通过时展示 QChat 24/16 历史消息，不解除门禁、不接收实时推送，禁止发言 / 送礼</Text>
+                    </View>
+                    <View class="flex-row items-center gap-2">
+                      {[{ value: "0", label: "关闭" }, { value: "1", label: "开启" }].map((option) => (
+                        <RadioPill testID={`settings-smallRoomPreview-${option.value}`} label={option.label} selected={(valueOf("smallRoomQChatPreview") || "0") === option.value} onPress={() => saveConfigChoice("smallRoomQChatPreview", option.value, option.label)} />
+                      ))}
+                    </View>
+                  </View>
+
+                  <View class="flex-row items-center justify-between gap-3" style={{ paddingTop: 8, borderTopWidth: 1, borderTopColor: LINE }}>
+                    <View class="gap-0.5" style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={{ fontSize: 13, fontWeight: 600, color: INK }}>口袋聊天原始报文抓包</Text>
+                      <Text style={{ fontSize: 11.5, lineHeight: 16, color: MUTED }}>收到的每条 13/7 帧追加写入临时目录 ndjson，用于核对特殊弹幕扩展字段</Text>
+                      <If when={devCaptureState().file !== ""}>
+                        <View class="flex-row items-center gap-2" style={{ marginTop: 4 }}>
+                          <Text style={{ fontSize: 11, color: FAINT, flexShrink: 1, numberOfLines: 1 }}>{devCaptureState().file}</Text>
+                          <Button testID="settings-dev-copy-capture-path" accessibilityLabel="复制抓包路径" onPress={() => { void copyDevCapturePath(); }} class="rounded-md" style={{ paddingLeft: 8, paddingRight: 8, paddingTop: 3, paddingBottom: 3, backgroundColor: SOFT_BG }}>
+                            <Text style={{ fontSize: 11, fontWeight: 600, color: BRAND_DEEP }}>复制路径</Text>
+                          </Button>
+                        </View>
+                      </If>
+                    </View>
+                    <ToggleSwitch
+                      testID="settings-dev-danmaku-capture"
+                      accessibilityLabel="口袋聊天原始报文抓包"
+                      checked={devCaptureState().enabled}
+                      onPress={handleToggleDevCapture}
+                    />
+                  </View>
+
+                  <View class="flex-row items-center justify-between gap-3" style={{ paddingTop: 8, borderTopWidth: 1, borderTopColor: LINE }}>
+                    <View class="gap-0.5" style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={{ fontSize: 13, fontWeight: 600, color: INK }}>性能与帧率监控</Text>
+                      <Text style={{ fontSize: 11.5, lineHeight: 16, color: MUTED }}>开启 NSH 原生 FPS / 掉帧 / 内存监控面板</Text>
+                    </View>
+                    <ToggleSwitch
+                      testID="settings-dev-fps"
+                      accessibilityLabel="性能与帧率监控"
+                      checked={fpsEnabled()}
+                      onPress={() => setFpsEnabled(!fpsEnabled())}
+                    />
+                  </View>
+                </View>
+              </View>
+            </View>
+          </If>
         </View>
       </View>
       </Scroll>
+
+      {/* ===== 管理消息通知弹窗 ===== */}
+      <Dialog
+        open={alertsDialogOpen()}
+        animation="fade"
+        accessibilityLabel="管理消息通知"
+        onCancel={() => { if (alertsSavingIds().size === 0) alertsDialogOpen.set(false); }}
+        onOpenChange={(event) => { if (!event.open && alertsSavingIds().size === 0) alertsDialogOpen.set(false); }}
+        style={OVERLAY_DIALOG_STYLE}
+        backdropStyle={MODAL_BACKDROP}
+      >
+        <View class="rounded-2xl gap-3" style={{ ...MODAL_PANEL_STYLE, width: Math.min(480, windowSize().width - 24), maxHeight: Math.min(540, windowSize().height - 48) }}>
+          <View class="flex-row items-center gap-3">
+            <IconTile icon={UI_ICONS.bell} color="#06b6d4" />
+            <View class="flex-1 gap-0">
+              <Text style={{ fontSize: 15, fontWeight: 600, color: INK }}>管理消息通知</Text>
+              <Text style={{ fontSize: 11.5, color: FAINT }}>大房间 / 小房间房主发言与个人开播桌面通知</Text>
+            </View>
+            <Button testID="room-alerts-close" accessibilityLabel="关闭" disabled={alertsSavingIds().size > 0} onPress={() => alertsDialogOpen.set(false)} class="items-center justify-center rounded-full" style={{ width: 28, height: 28, backgroundColor: "#f3f1fa" }}>
+              <Text style={{ fontSize: 13, color: MUTED }}>✕</Text>
+            </Button>
+          </View>
+
+          <If when={alertsMembers().length === 0}>
+            <View class="rounded-xl items-center" style={{ padding: 22, backgroundColor: SOFT_BG }}>
+              <Text style={{ fontSize: 12.5, color: MUTED }}>暂无通知，去成员房间点击「通知」即可开启</Text>
+            </View>
+          </If>
+
+          <If when={alertsMembers().length > 0}>
+            <View class="rounded-xl overflow-hidden" style={{ borderWidth: 1, borderColor: LINE }}>
+              <View class="flex-row items-center" style={{ height: 34, paddingLeft: 12, paddingRight: 8, backgroundColor: SOFT_BG, borderBottomWidth: 1, borderBottomColor: LINE }}>
+                <Text style={{ flex: 1.4, fontSize: 12, fontWeight: 600, color: MUTED }}>成员</Text>
+                {ALERT_COLUMNS.map((column) => (
+                  <Text style={{ flex: 1, fontSize: 12, fontWeight: 600, color: MUTED, textAlign: "center" }}>{column.label}</Text>
+                ))}
+              </View>
+              <Scroll style={{ maxHeight: 360 }}>
+                {alertsMembers().map((member, idx) => {
+                  const prefs = roomAlertsMap()[member.userId] ?? { room: false, live: false };
+                  const busy = alertsSavingIds().has(member.userId);
+                  return (
+                    <View
+                      class="flex-row items-center"
+                      style={{
+                        height: 42,
+                        paddingLeft: 12,
+                        paddingRight: 8,
+                        borderBottomWidth: idx === alertsMembers().length - 1 ? 0 : 1,
+                        borderBottomColor: LINE,
+                      }}
+                    >
+                      <Text style={{ flex: 1.4, fontSize: 13, fontWeight: 500, color: INK, numberOfLines: 1 }}>{member.name}</Text>
+                      {ALERT_COLUMNS.map((column) => {
+                        const checked = Boolean(prefs[column.key]);
+                        const locked = column.key === "small" && isAlertSmallLocked(member);
+                        return (
+                          <View class="items-center justify-center" style={{ flex: 1 }}>
+                            <Button
+                              testID={`room-alert-${member.userId}-${column.key}`}
+                              accessibilityLabel={`${member.name} · ${column.label}`}
+                              disabled={busy}
+                              onPress={() => { void toggleMemberAlert(member, column.key); }}
+                              class="items-center justify-center rounded-md"
+                              style={{
+                                width: 20,
+                                height: 20,
+                                borderWidth: 1.5,
+                                borderColor: locked ? "#ddd9ea" : checked ? BRAND : "#c3bdd6",
+                                backgroundColor: locked ? "#f5f3fa" : checked ? BRAND : "#ffffff",
+                                opacity: busy ? 0.5 : locked ? 0.6 : 1,
+                              }}
+                            >
+                              <If when={checked}>
+                                <Image src={UI_ICONS.check} style={{ width: 12, height: 12, tintColor: "#ffffff" }} />
+                              </If>
+                            </Button>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  );
+                })}
+              </Scroll>
+            </View>
+          </If>
+        </View>
+      </Dialog>
 
       {/* ===== 多账号切换弹窗 ===== */}
       <Dialog open={accountsOpen()} animation="fade" accessibilityLabel="切换口袋账号" onCancel={closeAccountsDialog} onOpenChange={(event) => { if (!event.open) closeAccountsDialog(); }} style={OVERLAY_DIALOG_STYLE} backdropStyle={MODAL_BACKDROP}>
@@ -1855,8 +2623,9 @@ export function SettingsPage(props: {
             {([
               { id: "sms", label: "短信验证码" },
               ...(passwordTabVisible() ? [{ id: "password", label: "密码登录" }] : []),
+              { id: "sigua", label: "丝瓜账号" },
               { id: "token", label: "Token 粘贴" },
-            ] as { id: "sms" | "password" | "token"; label: string }[]).map((tab) => {
+            ] as { id: "sms" | "password" | "sigua" | "token"; label: string }[]).map((tab) => {
               const active = loginTab() === tab.id;
               return (
                 <Button testID={`login-tab-${tab.id}`} accessibilityLabel={tab.label} onPress={() => switchLoginTab(tab.id)} class="items-center" style={{ flex: 1, paddingTop: 8, paddingBottom: 8, borderBottomWidth: 2, borderBottomColor: active ? BRAND : "transparent", backgroundColor: "transparent" }}>
@@ -1946,6 +2715,26 @@ export function SettingsPage(props: {
                 <Text style={{ fontSize: 13.5, fontWeight: 600, color: "#ffffff" }}>{loggingIn() ? "登录中…" : "登录"}</Text>
               </Button>
               <Text style={{ fontSize: 11.5, lineHeight: 17, color: FAINT }}>密码按官方客户端同款 AES 加密后提交，不会保存在本机。</Text>
+            </View>
+          </If>
+
+          <If when={loginTab() === "sigua"}>
+            <View class="gap-3">
+              <View class="rounded-xl gap-1" style={{ paddingLeft: 14, paddingRight: 14, paddingTop: 12, paddingBottom: 12, backgroundColor: SOFT_BG, borderWidth: 1, borderColor: LINE }}>
+                <Text style={{ fontSize: 14, fontWeight: 600, color: INK }}>使用 SNH48 丝瓜账号登录</Text>
+                <Text style={{ fontSize: 12, lineHeight: 19, color: MUTED }}>点击下方按钮打开官方授权页，登录成功后会自动返回。账号密码只在官方页面中输入，本应用不会保存。</Text>
+              </View>
+              <Button
+                testID="login-submit-sigua"
+                accessibilityLabel="打开丝瓜登录"
+                disabled={loggingIn()}
+                onPress={() => { clearLoginFeedback(); siguaOpen.set(true); }}
+                class={`items-center justify-center rounded-xl ${MOTION_SURFACE}`}
+                style={{ height: 38, backgroundColor: loggingIn() ? "#cfc9e6" : BRAND }}
+              >
+                <Text style={{ fontSize: 13.5, fontWeight: 600, color: "#ffffff" }}>打开丝瓜登录</Text>
+              </Button>
+              <Text style={{ fontSize: 11.5, lineHeight: 17, color: FAINT }}>授权 code 一次性使用，仅用于换取口袋 token。</Text>
             </View>
           </If>
 
@@ -2230,6 +3019,42 @@ export function SettingsPage(props: {
           <Button testID="settings-bili-open-browser" accessibilityLabel="在浏览器打开 B 站登录页" onPress={() => { openBilibiliLogin(); }} class={`rounded-full ${MOTION_SURFACE}`} style={PILL_SOFT}>
             <Text style={{ fontSize: 12.5, fontWeight: 600, color: BRAND_DEEP }}>在浏览器打开 B 站登录页</Text>
           </Button>
+        </View>
+      </Dialog>
+
+      <Dialog open={siguaOpen()} animation="fade" accessibilityLabel="丝瓜账号登录" onCancel={() => siguaOpen.set(false)} onOpenChange={(event) => { if (!event.open) siguaOpen.set(false); }} style={OVERLAY_DIALOG_STYLE} backdropStyle={MODAL_BACKDROP}>
+        <View testID="sigua-login-dialog" class="rounded-2xl gap-3" style={{ ...MODAL_PANEL_STYLE, width: Math.min(500, windowSize().width - 24) }}>
+          <View class="flex-row items-center gap-3">
+            <View class="flex-1 gap-0">
+              <Text style={{ fontSize: 15, fontWeight: 600, color: INK }}>丝瓜账号登录</Text>
+              <Text style={{ fontSize: 11.5, color: FAINT }}>在官方授权页内登录，成功后自动返回应用</Text>
+            </View>
+            <Button accessibilityLabel="关闭丝瓜登录" onPress={() => siguaOpen.set(false)} class="items-center justify-center rounded-full" style={{ width: 28, height: 28, backgroundColor: "#f3f1fa" }}>
+              <Text style={{ fontSize: 13, color: MUTED }}>✕</Text>
+            </Button>
+          </View>
+          <View style={{ height: 520, borderRadius: 12, overflow: "hidden", borderWidth: 1, borderColor: LINE, backgroundColor: "#ffffff" }}>
+            <If when={siguaOpen()}>
+              <WebView
+                testID="sigua-login-webview"
+                src={SIGUA_OAUTH_URL}
+                incognito
+                allowNavigation={["user.48.cn", "h5.48.cn"]}
+                injectedJavaScriptBeforeContentLoaded={SIGUA_BRIDGE_SCRIPT}
+                userAgent="Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                style={{ width: "100%", height: "100%" }}
+                onMessage={(event) => {
+                  try {
+                    const payload = JSON.parse(event.data) as { method?: string; args?: string };
+                    if (payload.method) void submitSiguaCode(payload.method, payload.args ?? "{}");
+                  } catch {
+                    // 非桥接消息忽略
+                  }
+                }}
+              />
+            </If>
+          </View>
+          <Text style={{ fontSize: 11, lineHeight: 16, color: FAINT }}>丝瓜账号密码只留在官方页面内，应用仅接收一次性授权 code 并向口袋48换取登录 token。</Text>
         </View>
       </Dialog>
     </View>

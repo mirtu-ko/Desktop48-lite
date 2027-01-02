@@ -83,7 +83,7 @@ Tauri 版首次启动时做过一次 Electron 数据导入（`src-tauri/src/migr
    - `nsh.json` 设 `"singleInstance": true`：Windows/Linux 二次启动交给运行中实例后退出；
      macOS 由系统保证单实例。
    - Rust 启动时对 `<dataDir>/.desktop48.lock` 取独占 advisory lock（Rust 1.90 的
-     `File::try_lock`，无需新依赖）；拿不到则提示"另一个 Desktop48 lite 正在使用数据目录"并退出。
+     `File::try_lock`，无需新依赖）；拿不到则提示"另一个 Desktop48 Native 正在使用数据目录"并退出。
 2. **首次接管备份（只做一次）**
    - 若 `.nsh-takeover.json` 不存在：把 `database.json`、`database.json.bak`、
      `user-flags.json`、`user-flags.json.bak`、`pocket48-device.json` 复制到
@@ -141,7 +141,7 @@ Tauri 版首次启动时做过一次 Electron 数据导入（`src-tauri/src/migr
 
 ### 第 3 阶段实现（正式切换）
 
-- `apps/desktop48/nsh.json`：`name = "Desktop48 lite"`、`id = "com.desktop48.nsh"`、
+- `apps/desktop48/nsh.json`：`name = "Desktop48 Native"`、`id = "com.desktop48.nsh"`、
   `version = "0.3.0"`、`build = 1`、`singleInstance: true`、`icon: "icon.png"`
   （1024×1024，从旧 Tauri `icon.icns` 提取）。
 - 壳层窗口标题与设置「关于」组更新为正式名称/版本/应用身份。
@@ -150,7 +150,7 @@ Tauri 版首次启动时做过一次 Electron 数据导入（`src-tauri/src/migr
 - 工作流：`.github/workflows/ci.yml` 改为 NSH 三平台检查 + 打包；`.github/workflows/release.yml`
   在 `v*` 标签校验版本、打包三平台并发布 GitHub Release（macOS 为 universal ad-hoc 签名）。
 - 根 `package.json` / `scripts/check.mjs` 收敛为 NSH 本地检查入口，移除旧 npm/Tauri 依赖。
-- 本地打包验证：`nsh package --target macos --arch arm64 --sign -` 产出 `Desktop48 lite.app`
+- 本地打包验证：`nsh package --target macos --arch arm64 --sign -` 产出 `Desktop48 Native.app`
   （26 MB，`CFBundleIdentifier=com.desktop48.nsh`、`0.3.0` / build `1`），
   `codesign --verify --deep --strict` 通过。**未在真实数据目录上启动应用**，真实接管的人工
   验收按下方清单在测试机/副本执行。

@@ -8,11 +8,11 @@ import { registerPageRefresh, registerPageScroller, reportPageScroll, unregister
 import { AlbumDetailModal } from "./AlbumDetailModal";
 import type { AlbumPlayerController } from "./album-player";
 import {
-  RANDOM_PICK_COUNT,
   albumTagGradient,
   albumTagLabel,
   albumTotalDurationLabel,
   albumYearOptions,
+  filterAlbums,
   highlightParts,
   isPlayableSong,
   playableSongCount,
@@ -20,6 +20,11 @@ import {
   type AlbumRecord,
   type AlbumSearchHit,
 } from "./album-view";
+import { MediaFilterBar } from "./MediaFilterBar";
+import { OfficialVideosPanel } from "./OfficialVideosPanel";
+import { OfficialSiteVideosPanel } from "./OfficialSiteVideosPanel";
+import { readCachedAlbums, writeCachedAlbums } from "./media-cache";
+import { resolveMediaConfig, type MediaTabKey } from "./remote-config";
 import { UI_ICONS } from "../../shared/ui/icons";
 import { FloatingRefreshButton } from "../../shared/ui/refresh-button";
 import { MOTION_COLORS, MOTION_SURFACE, MOTION_TRANSFORM } from "../../shared/ui/chrome";
@@ -54,12 +59,25 @@ const FLOATING_GLASS = {
   boxShadow: [{ x: 0, y: 6, blur: 20, spread: 0, color: "rgba(55,42,108,0.09)" }],
 };
 
+const MEDIA_TABS: ReadonlyArray<{ key: MediaTabKey; label: string }> = [
+  { key: "albums", label: "专辑" },
+  { key: "videos", label: "官方视频" },
+  { key: "site", label: "官网精选" },
+];
+
 export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerController }) {
   const catalog = signal<AlbumCatalog | null>(null);
   const loading = signal(false);
   const error = signal("");
+  void readCachedAlbums().then((cached) => {
+    if (cached && catalog() === null) catalog.set(cached.data);
+  });
   const query = signal("");
   const year = signal("all");
+  const tag = signal("all");
+  const activeTab = signal<MediaTabKey>("albums");
+  const videosMounted = signal(false);
+  const siteMounted = signal(false);
   const selectedId = signal<string | null>(null);
   const searchOpen = signal(false);
   const composing = signal(false);
@@ -67,9 +85,36 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
   const hoveredResult = signal<string | null>(null);
 
   let scrollRef: { scrollTo(options: { x?: number; y?: number; animated?: boolean }): void } | null = null;
-  let lastYearKey = "";
-  let lastYearPressAt = 0;
+  let refreshVideosFn: (() => void) | null = null;
+  let refreshSiteFn: (() => void) | null = null;
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const mediaConfig = () => resolveMediaConfig(props.store.remoteConfig.snapshot());
+  const availableTabs = () => MEDIA_TABS.filter((tab) => mediaConfig().tabs[tab.key]);
+  const mediaUnavailable = () => !mediaConfig().visible || availableTabs().length === 0;
+  const unavailableReason = () => {
+    const cfg = mediaConfig();
+    if (cfg.reason) return cfg.reason;
+    return cfg.visible ? "影音内容暂时不可用，请稍后再试" : "影音功能已暂时关闭";
+  };
+
+  let lastResolvedTab = "";
+  effect(() => {
+    const tabs = availableTabs();
+    if (tabs.length === 0) return;
+    const current = activeTab();
+    if (!tabs.some((tab) => tab.key === current)) {
+      const next = tabs[0].key;
+      if (lastResolvedTab !== next) {
+        lastResolvedTab = next;
+        activeTab.set(next);
+      }
+      if (next === "videos" && !videosMounted()) videosMounted.set(true);
+      if (next === "site" && !siteMounted()) siteMounted.set(true);
+    } else {
+      lastResolvedTab = current;
+    }
+  });
 
   // Defer hover-only re-renders so an immediate press on a card is not lost to an in-flight hover update.
   function hoverAlbum(sid: string | null) {
@@ -88,11 +133,22 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
   effect(() => () => { if (hoverTimer) clearTimeout(hoverTimer); });
 
   const albums = (): AlbumRecord[] => (catalog() ? catalog()!.albums : []);
-  const filtered = (): AlbumRecord[] => albums().filter((album) => year() === "all" || album.year === year());
+  const filtered = (): AlbumRecord[] => filterAlbums(albums(), year(), tag());
   const search = () => searchAlbumCatalog(albums(), query());
-  const currentYear = () => (catalog() !== null ? catalog()!.fetchedAtMs : 0);
   const selectedAlbum = (): AlbumRecord | null => albums().find((album) => album.sid === selectedId()) ?? null;
   const selectedIndex = () => filtered().findIndex((album) => album.sid === selectedId());
+
+  function selectTab(next: MediaTabKey) {
+    if (activeTab() === next) {
+      if (next === "albums") void refreshAlbums();
+      else if (next === "videos") refreshVideosFn?.();
+      else refreshSiteFn?.();
+      return;
+    }
+    if (next === "videos" && !videosMounted()) videosMounted.set(true);
+    if (next === "site" && !siteMounted()) siteMounted.set(true);
+    activeTab.set(next);
+  }
 
   const metrics = () => {
     const size = windowSize();
@@ -152,6 +208,7 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
     try {
       const next = await props.store.albums.fetchCatalog();
       catalog.set(next);
+      writeCachedAlbums(next);
     } catch (caught) {
       const message = String(caught);
       error.set(message);
@@ -161,9 +218,22 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
     }
   }
 
+  function refreshActiveTab() {
+    const tab = activeTab();
+    if (tab === "videos") {
+      refreshVideosFn?.();
+      return;
+    }
+    if (tab === "site") {
+      refreshSiteFn?.();
+      return;
+    }
+    void refreshAlbums();
+  }
+
   effect(() => {
     const scrollerGetter = () => scrollRef;
-    const refresher = () => { void refreshAlbums(); };
+    const refresher = () => { refreshActiveTab(); };
     registerPageScroller("albums", scrollerGetter);
     registerPageRefresh("albums", refresher);
     return () => {
@@ -171,18 +241,6 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
       unregisterPageRefresh("albums", refresher);
     };
   });
-
-  function chooseYear(key: string) {
-    const now = Date.now();
-    if (key === year() && key === lastYearKey && now - lastYearPressAt < 350) {
-      lastYearPressAt = 0;
-      void refreshAlbums();
-      return;
-    }
-    lastYearKey = key;
-    lastYearPressAt = now;
-    year.set(key);
-  }
 
   function openAlbum(album: AlbumRecord) {
     selectedId.set(album.sid);
@@ -243,14 +301,26 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
 
   return (
     <View class="flex-1 min-h-0" style={{ position: "relative", overflow: "hidden" }}>
-      {/* 左上浮动年份 Tab（全部 + 曲库真实年份），双击当前项刷新 */}
-      <View class="flex-row items-center" style={{ ...FLOATING_GLASS, left: 12, top: 12, padding: 4, gap: 3, maxWidth: "75%" }}>
-        {albumYearOptions(albums()).map((item) => {
-          const active = year() === item.key;
+      <If when={mediaUnavailable()}>
+        <View testID="media-unavailable" class="flex-1 items-center justify-center" style={{ padding: 24, gap: 10 }}>
+          <View class="items-center justify-center rounded-full" style={{ width: 96, height: 96, backgroundColor: "#f1effb" }}>
+            <Image src={UI_ICONS.dockFilm} style={{ width: 40, height: 40, tintColor: "#b4aecb" }} />
+          </View>
+          <Text style={{ fontSize: 15, fontWeight: 600, color: "#1f1b2e" }}>影音暂不可用</Text>
+          <Text style={{ fontSize: 12.5, color: "#68617c", textAlign: "center" }}>{unavailableReason()}</Text>
+        </View>
+      </If>
+
+      <If when={!mediaUnavailable()}>
+      {/* 左上浮动一级 Tab：专辑 / 官方视频 / 官网精选 */}
+      <View class="flex-row items-center" style={{ ...FLOATING_GLASS, left: 12, top: 12, padding: 4, gap: 3 }}>
+        {availableTabs().map((item) => {
+          const active = activeTab() === item.key;
           return (
             <Button
-              accessibilityLabel={`albums-year-${item.key}`}
-              onPress={() => chooseYear(item.key)}
+              testID={`media-tab-${item.key}`}
+              accessibilityLabel={`media-tab-${item.key}`}
+              onPress={() => selectTab(item.key)}
               class={`items-center justify-center rounded-full ${MOTION_COLORS}`}
               style={{
                 height: fluidByHeight(windowSize().height, 28, 32),
@@ -270,8 +340,9 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
         })}
       </View>
 
-      {/* 右上 FloatingRefreshDock：随机播放 / 搜索 / 刷新，带文字胶囊 */}
+      {/* 右上 FloatingRefreshDock：专辑 tab 显示随机/搜索/刷新；视频 tab 仅显示刷新 */}
       <View class="flex-row items-center" style={{ ...FLOATING_GLASS, right: 12, top: 12, padding: 4, gap: 6 }}>
+        <If when={activeTab() === "albums"}>
         <Button
           accessibilityLabel="albums-random"
           onPress={randomPlay}
@@ -313,16 +384,16 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
           <Image src={UI_ICONS.search} style={{ width: 14, height: 14, tintColor: searchOpen() ? "#ffffff" : "#564aa6" }} />
           <Text style={{ fontSize: 12, fontWeight: 600, color: searchOpen() ? "#ffffff" : "#564aa6" }}>搜索</Text>
         </Button>
+        </If>
         <FloatingRefreshButton
           accessibilityLabel="albums-refresh"
-          onPress={() => { void refreshAlbums(); }}
-          disabled={loading()}
-          loading={loading()}
+          onPress={refreshActiveTab}
+          disabled={activeTab() === "albums" && loading()}
+          loading={activeTab() === "albums" && loading()}
         />
       </View>
 
-      {/* 单曲搜索框：贴右上 Dock 下方，Esc 关闭；没有独立关闭钮，搜索开关负责开关 */}
-      <If when={searchOpen()}>
+      <If when={activeTab() === "albums" && searchOpen()}>
         <View
           style={{
             position: "absolute",
@@ -384,6 +455,7 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
         </View>
       </If>
 
+      <View style={{ flex: 1, minHeight: 0, display: activeTab() === "albums" ? "flex" : "none", flexDirection: "column" }}>
       <Scroll
         ref={(instance) => { scrollRef = instance; }}
         class="flex-1 min-h-0"
@@ -494,13 +566,68 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
 
         {/* 正常专辑网格 */}
         <If when={!searchOpen()}>
-          <View style={{ paddingLeft: metrics().paddingX, paddingRight: metrics().paddingX, paddingTop: metrics().tabbarTop, paddingBottom: 8 + dockReserve(metrics().height) }}>
+          <View style={{ paddingLeft: metrics().paddingX, paddingRight: metrics().paddingX, paddingTop: 62, paddingBottom: 8 + dockReserve(metrics().height) }}>
+            <If when={albums().length > 0}>
+              <MediaFilterBar
+                testPrefix="albums-filter"
+                primary={() => ({
+                  label: "年份",
+                  allKey: "all",
+                  value: year(),
+                  options: albumYearOptions(albums()).map((opt) => ({ key: opt.key, label: opt.label })),
+                  defaultAccent: "#7467c7",
+                  maxInline: 6,
+                })}
+                secondary={() => ({
+                  label: "类型",
+                  allKey: "all",
+                  value: tag(),
+                  options: [
+                    { key: "all", label: "全部" },
+                    { key: "zj", label: "专辑" },
+                    { key: "ep", label: "EP" },
+                    { key: "sg", label: "单曲" },
+                  ],
+                  defaultAccent: "#7467c7",
+                  maxInline: 4,
+                })}
+                onSelectPrimary={(key) => year.set(key)}
+                onSelectSecondary={(key) => tag.set(key)}
+                onReset={() => {
+                  year.set("all");
+                  tag.set("all");
+                }}
+              />
+            </If>
+            <If when={error() !== "" && catalog() !== null}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  marginBottom: 10,
+                  paddingLeft: 12,
+                  paddingRight: 12,
+                  paddingTop: 8,
+                  paddingBottom: 8,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: "rgba(116,103,199,0.28)",
+                  backgroundColor: "rgba(116,103,199,0.08)",
+                }}
+              >
+                <Text style={{ fontSize: 12, color: "#564aa6" }}>刷新失败，当前显示上次缓存的内容</Text>
+                <Button onPress={() => { void refreshAlbums(); }} style={{ padding: 0, backgroundColor: "transparent" }}>
+                  <Text style={{ fontSize: 12, fontWeight: 600, color: "#564aa6" }}>重试</Text>
+                </Button>
+              </View>
+            </If>
             {/* 首次读取：8 张专辑骨架 */}
             <If when={catalog() === null && loading()}>
               <View testID="albums-skeleton" style={{ flexDirection: "column", gap: metrics().gap }}>
-                {skeletonRows().map((row, rowIndex) => (
+                {skeletonRows().map((row) => (
                   <View style={{ flexDirection: "row", gap: metrics().gap }}>
-                    {row.map((index) => (
+                    {row.map(() => (
                       <View
                         class="flex-row items-center"
                         style={{
@@ -764,6 +891,19 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
           </View>
         </If>
       </Scroll>
+      </View>
+
+      <If when={videosMounted() && mediaConfig().tabs.videos}>
+        <View style={{ flex: 1, minHeight: 0, display: activeTab() === "videos" ? "flex" : "none", flexDirection: "column" }}>
+          <OfficialVideosPanel store={props.store} registerRefresh={(fn) => { refreshVideosFn = fn; }} />
+        </View>
+      </If>
+
+      <If when={siteMounted() && mediaConfig().tabs.site}>
+        <View style={{ flex: 1, minHeight: 0, display: activeTab() === "site" ? "flex" : "none", flexDirection: "column" }}>
+          <OfficialSiteVideosPanel store={props.store} registerRefresh={(fn) => { refreshSiteFn = fn; }} />
+        </View>
+      </If>
 
       <If when={selectedAlbum() !== null}>
         <AlbumDetailModal
@@ -778,6 +918,7 @@ export function AlbumsPage(props: { store: AppStore; player: AlbumPlayerControll
           onNext={() => stepAlbum(1)}
           onClose={closeAlbum}
         />
+      </If>
       </If>
     </View>
   );

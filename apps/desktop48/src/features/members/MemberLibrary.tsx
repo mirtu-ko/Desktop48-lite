@@ -632,7 +632,6 @@ export function MemberLibrary(props: {
     const followState = () => props.store.follows.status(member.userId);
     const topThree = rank >= 1 && rank <= 3;
     const crownColor = topThree ? "#f5b400" : accent;
-    const rankInk = readableInk(crownColor);
     const showActions = () => hovered() || member.followed || member.blocked;
     // 参照原版：关注钮常驻仅针对「已关注且未屏蔽」的金星，屏蔽钮常驻仅针对已屏蔽；其余只在悬浮整卡时露出。
     const showFollowAction = () => hovered() || (member.followed && !member.blocked);

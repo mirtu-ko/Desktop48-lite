@@ -8,7 +8,7 @@
 //! 持久化 `<dataDir>/pocket48-unread/<accountId>.json`（与旧 Tauri 同格式，camelCase 字段；
 //! 坏档按空状态回退）。旧版单文件 `pocket48-unread.json` 在首个激活账号挂载时迁入。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -54,6 +54,66 @@ const EMPTY_TTL_MS: i64 = 30 * 60 * 1000;
 const OFFICIAL_POCKET_USER_ID: &str = "121569667";
 const UNREAD_DIR: &str = "pocket48-unread";
 const UNREAD_FILE: &str = "pocket48-unread.json";
+/// 实时推送进入未读后，HTTP 消息页短暂落后时的水位保护宽限。
+const PUSH_HTTP_GRACE_MS: i64 = 60_000;
+
+/// 统一秒/毫秒时间戳并过滤超过 120 秒陈旧或超前 10 秒以上的消息。
+pub fn normalize_fresh_timestamp(raw_time: i64, now: i64) -> Option<i64> {
+    if raw_time <= 0 {
+        return Some(now);
+    }
+    let msg_time = if raw_time < 1_000_000_000_000 {
+        raw_time.saturating_mul(1000)
+    } else {
+        raw_time
+    };
+    if msg_time > now + 10_000 || now.saturating_sub(msg_time) > 120_000 {
+        None
+    } else {
+        Some(msg_time)
+    }
+}
+
+/// 有界 FIFO 去重集：容量满时按最早插入顺序逐条淘汰，保留最近记录。
+pub struct BoundedIdSet {
+    max_len: usize,
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedIdSet {
+    pub fn new(max_len: usize) -> Self {
+        Self {
+            max_len: max_len.max(1),
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.set.contains(key)
+    }
+
+    pub fn insert(&mut self, key: String) -> bool {
+        if !self.set.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.set.len() > self.max_len {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+}
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -83,6 +143,64 @@ pub struct ClosedChannelInfo {
     pub server_id: String,
 }
 
+/// 成员提醒偏好：大房间房主发言 / 小房间房主发言 / 个人开播。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketRoomAlerts {
+    pub room: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small: Option<bool>,
+    pub live: bool,
+}
+
+/// 设置页提醒管理列表的一行；name 由渲染层或后端成员名录补齐。
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PocketRoomAlertMember {
+    pub user_id: i64,
+    pub name: String,
+    pub small_unlocked: bool,
+}
+
+/// 后台提醒与实时未读订阅目标（大/小房间）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomAlertTarget {
+    pub user_id: i64,
+    pub kind: &'static str,
+    pub server_id: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub notify_message: bool,
+}
+
+impl RoomAlertTarget {
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.user_id, self.kind)
+    }
+}
+
+/// 一条实时推送进入未读后的结果：立即计数、观看中暂存、忽略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushRecordOutcome {
+    Ignored,
+    Counted,
+    Buffered,
+}
+
+#[derive(Clone, Debug)]
+struct PendingViewedMessage {
+    channel_id: String,
+    mark: ReadMark,
+    count: i64,
+}
+
+#[derive(Clone, Debug)]
+struct ViewedRoom {
+    user_id: i64,
+    kind: String,
+    pending: Option<PendingViewedMessage>,
+}
+
 /// 全量未读快照（`rooms` 只含 `count > 0` 的成员）。
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +208,16 @@ pub struct UnreadBatch {
     pub rooms: BTreeMap<String, UnreadRoomState>,
     pub previews: Vec<RoomLastMessage>,
     pub closed_channels: Vec<ClosedChannelInfo>,
+    #[serde(default)]
+    pub alerts: BTreeMap<String, PocketRoomAlerts>,
+}
+
+/// 一键已读结果：清掉的房间数（成员维度）与频道数。
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkAllReadResult {
+    pub rooms: usize,
+    pub channels: usize,
 }
 
 /// 已读水位：渲染层用它定位「未读分割线」。
@@ -146,11 +274,20 @@ struct ClosedChannel {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct StoredUnread {
+    /// 口袋身份 userId → { 成员 userId → 提醒偏好 }；同账号大小号各自独立。
+    #[serde(default)]
+    alerts_by_user_id: BTreeMap<String, BTreeMap<String, PocketRoomAlerts>>,
     #[serde(default)]
     channels: BTreeMap<String, StoredChannel>,
     /// 小房间（暗号 / 门禁频道）归属：userId → 频道。
     #[serde(default)]
     small_channels: BTreeMap<String, StoredChannel>,
+    /// 已知频道名称缓存：channelId → channelName（供后台通知标题使用）。
+    #[serde(default)]
+    channel_names: BTreeMap<String, String>,
+    /// 小房间关闭标记：channelId → closed。
+    #[serde(default)]
+    small_channel_closed: BTreeMap<String, bool>,
     /// 频道归属反查缓存：channelId → { ownerId, resolvedAt }。
     #[serde(default)]
     room_owners: BTreeMap<String, RoomOwnerCache>,
@@ -159,6 +296,9 @@ struct StoredUnread {
     closed_channel_map: BTreeMap<String, ClosedChannel>,
     #[serde(default)]
     read_marks: BTreeMap<String, ReadMark>,
+    /// 最近一条实时推送确认到的位置；HTTP 探测追平前保护推送计数。
+    #[serde(default)]
+    pushed_marks: BTreeMap<String, ReadMark>,
     /// 触发锚：channelId → 上一轮预览的身份键。
     #[serde(default)]
     seen_keys: BTreeMap<String, String>,
@@ -172,6 +312,17 @@ struct StoredUnread {
     /// `mark_read` 对齐水位失败的频道：下一轮探测先对齐水位再计数。
     #[serde(default)]
     pending_align: std::collections::BTreeSet<String>,
+}
+
+fn small_channel_alert_ready(state: &StoredUnread, channel: &StoredChannel) -> bool {
+    !channel.channel_id.is_empty()
+        && !channel.server_id.is_empty()
+        && channel.gate.is_none()
+        && !state
+            .small_channel_closed
+            .get(&channel.channel_id)
+            .copied()
+            .unwrap_or(false)
 }
 
 struct ProbeCandidate {
@@ -198,6 +349,12 @@ struct UnreadTracker {
     ticking: Mutex<bool>,
     /// 当前是否仍是激活账号的未读状态：切走后的在途轮询只改旧内存，不落盘。
     active: AtomicBool,
+    /// 当前激活的口袋身份 userId（同账号可切大/小号）；用于提醒偏好分组。
+    identity: Mutex<String>,
+    /// 本进程内实时推送消息 ID 去重。
+    push_seen: Mutex<BoundedIdSet>,
+    /// 当前窗口正在观看且已就绪的房间；推送先暂存，贴底确认后清零。
+    viewing: Mutex<Option<ViewedRoom>>,
 }
 
 type ProbeCallResult =
@@ -242,6 +399,9 @@ impl UnreadTracker {
             probe_round: AtomicUsize::new(0),
             ticking: Mutex::new(false),
             active: AtomicBool::new(true),
+            identity: Mutex::new(String::new()),
+            push_seen: Mutex::new(BoundedIdSet::new(8192)),
+            viewing: Mutex::new(None),
         }
     }
 
@@ -259,8 +419,29 @@ impl UnreadTracker {
             .unwrap_or(0)
     }
 
+    fn forget_channel_runtime(&self, channel_id: &str) {
+        if channel_id.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.probe_at.lock() {
+            map.remove(channel_id);
+        }
+        if let Ok(mut map) = self.access_denied_until.lock() {
+            map.remove(channel_id);
+        }
+        if let Ok(mut map) = self.mark_epoch.lock() {
+            let epoch = map.entry(channel_id.to_string()).or_insert(0);
+            *epoch = epoch.wrapping_add(1);
+        }
+    }
+
     fn snapshot(&self) -> UnreadBatch {
         let guard = self.lock();
+        let identity = self
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         UnreadBatch {
             rooms: aggregate(&guard),
             previews: guard.previews.clone(),
@@ -272,6 +453,11 @@ impl UnreadTracker {
                     server_id: info.server_id.clone(),
                 })
                 .collect(),
+            alerts: guard
+                .alerts_by_user_id
+                .get(&identity)
+                .cloned()
+                .unwrap_or_default(),
         }
     }
 
@@ -313,16 +499,22 @@ impl UnreadTracker {
         if let Ok(mut map) = self.access_denied_until.lock() {
             map.clear();
         }
+        if let Ok(mut seen) = self.push_seen.lock() {
+            seen.clear();
+        }
+        self.clear_viewing_state();
         self.probe_round.store(0, Ordering::Relaxed);
         let changed = {
             let mut guard = self.lock();
             let had = !guard.unread_channels.is_empty()
                 || !guard.read_marks.is_empty()
+                || !guard.pushed_marks.is_empty()
                 || !guard.seen_keys.is_empty()
                 || !guard.pending_align.is_empty()
                 || !guard.previews.is_empty();
             guard.unread_channels.clear();
             guard.read_marks.clear();
+            guard.pushed_marks.clear();
             guard.seen_keys.clear();
             guard.pending_align.clear();
             guard.previews.clear();
@@ -584,7 +776,8 @@ impl UnreadTracker {
                 );
                 continue;
             }
-            let mut found: HashMap<String, (String, String)> = HashMap::new();
+            let mut found: HashMap<String, (String, Option<String>, Option<String>)> =
+                HashMap::new();
             for candidate in &list {
                 if candidate.channel_id.is_empty() || main_channels.contains(&candidate.channel_id)
                 {
@@ -610,6 +803,8 @@ impl UnreadTracker {
                 {
                     continue;
                 }
+                let candidate_name = (!candidate.channel_name.trim().is_empty())
+                    .then(|| candidate.channel_name.trim().to_string());
                 match room_read::room_channel_owner(
                     client,
                     gate,
@@ -619,7 +814,17 @@ impl UnreadTracker {
                 )
                 .await
                 {
-                    Ok(_) => {}
+                    Ok(info) => {
+                        if info.owner_id > 0 && info.owner_id.to_string() == owner_key {
+                            found.insert(
+                                owner_key,
+                                (candidate.channel_id.clone(), None, candidate_name),
+                            );
+                            if found.len() >= target_owners.len() {
+                                break;
+                            }
+                        }
+                    }
                     Err(err) => {
                         if err.is_login_expired() {
                             return Err(err.to_string());
@@ -629,7 +834,8 @@ impl UnreadTracker {
                                 owner_key,
                                 (
                                     candidate.channel_id.clone(),
-                                    room_gate.kind.as_str().to_string(),
+                                    Some(room_gate.kind.as_str().to_string()),
+                                    candidate_name,
                                 ),
                             );
                             if found.len() >= target_owners.len() {
@@ -645,14 +851,17 @@ impl UnreadTracker {
             let mut invalidated = false;
             {
                 let mut guard = self.lock();
-                for (owner_key, (channel_id, gate_kind)) in &found {
+                for (owner_key, (channel_id, gate_kind, ch_name)) in &found {
+                    if let Some(name) = ch_name {
+                        guard.channel_names.insert(channel_id.clone(), name.clone());
+                    }
                     let existing = guard.small_channels.get(owner_key).cloned();
                     if let Some(existing_ref) = &existing
                         && existing_ref.channel_id == *channel_id
                     {
-                        if existing_ref.gate.as_deref() != Some(gate_kind.as_str()) {
+                        if existing_ref.gate != *gate_kind {
                             if let Some(entry) = guard.small_channels.get_mut(owner_key) {
-                                entry.gate = Some(gate_kind.clone());
+                                entry.gate = gate_kind.clone();
                             }
                             dirty = true;
                         }
@@ -663,6 +872,7 @@ impl UnreadTracker {
                         .filter(|channel_id| !channel_id.is_empty());
                     if let Some(previous) = previous {
                         clear_channel_runtime(&mut guard, &previous);
+                        self.forget_channel_runtime(&previous);
                     }
                     guard.small_channels.insert(
                         owner_key.clone(),
@@ -672,7 +882,7 @@ impl UnreadTracker {
                             resolved_at: now_millis(),
                             fail_count: None,
                             negative_source: None,
-                            gate: Some(gate_kind.clone()),
+                            gate: gate_kind.clone(),
                         },
                     );
                     dirty = true;
@@ -1466,6 +1676,10 @@ impl UnreadTracker {
         let mut changed = false;
         let mut dirty = false;
         for chunk in candidates.chunks(PROBE_CONCURRENCY) {
+            let epochs: Vec<u64> = chunk
+                .iter()
+                .map(|candidate| self.current_epoch(&candidate.channel_id))
+                .collect();
             let results: Vec<ProbeCallResult> = match chunk {
                 [a] => vec![probe_request(client, gate, device_id, token, a).await],
                 [a, b] => {
@@ -1484,8 +1698,7 @@ impl UnreadTracker {
                     vec![first, second, third]
                 }
             };
-            for (candidate, result) in chunk.iter().zip(results) {
-                let epoch = self.current_epoch(&candidate.channel_id);
+            for ((candidate, result), epoch) in chunk.iter().zip(results).zip(epochs) {
                 match result {
                     Ok(Ok(page)) => {
                         // 探测在途期间发生过 mark_read：本轮结果基于旧水位，放弃写回。
@@ -1557,20 +1770,34 @@ impl UnreadTracker {
         if (was_pending_align || !guard.read_marks.contains_key(channel_id))
             && let Some(newest) = countable.first()
         {
-            guard.read_marks.insert(
-                channel_id.to_string(),
-                ReadMark {
-                    msg_time: newest.msg_time_ms,
-                    msg_id_server: newest.msg_id_server.clone(),
-                },
-            );
+            let candidate = ReadMark {
+                msg_time: newest.msg_time_ms,
+                msg_id_server: newest.msg_id_server.clone(),
+            };
+            let existing = guard.read_marks.get(channel_id).cloned();
+            if let Some(merged) = pick_newer_mark(existing, Some(candidate)) {
+                guard.read_marks.insert(channel_id.to_string(), merged);
+            }
         }
         let mark = guard
             .read_marks
             .get(channel_id)
             .cloned()
             .unwrap_or_default();
-        let (count, latest_time) = count_newer(&countable, &mark);
+        let (mut count, mut latest_time) = count_newer(&countable, &mark);
+        if let Some(pushed) = guard.pushed_marks.get(channel_id).cloned() {
+            let caught_up = latest_time >= pushed.msg_time
+                || (!pushed.msg_id_server.is_empty()
+                    && countable
+                        .iter()
+                        .any(|msg| msg.msg_id_server == pushed.msg_id_server));
+            if caught_up || now_millis().saturating_sub(pushed.msg_time) > PUSH_HTTP_GRACE_MS {
+                guard.pushed_marks.remove(channel_id);
+            } else if let Some(prev) = guard.unread_channels.get(channel_id) {
+                count = count.max(prev.count);
+                latest_time = latest_time.max(prev.latest_time);
+            }
+        }
         let before = guard.unread_channels.get(channel_id).cloned();
         let after = if count > 0 {
             Some(ChannelUnread { count, latest_time })
@@ -1712,9 +1939,13 @@ impl UnreadTracker {
             return Ok(None);
         };
         // 先递增世代号：在途探测回包落地后必须作废，否则刚标完的角标又会复活。
-        if let Ok(mut map) = self.mark_epoch.lock() {
-            *map.entry(channel.channel_id.clone()).or_insert(0) += 1;
-        }
+        let epoch = if let Ok(mut map) = self.mark_epoch.lock() {
+            let entry = map.entry(channel.channel_id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        } else {
+            0
+        };
         let previous = {
             let guard = self.lock();
             guard
@@ -1730,21 +1961,31 @@ impl UnreadTracker {
                     },
                 })
         };
+        let kind = if target == "small" { "small" } else { "room" };
+        let viewed_mark = self.take_viewed_mark(user_id, kind, &channel.channel_id);
         let had_unread = {
             let mut guard = self.lock();
             let had = guard
                 .unread_channels
                 .get(&channel.channel_id)
                 .map(|entry| entry.count > 0)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || viewed_mark.is_some();
             guard.unread_channels.remove(&channel.channel_id);
+            let pushed_mark = guard.pushed_marks.remove(&channel.channel_id);
+            let existing_mark = guard.read_marks.get(&channel.channel_id).cloned();
+            if let Some(best) =
+                pick_newer_mark(pick_newer_mark(existing_mark, pushed_mark), viewed_mark)
+            {
+                guard.read_marks.insert(channel.channel_id.clone(), best);
+            }
             had
         };
         self.persist();
         if !had_unread {
             return Ok(previous);
         }
-        // 把水位推到当下：拉一页最新消息，取最新一条。
+        // 把水位推到当下：拉一页最新消息，与本地已推进的推送/观看水位取最大，避免旧 HTTP 页倒退水位。
         match room_read::room_messages(
             client,
             gate,
@@ -1758,7 +1999,12 @@ impl UnreadTracker {
         .await
         {
             Ok(page) => {
-                let mark = match page.messages.first() {
+                if !self.active.load(Ordering::Acquire)
+                    || self.current_epoch(&channel.channel_id) != epoch
+                {
+                    return Ok(previous);
+                }
+                let http_mark = match page.messages.first() {
                     Some(message) => ReadMark {
                         msg_time: message.msg_time_ms,
                         msg_id_server: message.msg_id_server.clone(),
@@ -1770,12 +2016,25 @@ impl UnreadTracker {
                 };
                 {
                     let mut guard = self.lock();
-                    guard.read_marks.insert(channel.channel_id.clone(), mark);
+                    if !self.active.load(Ordering::Acquire)
+                        || self.current_epoch(&channel.channel_id) != epoch
+                    {
+                        return Ok(previous);
+                    }
+                    let existing = guard.read_marks.get(&channel.channel_id).cloned();
+                    if let Some(merged) = pick_newer_mark(existing, Some(http_mark)) {
+                        guard.read_marks.insert(channel.channel_id.clone(), merged);
+                    }
                     guard.pending_align.remove(&channel.channel_id);
                 }
                 self.persist();
             }
             Err(err) => {
+                if !self.active.load(Ordering::Acquire)
+                    || self.current_epoch(&channel.channel_id) != epoch
+                {
+                    return Ok(previous);
+                }
                 // 对齐失败挂起：下一轮检测先对齐水位再计数，免得刚读过的消息被当成未读复活。
                 {
                     let mut guard = self.lock();
@@ -1790,20 +2049,766 @@ impl UnreadTracker {
         }
         Ok(previous)
     }
+
+    /// 一键清空当前账号所有房间未读，并逐频道对齐已读水位（失败挂起下一轮补对齐）。
+    pub async fn mark_all_read(
+        &self,
+        client: &reqwest::Client,
+        gate: &NetGate,
+        device_id: &str,
+        token: &str,
+    ) -> Result<MarkAllReadResult, String> {
+        // 先结算当前正在观看房间的暂存缓冲，避免一键已读 2 秒后被 viewing.pending 刷回角标。
+        let viewed_pending = self.take_any_viewed_mark();
+        let (rooms, targets) = {
+            let mut guard = self.lock();
+            let mut channels_by_id: HashMap<String, StoredChannel> = HashMap::new();
+            for channel in guard.channels.values().chain(guard.small_channels.values()) {
+                if !channel.channel_id.is_empty() {
+                    channels_by_id.insert(channel.channel_id.clone(), channel.clone());
+                }
+            }
+            let mut target_ids: HashSet<String> = guard
+                .unread_channels
+                .iter()
+                .filter(|(_, entry)| entry.count > 0)
+                .map(|(channel_id, _)| channel_id.clone())
+                .collect();
+            if let Some((ref channel_id, _)) = viewed_pending {
+                target_ids.insert(channel_id.clone());
+            }
+            let targets: Vec<(String, Option<StoredChannel>)> = target_ids
+                .into_iter()
+                .map(|channel_id| {
+                    let ch = channels_by_id.get(&channel_id).cloned();
+                    (channel_id, ch)
+                })
+                .collect();
+            if targets.is_empty() {
+                return Ok(MarkAllReadResult::default());
+            }
+            let mut rooms = aggregate(&guard)
+                .values()
+                .filter(|entry| entry.count > 0)
+                .count();
+            if rooms == 0 && viewed_pending.is_some() {
+                rooms = 1;
+            }
+            for (channel_id, _) in &targets {
+                guard.unread_channels.remove(channel_id);
+                let pushed_mark = guard.pushed_marks.remove(channel_id);
+                let existing_mark = guard.read_marks.get(channel_id).cloned();
+                let viewed_mark = viewed_pending
+                    .as_ref()
+                    .filter(|(cid, _)| cid == channel_id)
+                    .map(|(_, mark)| mark.clone());
+                if let Some(best) =
+                    pick_newer_mark(pick_newer_mark(existing_mark, pushed_mark), viewed_mark)
+                {
+                    guard.read_marks.insert(channel_id.clone(), best);
+                }
+            }
+            (rooms, targets)
+        };
+        let channels = targets.len();
+        let mut epochs = HashMap::with_capacity(targets.len());
+        if let Ok(mut map) = self.mark_epoch.lock() {
+            for (channel_id, _) in &targets {
+                let entry = map.entry(channel_id.clone()).or_insert(0);
+                *entry += 1;
+                epochs.insert(channel_id.clone(), *entry);
+            }
+        }
+        self.persist();
+        for (channel_id, channel) in targets {
+            if !self.active.load(Ordering::Acquire) {
+                break;
+            }
+            let expected_epoch = epochs.get(&channel_id).copied().unwrap_or(0);
+            let Some(channel) = channel else {
+                if self.current_epoch(&channel_id) == expected_epoch {
+                    self.lock().pending_align.insert(channel_id);
+                    self.persist();
+                }
+                continue;
+            };
+            match room_read::room_messages(
+                client,
+                gate,
+                device_id,
+                token,
+                &channel.channel_id,
+                &channel.server_id,
+                "homeowner",
+                0,
+            )
+            .await
+            {
+                Ok(page) => {
+                    if !self.active.load(Ordering::Acquire)
+                        || self.current_epoch(&channel.channel_id) != expected_epoch
+                    {
+                        continue;
+                    }
+                    let http_mark = match page.messages.first() {
+                        Some(message) => ReadMark {
+                            msg_time: message.msg_time_ms,
+                            msg_id_server: message.msg_id_server.clone(),
+                        },
+                        None => ReadMark {
+                            msg_time: now_millis(),
+                            msg_id_server: String::new(),
+                        },
+                    };
+                    {
+                        let mut guard = self.lock();
+                        if !self.active.load(Ordering::Acquire)
+                            || self.current_epoch(&channel.channel_id) != expected_epoch
+                        {
+                            continue;
+                        }
+                        let existing = guard.read_marks.get(&channel.channel_id).cloned();
+                        if let Some(merged) = pick_newer_mark(existing, Some(http_mark)) {
+                            guard.read_marks.insert(channel.channel_id.clone(), merged);
+                        }
+                        guard.seen_keys.remove(&channel.channel_id);
+                        guard.pending_align.remove(&channel.channel_id);
+                    }
+                    self.persist();
+                }
+                Err(err) => {
+                    if !self.active.load(Ordering::Acquire)
+                        || self.current_epoch(&channel.channel_id) != expected_epoch
+                    {
+                        continue;
+                    }
+                    {
+                        let mut guard = self.lock();
+                        guard.pending_align.insert(channel.channel_id.clone());
+                    }
+                    self.persist();
+                    crate::app_log_line!(
+                        "[unread] 一键已读后对齐水位失败（下一轮补对齐）channel={}: {err}",
+                        channel.channel_id
+                    );
+                }
+            }
+        }
+        Ok(MarkAllReadResult { rooms, channels })
+    }
 }
 
 fn clear_channel_runtime(state: &mut StoredUnread, channel_id: &str) {
     state.unread_channels.remove(channel_id);
     state.read_marks.remove(channel_id);
+    state.pushed_marks.remove(channel_id);
     state.seen_keys.remove(channel_id);
     state.pending_align.remove(channel_id);
     state.last_probe_at.remove(channel_id);
 }
 
+impl UnreadTracker {
+    fn set_active_identity(&self, identity: &str) {
+        let trimmed = identity.trim().to_string();
+        let changed = {
+            let mut guard = self
+                .identity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let was_different = !guard.is_empty() && !trimmed.is_empty() && *guard != trimmed;
+            *guard = trimmed;
+            was_different
+        };
+        if changed {
+            self.clear_account_unread();
+        }
+    }
+
+    fn set_room_alerts(&self, user_id: i64, prefs: PocketRoomAlerts) -> Result<(), String> {
+        if user_id <= 0 {
+            return Err("提醒设置无效".to_string());
+        }
+        let identity = self
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if identity.is_empty() {
+            return Err("请先登录口袋48账号".to_string());
+        }
+        let keep = prefs.room || prefs.live || prefs.small == Some(true);
+        {
+            let mut guard = self.lock();
+            if prefs.small == Some(true) {
+                let already_enabled = guard
+                    .alerts_by_user_id
+                    .get(&identity)
+                    .and_then(|group| group.get(&user_id.to_string()))
+                    .is_some_and(|old| old.small == Some(true));
+                if !already_enabled
+                    && !guard
+                        .small_channels
+                        .get(&user_id.to_string())
+                        .is_some_and(|ch| small_channel_alert_ready(&guard, ch))
+                {
+                    return Err("请先解锁该成员的小房间".to_string());
+                }
+            }
+            if keep {
+                guard
+                    .alerts_by_user_id
+                    .entry(identity.clone())
+                    .or_default()
+                    .insert(user_id.to_string(), prefs);
+            } else if let Some(group) = guard.alerts_by_user_id.get_mut(&identity) {
+                group.remove(&user_id.to_string());
+                if group.is_empty() {
+                    guard.alerts_by_user_id.remove(&identity);
+                }
+            }
+        }
+        self.persist();
+        Ok(())
+    }
+
+    fn room_alert_preferences(&self, user_id: i64) -> Option<PocketRoomAlerts> {
+        let identity = self
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        self.lock()
+            .alerts_by_user_id
+            .get(&identity)
+            .and_then(|group| group.get(&user_id.to_string()))
+            .cloned()
+    }
+
+    fn small_alert_channel(&self, user_id: i64) -> Option<(String, String)> {
+        let guard = self.lock();
+        let channel = guard.small_channels.get(&user_id.to_string())?;
+        small_channel_alert_ready(&guard, channel)
+            .then(|| (channel.server_id.clone(), channel.channel_id.clone()))
+    }
+
+    fn room_alert_members(&self) -> Vec<PocketRoomAlertMember> {
+        let identity = self
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let guard = self.lock();
+        let Some(alerts) = guard.alerts_by_user_id.get(&identity) else {
+            return Vec::new();
+        };
+        alerts
+            .iter()
+            .filter(|(_, prefs)| prefs.room || prefs.live || prefs.small == Some(true))
+            .filter_map(|(key, _)| {
+                let user_id = key.parse::<i64>().ok()?;
+                let small_unlocked = guard
+                    .small_channels
+                    .get(key)
+                    .is_some_and(|ch| small_channel_alert_ready(&guard, ch));
+                Some(PocketRoomAlertMember {
+                    user_id,
+                    name: String::new(),
+                    small_unlocked,
+                })
+            })
+            .collect()
+    }
+
+    fn live_alert_user_ids(&self) -> Vec<i64> {
+        let identity = self
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let guard = self.lock();
+        let mut ids: Vec<i64> = guard
+            .alerts_by_user_id
+            .get(&identity)
+            .into_iter()
+            .flat_map(|alerts| alerts.iter())
+            .filter(|(_, prefs)| prefs.live)
+            .filter_map(|(key, _)| key.parse::<i64>().ok())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn push_targets(&self) -> Vec<RoomAlertTarget> {
+        let identity = self
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let guard = self.lock();
+        let prefs = guard.alerts_by_user_id.get(&identity);
+        let mut targets = Vec::new();
+        for (key, channel) in &guard.channels {
+            let Ok(user_id) = key.parse::<i64>() else {
+                continue;
+            };
+            if channel.channel_id.is_empty()
+                || channel.server_id.is_empty()
+                || guard.closed_channel_map.contains_key(&channel.channel_id)
+            {
+                continue;
+            }
+            targets.push(RoomAlertTarget {
+                user_id,
+                kind: "room",
+                server_id: channel.server_id.clone(),
+                channel_id: channel.channel_id.clone(),
+                channel_name: guard
+                    .channel_names
+                    .get(&channel.channel_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                notify_message: prefs
+                    .and_then(|group| group.get(key))
+                    .is_some_and(|item| item.room),
+            });
+        }
+        for (key, channel) in &guard.small_channels {
+            let Ok(user_id) = key.parse::<i64>() else {
+                continue;
+            };
+            if !small_channel_alert_ready(&guard, channel) {
+                continue;
+            }
+            targets.push(RoomAlertTarget {
+                user_id,
+                kind: "small",
+                server_id: channel.server_id.clone(),
+                channel_id: channel.channel_id.clone(),
+                channel_name: guard
+                    .channel_names
+                    .get(&channel.channel_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                notify_message: prefs
+                    .and_then(|group| group.get(key))
+                    .is_some_and(|item| item.small == Some(true)),
+            });
+        }
+        targets.sort_by(|a, b| {
+            b.notify_message
+                .cmp(&a.notify_message)
+                .then_with(|| a.key().cmp(&b.key()))
+        });
+        targets
+    }
+
+    fn remember_channel_name(&self, channel_id: &str, name: &str) -> bool {
+        let channel_id = channel_id.trim();
+        let name = name.trim();
+        if channel_id.is_empty() || name.is_empty() {
+            return false;
+        }
+        let changed = {
+            let mut guard = self.lock();
+            if guard.channel_names.get(channel_id).map(String::as_str) == Some(name) {
+                false
+            } else {
+                guard
+                    .channel_names
+                    .insert(channel_id.to_string(), name.to_string());
+                true
+            }
+        };
+        if changed {
+            self.persist();
+        }
+        changed
+    }
+
+    fn sync_small_channel_state(
+        &self,
+        user_id: Option<i64>,
+        server_id: &str,
+        channel_id: &str,
+        channel_name: &str,
+        gate: Option<&str>,
+        closed: Option<bool>,
+    ) {
+        let channel_id = channel_id.trim();
+        if channel_id.is_empty() {
+            return;
+        }
+        let mut dirty = false;
+        {
+            let mut guard = self.lock();
+            if !channel_name.trim().is_empty() {
+                let name = channel_name.trim().to_string();
+                if guard.channel_names.get(channel_id) != Some(&name) {
+                    guard.channel_names.insert(channel_id.to_string(), name);
+                    dirty = true;
+                }
+            }
+            if let Some(is_closed) = closed
+                && guard.small_channel_closed.get(channel_id).copied() != Some(is_closed)
+            {
+                guard
+                    .small_channel_closed
+                    .insert(channel_id.to_string(), is_closed);
+                dirty = true;
+            }
+            let gate_val = gate.filter(|g| !g.is_empty()).map(str::to_string);
+            let mut matched = false;
+            for entry in guard.small_channels.values_mut() {
+                if entry.channel_id == channel_id {
+                    matched = true;
+                    if entry.gate != gate_val {
+                        entry.gate = gate_val.clone();
+                        dirty = true;
+                    }
+                    if !server_id.trim().is_empty() && entry.server_id.is_empty() {
+                        entry.server_id = server_id.trim().to_string();
+                        dirty = true;
+                    }
+                }
+            }
+            if !matched
+                && let Some(uid) = user_id.filter(|id| *id > 0)
+                && !server_id.trim().is_empty()
+            {
+                let key = uid.to_string();
+                let is_main = guard
+                    .channels
+                    .get(&key)
+                    .is_some_and(|ch| ch.channel_id == channel_id);
+                if !is_main {
+                    guard.small_channels.insert(
+                        key,
+                        StoredChannel {
+                            server_id: server_id.trim().to_string(),
+                            channel_id: channel_id.to_string(),
+                            resolved_at: now_millis(),
+                            fail_count: None,
+                            negative_source: None,
+                            gate: gate_val,
+                        },
+                    );
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            self.persist();
+        }
+    }
+
+    fn record_push_message(
+        &self,
+        channel_id: &str,
+        sender_user_id: i64,
+        msg_id_server: &str,
+        msg_id_client: &str,
+        raw_time: i64,
+    ) -> PushRecordOutcome {
+        if channel_id.is_empty()
+            || sender_user_id <= 0
+            || sender_user_id.to_string() == OFFICIAL_POCKET_USER_ID
+        {
+            return PushRecordOutcome::Ignored;
+        }
+        let now = now_millis();
+        let Some(msg_time) = normalize_fresh_timestamp(raw_time, now) else {
+            return PushRecordOutcome::Ignored;
+        };
+        let msg_id_server = match msg_id_server.trim() {
+            "0" => "",
+            id => id,
+        };
+        let msg_id_client = match msg_id_client.trim() {
+            "0" => "",
+            id => id,
+        };
+        if msg_id_server.is_empty() && msg_id_client.is_empty() {
+            return PushRecordOutcome::Ignored;
+        }
+        let sender_key = sender_user_id.to_string();
+        let ids: Vec<String> = [("s", msg_id_server), ("c", msg_id_client)]
+            .into_iter()
+            .filter(|(_, id)| !id.is_empty())
+            .map(|(kind, id)| format!("{channel_id}:{kind}:{id}"))
+            .collect();
+        let kind = {
+            let guard = self.lock();
+            let big = guard.channels.get(&sender_key).is_some_and(|channel| {
+                channel.channel_id == channel_id
+                    && !guard.closed_channel_map.contains_key(channel_id)
+            });
+            let small = guard
+                .small_channels
+                .get(&sender_key)
+                .is_some_and(|channel| {
+                    channel.channel_id == channel_id && small_channel_alert_ready(&guard, channel)
+                });
+            if big {
+                "room"
+            } else if small {
+                "small"
+            } else {
+                return PushRecordOutcome::Ignored;
+            }
+        };
+        {
+            let Ok(mut seen) = self.push_seen.lock() else {
+                return PushRecordOutcome::Ignored;
+            };
+            if ids.iter().any(|id| seen.contains(id)) {
+                return PushRecordOutcome::Ignored;
+            }
+            for id in &ids {
+                seen.insert(id.clone());
+            }
+        }
+        let pushed = ReadMark {
+            msg_time,
+            msg_id_server: msg_id_server.to_string(),
+        };
+        {
+            let mut viewing = self
+                .viewing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(room) = viewing.as_mut()
+                && room.user_id == sender_user_id
+                && room.kind == kind
+            {
+                let entry = room.pending.get_or_insert_with(|| PendingViewedMessage {
+                    channel_id: channel_id.to_string(),
+                    mark: pushed.clone(),
+                    count: 0,
+                });
+                if entry.channel_id != channel_id {
+                    *entry = PendingViewedMessage {
+                        channel_id: channel_id.to_string(),
+                        mark: pushed.clone(),
+                        count: 0,
+                    };
+                }
+                entry.count = (entry.count + 1).min(room_read::ROOM_MESSAGE_LIMIT);
+                if pushed.msg_time > entry.mark.msg_time
+                    || (pushed.msg_time == entry.mark.msg_time
+                        && pushed.msg_id_server > entry.mark.msg_id_server)
+                {
+                    entry.mark = pushed;
+                }
+                if let Ok(mut epochs) = self.mark_epoch.lock() {
+                    *epochs.entry(channel_id.to_string()).or_insert(0) += 1;
+                }
+                return PushRecordOutcome::Buffered;
+            }
+        }
+        if self.add_pushed_unread(sender_user_id, kind, channel_id, pushed, 1) {
+            PushRecordOutcome::Counted
+        } else {
+            PushRecordOutcome::Ignored
+        }
+    }
+
+    fn add_pushed_unread(
+        &self,
+        user_id: i64,
+        kind: &str,
+        channel_id: &str,
+        pushed: ReadMark,
+        count: i64,
+    ) -> bool {
+        let user_key = user_id.to_string();
+        let mut guard = self.lock();
+        let channel_ok = if kind == "small" {
+            guard.small_channels.get(&user_key).is_some_and(|channel| {
+                channel.channel_id == channel_id && small_channel_alert_ready(&guard, channel)
+            })
+        } else {
+            guard.channels.get(&user_key).is_some_and(|channel| {
+                channel.channel_id == channel_id
+                    && !guard.closed_channel_map.contains_key(channel_id)
+            })
+        };
+        if !channel_ok || guard.pending_align.contains(channel_id) {
+            return false;
+        }
+        let mark = guard.read_marks.get(channel_id).cloned().or_else(|| {
+            let mark = ReadMark {
+                msg_time: pushed.msg_time.saturating_sub(1),
+                msg_id_server: String::new(),
+            };
+            guard
+                .read_marks
+                .insert(channel_id.to_string(), mark.clone());
+            Some(mark)
+        });
+        let Some(mark) = mark else {
+            return false;
+        };
+        let pushed_id = pushed.msg_id_server.as_str();
+        let same_time = pushed.msg_time == mark.msg_time;
+        if pushed.msg_time < mark.msg_time
+            || (same_time
+                && (pushed_id.is_empty()
+                    || mark.msg_id_server.is_empty()
+                    || pushed_id == mark.msg_id_server))
+        {
+            return false;
+        }
+        if let Ok(mut epochs) = self.mark_epoch.lock() {
+            *epochs.entry(channel_id.to_string()).or_insert(0) += 1;
+        }
+        let entry = guard
+            .unread_channels
+            .entry(channel_id.to_string())
+            .or_insert(ChannelUnread {
+                count: 0,
+                latest_time: 0,
+            });
+        entry.count = entry
+            .count
+            .saturating_add(count)
+            .min(room_read::ROOM_MESSAGE_LIMIT);
+        if pushed.msg_time >= entry.latest_time {
+            entry.latest_time = pushed.msg_time;
+            guard.pushed_marks.insert(channel_id.to_string(), pushed);
+        }
+        drop(guard);
+        self.persist();
+        true
+    }
+
+    fn set_viewing(&self, user_id: Option<i64>, kind: &str) -> bool {
+        let kind = if kind == "small" { "small" } else { "room" };
+        let previous = {
+            let mut viewing = self
+                .viewing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let same = match (viewing.as_ref(), user_id) {
+                (Some(room), Some(id)) => room.user_id == id && room.kind == kind,
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                return false;
+            }
+            let next = user_id.map(|id| ViewedRoom {
+                user_id: id,
+                kind: kind.to_string(),
+                pending: None,
+            });
+            std::mem::replace(&mut *viewing, next)
+        };
+        let Some(old) = previous else {
+            return false;
+        };
+        let Some(pending) = old.pending else {
+            return false;
+        };
+        self.add_pushed_unread(
+            old.user_id,
+            &old.kind,
+            &pending.channel_id,
+            pending.mark,
+            pending.count,
+        )
+    }
+
+    fn flush_viewing(&self) -> bool {
+        let (user_id, kind, pending) = {
+            let mut viewing = self
+                .viewing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(room) = viewing.as_mut() else {
+                return false;
+            };
+            let Some(pending) = room.pending.take() else {
+                return false;
+            };
+            (room.user_id, room.kind.clone(), pending)
+        };
+        self.add_pushed_unread(
+            user_id,
+            &kind,
+            &pending.channel_id,
+            pending.mark,
+            pending.count,
+        )
+    }
+
+    fn take_viewed_mark(&self, user_id: i64, kind: &str, channel_id: &str) -> Option<ReadMark> {
+        let mut viewing = self
+            .viewing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let room = viewing.as_mut()?;
+        if room.user_id != user_id || room.kind != kind {
+            return None;
+        }
+        let pending = room.pending.as_ref()?;
+        if pending.channel_id != channel_id {
+            return None;
+        }
+        room.pending.take().map(|item| item.mark)
+    }
+
+    fn take_any_viewed_mark(&self) -> Option<(String, ReadMark)> {
+        let mut viewing = self
+            .viewing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let room = viewing.as_mut()?;
+        room.pending.take().map(|item| (item.channel_id, item.mark))
+    }
+
+    fn clear_viewing_state(&self) {
+        if let Ok(mut viewing) = self.viewing.lock() {
+            *viewing = None;
+        }
+    }
+}
+
+/// 合并两条已读水位，始终保留更新的水位（避免较旧的 HTTP 页覆盖领先的推送/观看水位）。
+fn pick_newer_mark(current: Option<ReadMark>, candidate: Option<ReadMark>) -> Option<ReadMark> {
+    match (current, candidate) {
+        (None, None) => None,
+        (Some(mark), None) | (None, Some(mark)) => Some(mark),
+        (Some(left), Some(right)) => {
+            let candidate_is_newer = right.msg_time > left.msg_time
+                || (right.msg_time == left.msg_time
+                    && has_newer_msg_id(&right.msg_id_server, &left.msg_id_server));
+            Some(if candidate_is_newer { right } else { left })
+        }
+    }
+}
+
+fn has_newer_msg_id(candidate: &str, current: &str) -> bool {
+    let candidate = candidate.trim();
+    let current = current.trim();
+    if candidate.is_empty() || candidate == "0" {
+        return false;
+    }
+    if current.is_empty() || current == "0" {
+        return true;
+    }
+    if candidate.bytes().all(|b| b.is_ascii_digit()) && current.bytes().all(|b| b.is_ascii_digit())
+    {
+        let candidate = candidate.trim_start_matches('0');
+        let current = current.trim_start_matches('0');
+        return (candidate.len(), candidate) > (current.len(), current);
+    }
+    candidate > current
+}
+
 /// 数出比已读水位更新的条数（列表按时间倒序，最新在前）。
 ///
-/// 优先按 `msgIdServer` 定位水位那条：找到则其前面的都是未读；找不到说明水位那条已沉到
-/// 本页之外，整页都比它新，封顶一页条数（渲染层据此显示 50+）。否则退回按时间比较。
+/// 优先按 `msgIdServer` 定位水位那条：找到则其前面的都是未读；找不到时只统计时间或
+/// server id 比水位更新的消息，避免落后的 HTTP 页把已读消息重新计入。没有 id 时按时间比较。
 fn count_newer(messages: &[&RoomMessage], mark: &ReadMark) -> (i64, i64) {
     if messages.is_empty() {
         return (0, 0);
@@ -1814,14 +2819,21 @@ fn count_newer(messages: &[&RoomMessage], mark: &ReadMark) -> (i64, i64) {
     let use_id =
         !mark_id.is_empty() && mark_id != "0" && !messages[0].msg_id_server.trim().is_empty();
     if use_id {
-        let count = match messages
+        if let Some(index) = messages
             .iter()
             .position(|message| message.msg_id_server.trim() == mark_id)
         {
-            Some(index) => index as i64,
-            None => messages.len().min(limit as usize) as i64,
-        };
-        return (count, latest);
+            return (index as i64, latest);
+        }
+        let newer = messages
+            .iter()
+            .filter(|message| {
+                message.msg_time_ms > mark.msg_time
+                    || (message.msg_time_ms == mark.msg_time
+                        && has_newer_msg_id(&message.msg_id_server, mark_id))
+            })
+            .count() as i64;
+        return (newer.min(limit), latest);
     }
     let newer = messages
         .iter()
@@ -1965,25 +2977,166 @@ impl UnreadStore {
 
     /// 设置当前未读所属账号（`None` = 未登录 / 游客态）。
     pub fn set_active_account(&self, account_id: Option<String>) {
+        self.set_active_account_with_identity(account_id, None);
+    }
+
+    /// 设置当前未读所属账号与口袋身份 userId（大/小号切换会更新 identity）。
+    pub fn set_active_account_with_identity(
+        &self,
+        account_id: Option<String>,
+        identity: Option<String>,
+    ) {
         let mut state = self
             .current
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let next = account_id.filter(|id| !id.is_empty());
+        let next_identity = identity.unwrap_or_default();
         if state.account_id == next && (next.is_none() || state.account.is_some()) {
+            if let Some(account) = &state.account
+                && !next_identity.is_empty()
+            {
+                account.set_active_identity(&next_identity);
+            }
             return;
         }
         if let Some(old) = state.account.take() {
             old.active.store(false, Ordering::SeqCst);
+            old.clear_viewing_state();
         }
         if let Some(id) = next {
             let account = self.load_account(&id);
+            account.set_active_identity(&next_identity);
             state.account_id = Some(id);
             state.account = Some(account);
         } else {
             state.account_id = None;
             state.account = None;
         }
+    }
+
+    pub fn set_active_identity(&self, identity: &str) {
+        if let Some(account) = self.current_account() {
+            account.set_active_identity(identity);
+        }
+    }
+
+    pub fn remove_account_unread(&self, account_id: &str) {
+        if account_id.is_empty() {
+            return;
+        }
+        let path = self.account_path(account_id);
+        let _ = fs::remove_file(&path);
+        let mut state = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.account_id.as_deref() == Some(account_id) {
+            if let Some(old) = state.account.take() {
+                old.active.store(false, Ordering::SeqCst);
+                old.clear_viewing_state();
+            }
+            state.account_id = None;
+        }
+    }
+
+    pub fn set_room_alerts(&self, user_id: i64, prefs: PocketRoomAlerts) -> Result<(), String> {
+        let account = self
+            .current_account()
+            .ok_or_else(|| "请先登录口袋48账号".to_string())?;
+        account.set_room_alerts(user_id, prefs)
+    }
+
+    pub fn room_alert_preferences(&self, user_id: i64) -> Option<PocketRoomAlerts> {
+        self.current_account()
+            .and_then(|account| account.room_alert_preferences(user_id))
+    }
+
+    pub fn small_alert_channel(&self, user_id: i64) -> Option<(String, String)> {
+        self.current_account()
+            .and_then(|account| account.small_alert_channel(user_id))
+    }
+
+    pub fn room_alert_members(&self) -> Vec<PocketRoomAlertMember> {
+        self.current_account()
+            .map(|account| account.room_alert_members())
+            .unwrap_or_default()
+    }
+
+    pub fn live_alert_user_ids(&self) -> Vec<i64> {
+        self.current_account()
+            .map(|account| account.live_alert_user_ids())
+            .unwrap_or_default()
+    }
+
+    pub fn push_targets(&self) -> Vec<RoomAlertTarget> {
+        self.current_account()
+            .map(|account| account.push_targets())
+            .unwrap_or_default()
+    }
+
+    pub fn alert_targets(&self) -> Vec<RoomAlertTarget> {
+        self.push_targets()
+            .into_iter()
+            .filter(|target| target.notify_message)
+            .collect()
+    }
+
+    pub fn remember_channel_name(&self, channel_id: &str, name: &str) -> bool {
+        self.current_account()
+            .is_some_and(|account| account.remember_channel_name(channel_id, name))
+    }
+
+    pub fn sync_small_channel_state(
+        &self,
+        user_id: Option<i64>,
+        server_id: &str,
+        channel_id: &str,
+        channel_name: &str,
+        gate: Option<&str>,
+        closed: Option<bool>,
+    ) {
+        if let Some(account) = self.current_account() {
+            account.sync_small_channel_state(
+                user_id,
+                server_id,
+                channel_id,
+                channel_name,
+                gate,
+                closed,
+            );
+        }
+    }
+
+    pub fn record_push_message(
+        &self,
+        channel_id: &str,
+        sender_user_id: i64,
+        msg_id_server: &str,
+        msg_id_client: &str,
+        raw_time: i64,
+    ) -> PushRecordOutcome {
+        self.current_account()
+            .map(|account| {
+                account.record_push_message(
+                    channel_id,
+                    sender_user_id,
+                    msg_id_server,
+                    msg_id_client,
+                    raw_time,
+                )
+            })
+            .unwrap_or(PushRecordOutcome::Ignored)
+    }
+
+    pub fn set_viewing(&self, user_id: Option<i64>, kind: &str) -> bool {
+        self.current_account()
+            .is_some_and(|account| account.set_viewing(user_id, kind))
+    }
+
+    pub fn flush_viewing(&self) -> bool {
+        self.current_account()
+            .is_some_and(|account| account.flush_viewing())
     }
 
     pub fn current_account_id(&self) -> Option<String> {
@@ -2089,6 +3242,20 @@ impl UnreadStore {
         Ok(changed || discovered)
     }
 
+    /// 一键已读当前账号所有房间未读，并逐频道对齐水位。
+    pub async fn mark_all_read(
+        &self,
+        client: &reqwest::Client,
+        gate: &NetGate,
+        device_id: &str,
+        token: &str,
+    ) -> Result<MarkAllReadResult, String> {
+        let Some(account) = self.current_account() else {
+            return Ok(MarkAllReadResult::default());
+        };
+        account.mark_all_read(client, gate, device_id, token).await
+    }
+
     /// 标记成员主房间已读；返回清零前的旧水位（无频道 / 无水位时为 `None`）。
     #[allow(clippy::too_many_arguments)]
     pub async fn mark_read(
@@ -2106,6 +3273,58 @@ impl UnreadStore {
         account
             .mark_read(client, gate, device_id, token, user_id, target)
             .await
+    }
+}
+
+/// 固定某一时刻的未读跟踪器，供后台提醒 tick 在切号后仍只写原账号。
+#[derive(Clone)]
+pub(crate) struct PinnedUnread {
+    tracker: Arc<UnreadTracker>,
+}
+
+impl UnreadStore {
+    pub(crate) fn pin_current(&self) -> Option<PinnedUnread> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .account
+            .clone()
+            .map(|tracker| PinnedUnread { tracker })
+    }
+}
+
+impl PinnedUnread {
+    pub(crate) fn push_targets(&self) -> Vec<RoomAlertTarget> {
+        self.tracker.push_targets()
+    }
+
+    pub(crate) fn live_alert_user_ids(&self) -> Vec<i64> {
+        self.tracker.live_alert_user_ids()
+    }
+
+    pub(crate) fn remember_channel_name(&self, channel_id: &str, name: &str) -> bool {
+        self.tracker.remember_channel_name(channel_id, name)
+    }
+
+    pub(crate) fn record_push_message(
+        &self,
+        channel_id: &str,
+        sender_user_id: i64,
+        msg_id_server: &str,
+        msg_id_client: &str,
+        raw_time: i64,
+    ) -> PushRecordOutcome {
+        self.tracker.record_push_message(
+            channel_id,
+            sender_user_id,
+            msg_id_server,
+            msg_id_client,
+            raw_time,
+        )
+    }
+
+    pub(crate) fn flush_viewing(&self) -> bool {
+        self.tracker.flush_viewing()
     }
 }
 
@@ -2191,6 +3410,12 @@ mod tests {
             msg_id_server: String::new(),
         };
         assert_eq!(count_newer(&refs, &mark), (2, 300));
+        // 水位不在旧页里且比旧页新时，不能把整页旧消息重新算成未读。
+        let mark = ReadMark {
+            msg_time: 300,
+            msg_id_server: "m4".to_string(),
+        };
+        assert_eq!(count_newer(&refs, &mark), (0, 300));
         assert_eq!(count_newer(&[], &ReadMark::default()), (0, 0));
     }
 
@@ -2233,6 +3458,24 @@ mod tests {
         let rooms = tracker.snapshot().rooms;
         assert_eq!(rooms["63"].count, 1);
         assert_eq!(rooms["63"].latest_time, 300);
+    }
+
+    #[test]
+    fn apply_probe_does_not_regress_mark_when_alignment_is_pending() {
+        let tracker = tracker_with(&[("63", "1", "c1")], &[("c1", 200, "m2")]);
+        tracker.lock().pending_align.insert("c1".to_string());
+        let stale = [message("m1", 200, "9"), message("m0", 100, "9")];
+        assert!(!tracker.apply_probe("c1", &stale));
+        assert_eq!(
+            tracker.lock().read_marks["c1"],
+            ReadMark {
+                msg_time: 200,
+                msg_id_server: "m2".to_string(),
+            }
+        );
+        let caught_up = [message("m2", 200, "9"), message("m1", 200, "9")];
+        assert!(!tracker.apply_probe("c1", &caught_up));
+        assert!(tracker.snapshot().rooms.is_empty());
     }
 
     #[test]
@@ -2721,5 +3964,162 @@ mod tests {
             .await
             .unwrap();
         assert!(room.is_none());
+    }
+
+    #[test]
+    fn room_alerts_preferences_and_members_reflect_small_unlock_state() {
+        let dir = temp_dir("alerts-prefs");
+        let store = UnreadStore::load(&dir);
+        store.set_active_account_with_identity(Some("acc1".to_string()), Some("1001".to_string()));
+        {
+            let account = store.current_account().unwrap();
+            account
+                .lock()
+                .channels
+                .insert("63".to_string(), stored_channel("srv1", "big-63"));
+        }
+        store.remember_channel_name("big-63", "小鞠的大房间");
+        store
+            .set_room_alerts(
+                63,
+                PocketRoomAlerts {
+                    room: true,
+                    small: Some(false),
+                    live: true,
+                },
+            )
+            .unwrap();
+
+        let snap = store.snapshot();
+        assert_eq!(
+            snap.alerts.get("63"),
+            Some(&PocketRoomAlerts {
+                room: true,
+                small: Some(false),
+                live: true,
+            })
+        );
+        assert_eq!(store.live_alert_user_ids(), vec![63]);
+
+        // 小房间尚未解锁时 smallUnlocked = false
+        {
+            let account = store.current_account().unwrap();
+            let mut ch = stored_channel("srv1", "small-63");
+            ch.gate = Some("question".to_string());
+            account.lock().small_channels.insert("63".to_string(), ch);
+        }
+        let members = store.room_alert_members();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].user_id, 63);
+        assert!(!members[0].small_unlocked);
+
+        // 同步小房间为已解锁（gate = None）后 smallUnlocked = true，且 push_targets 包含大小房间
+        store.sync_small_channel_state(Some(63), "srv1", "small-63", "秘密基地", None, Some(false));
+        let members = store.room_alert_members();
+        assert!(members[0].small_unlocked);
+        let targets = store.push_targets();
+        assert_eq!(targets.len(), 2);
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.kind == "room" && t.notify_message && t.channel_name == "小鞠的大房间")
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.kind == "small" && !t.notify_message && t.channel_name == "秘密基地")
+        );
+
+        // 首次锚定后收到推送计入未读；同一账号条目切换关联小号（identity 变化）时清空旧水位与未读计数
+        let t0 = now_millis();
+        store.current_account().unwrap().apply_probe(
+            "big-63",
+            &[RoomMessage {
+                msg_id_server: "m0".to_string(),
+                msg_time_ms: t0 - 5000,
+                kind: "text".to_string(),
+                text: "锚点".to_string(),
+                ..Default::default()
+            }],
+        );
+        store.record_push_message("big-63", 63, "m-1", "c-1", t0);
+        assert_eq!(store.snapshot().rooms["63"].big_count, 1);
+        store.set_active_account_with_identity(Some("acc1".to_string()), Some("1002".to_string()));
+        assert!(store.snapshot().rooms.is_empty());
+
+        store.remove_account_unread("acc1");
+        assert!(!dir.join(UNREAD_DIR).join("acc1.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_message_respects_viewing_buffer_and_http_grace_window() {
+        let dir = temp_dir("push-grace");
+        let store = UnreadStore::load(&dir);
+        store.set_active_account(Some("acc".to_string()));
+        {
+            let account = store.current_account().unwrap();
+            account
+                .lock()
+                .channels
+                .insert("63".to_string(), stored_channel("srv1", "big-63"));
+        }
+        let t0 = now_millis();
+
+        // 首次锚定水位
+        let anchor = RoomMessage {
+            msg_id_server: "m0".to_string(),
+            msg_time_ms: t0 - 10_000,
+            kind: "text".to_string(),
+            text: "锚点".to_string(),
+            ..Default::default()
+        };
+        let account = store.current_account().unwrap();
+        account.apply_probe("big-63", std::slice::from_ref(&anchor));
+
+        // 正在观看该房间：推送进入 viewing 缓冲，不立刻计入未读
+        store.set_viewing(Some(63), "room");
+        let outcome = store.record_push_message("big-63", 63, "m1", "c1", t0 - 1000);
+        assert_eq!(outcome, PushRecordOutcome::Buffered);
+        assert!(!store.snapshot().rooms.contains_key("63"));
+
+        // 超时冲刷后落入未读计数
+        assert!(store.flush_viewing());
+        assert_eq!(store.snapshot().rooms["63"].big_count, 1);
+
+        // 刚收到实时推送的宽限期内，HTTP 旧回包不能把未读清回 0
+        store.set_viewing(None, "room");
+        let outcome2 = store.record_push_message("big-63", 63, "m2", "c2", t0);
+        assert_eq!(outcome2, PushRecordOutcome::Counted);
+        assert_eq!(store.snapshot().rooms["63"].big_count, 2);
+        assert!(!account.apply_probe("big-63", &[anchor]));
+        assert_eq!(store.snapshot().rooms["63"].big_count, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_unread_session_stays_on_original_account() {
+        let dir = temp_dir("pin");
+        let store = UnreadStore::load(&dir);
+        store.set_active_account_with_identity(Some("acc1".to_string()), Some("1001".to_string()));
+        {
+            let account = store.current_account().unwrap();
+            account
+                .lock()
+                .channels
+                .insert("63".to_string(), stored_channel("srv1", "big-63"));
+        }
+        let pinned = store.pin_current().unwrap();
+        store.set_active_account_with_identity(Some("acc2".to_string()), Some("1002".to_string()));
+        assert_eq!(
+            pinned.record_push_message("big-63", 63, "m1", "c1", now_millis()),
+            PushRecordOutcome::Counted
+        );
+        assert!(store.snapshot().rooms.is_empty());
+
+        store.set_active_account_with_identity(Some("acc1".to_string()), Some("1001".to_string()));
+        assert!(store.snapshot().rooms.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

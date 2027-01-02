@@ -155,12 +155,6 @@ export function FanpaiComposer(props: {
     if (min > 0) costText.set(String(min));
   }
 
-  function resetForm() {
-    content.set("");
-    scope.set(1);
-    costText.set("1");
-  }
-
   function close() {
     if (submitting()) return;
     props.onClose();

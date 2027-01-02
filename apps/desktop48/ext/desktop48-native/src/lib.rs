@@ -1,4 +1,4 @@
-//! Native Rust exports for the Desktop48 lite NSH app.
+//! Native Rust exports for the Desktop48 Native NSH app.
 //!
 //! 这一层只是 nshm 适配：`dto` 把 `desktop48-core` 的领域模型转成 TSX 可见的
 //! `JsObject`，`backend` 里的 `Desktop48Backend` 负责数据目录装配与薄转发。业务规则
@@ -16,17 +16,19 @@ pub use dto::{
     BilibiliCookieValidation, BilibiliDanmakuBatch, BilibiliDanmakuEmote, BilibiliDanmakuItem,
     BilibiliFollowedRoom, BilibiliLiveErrorInfo, BilibiliLiveQuality, BilibiliLoginPoll,
     BilibiliLoginQr, BilibiliRoomInfo, CheckInResult, CreateBilibiliLiveStreamResult, DiagnoseItem,
-    DownloadedImage, FollowSyncResult, LinkedAccount, LinkedAccountList, LiveDetail, LiveFeed,
-    LiveItem, LivePlayback, LivePlaybackBundle, LiveReplay, LiveReplayBundle, LiveResult,
-    LiveResultTopUser, LiveResultUser, LiveStreamSession, MediaTask, MemberRecord, OfficialAccount,
-    PocketFanpaiCost, PocketFanpaiQuestionInput, PocketFanpaiResult, PocketFollowedIds,
-    PocketMessagePage, Recording, RoomAlbumDownloadProgress, RoomAlbumDownloadResult,
-    RoomAlbumDownloadSource, RoomAnswerResult, RoomChannel, RoomChannelRef, RoomGate, RoomMapEntry,
-    RoomMessage, RoomMessages, RoomOverview, RoomPermission, RoomQuestion, RoomRealtimeBatch,
-    RoomRealtimeStatus, RoomReplyTarget, RoomSendResult, RoomServerChannel, RoomServerDetail,
-    RoomServerIcon, RoomSmallChannel, Setting, ShowDetail, ShowFeed, ShowItem, ShowPage,
-    ShowStream, ShowTeam, SmsResult, Snapshot, SpeakPermission, UnreadBatch, UnreadClosedChannel,
-    UnreadPreview, UnreadReadMark, UnreadRoom, VerifyResult,
+    DownloadedImage, FollowSyncResult, GiftPendingReview, GiftQuantities, GiftSendResult,
+    LinkedAccount, LinkedAccountList, LiveDetail, LiveFeed, LiveGift, LiveGiftCatalog,
+    LiveGiftOrder, LiveItem, LivePlayback, LivePlaybackBundle, LiveReplay, LiveReplayBundle,
+    LiveResult, LiveResultTopUser, LiveResultUser, LiveStreamSession, MarkAllReadResult, MediaTask,
+    MemberRecord, OfficialAccount, PocketFanpaiCost, PocketFanpaiQuestionInput, PocketFanpaiResult,
+    PocketFollowedIds, PocketMessagePage, Recording, RoomAlbumDownloadProgress,
+    RoomAlbumDownloadResult, RoomAlbumDownloadSource, RoomAnswerResult, RoomChannel,
+    RoomChannelRef, RoomGate, RoomGiftCatalog, RoomGiftOrder, RoomMapEntry, RoomMessage,
+    RoomMessages, RoomOverview, RoomPermission, RoomQChatHistoryPage, RoomQuestion,
+    RoomRealtimeBatch, RoomRealtimeStatus, RoomReplyTarget, RoomSendResult, RoomServerChannel,
+    RoomServerDetail, RoomServerIcon, RoomSmallChannel, Setting, ShowDetail, ShowFeed, ShowItem,
+    ShowPage, ShowStream, ShowTeam, SmsResult, Snapshot, SpeakPermission, UnreadBatch,
+    UnreadClosedChannel, UnreadPreview, UnreadReadMark, UnreadRoom, VerifyResult,
 };
 
 /// Exports available to TSX as `desktop48-native`.

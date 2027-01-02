@@ -133,6 +133,27 @@ pub fn decode_properties(body: &[u8]) -> Result<BTreeMap<u32, Vec<u8>>, String> 
     Ok(properties)
 }
 
+/// 从指定偏移解一张属性表，返回 `(属性表, 下一个字节位置)`；顺序解析多张属性表用。
+/// 数据不完整返回 `None`；编码与 [`decode_properties`] 相同。
+pub fn decode_properties_at(body: &[u8], offset: usize) -> Option<(BTreeMap<u32, Vec<u8>>, usize)> {
+    let (count, size) = read_varint(body, offset)?;
+    let mut cursor = offset.checked_add(size)?;
+    let mut properties = BTreeMap::new();
+    for _ in 0..count {
+        let (key, key_size) = read_varint(body, cursor)?;
+        cursor = cursor.checked_add(key_size)?;
+        let (length, length_size) = read_varint(body, cursor)?;
+        cursor = cursor.checked_add(length_size)?;
+        let end = cursor.checked_add(length as usize)?;
+        if end > body.len() {
+            return None;
+        }
+        properties.insert(key, body[cursor..end].to_vec());
+        cursor = end;
+    }
+    Some((properties, cursor))
+}
+
 pub(crate) fn text(bytes: Option<&Vec<u8>>) -> String {
     bytes
         .map(|value| String::from_utf8_lossy(value).trim().to_string())
@@ -433,7 +454,7 @@ impl NimSession {
             .write_all(&handshake)
             .await
             .map_err(|err| format!("发送握手包失败: {err}"))?;
-        crate::app_log_line!("[nim] 握手包已发送（{} 字节）", handshake.len());
+        eprintln!("[nim] 握手包已发送（{} 字节）", handshake.len());
 
         // 握手应答：结果码非 200 即失败；成功后以 RC4 再发一次登录包。
         let handshake_ack = tokio::time::timeout(CONNECT_TIMEOUT, session.read_frame())
@@ -450,7 +471,7 @@ impl NimSession {
         if handshake_ack.result_code != 200 {
             return Err(format!("云信握手失败（{}）", handshake_ack.result_code));
         }
-        crate::app_log_line!("[nim] 握手成功");
+        eprintln!("[nim] 握手成功");
         Ok(session)
     }
 
@@ -473,10 +494,9 @@ impl NimSession {
                 .await
                 .map_err(|_| format!("等待{login_label}登录应答超时"))??;
             if frame.service_id != login_service || frame.command_id != login_command {
-                crate::app_log_line!(
+                eprintln!(
                     "[nim] 登录期间收到其他帧 s={} c={}（忽略）",
-                    frame.service_id,
-                    frame.command_id
+                    frame.service_id, frame.command_id
                 );
                 continue;
             }
@@ -492,7 +512,7 @@ impl NimSession {
                     frame.result_code
                 ));
             }
-            crate::app_log_line!("[nim] {login_label}登录成功");
+            eprintln!("[nim] {login_label}登录成功");
             return Ok(self);
         }
     }
@@ -593,11 +613,13 @@ fn describe_properties(body: &[u8]) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     /// `text` / `custom`（与 Electron `PocketRawChatMessage.type` 同值）
+    #[serde(rename = "type")]
     pub kind: String,
     pub uuid: String,
     pub msg_type: i64,
     /// 0 = 文本，非 0 = 自定义扩展（JSON 在 custom）
-    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     pub attach: String,
     pub custom: String,
     pub from_nick: String,
@@ -611,8 +633,10 @@ pub struct ChatMessage {
 pub fn normalize_message(body: &[u8]) -> Result<ChatMessage, String> {
     let properties = decode_properties(body)?;
     let msg_type = text(properties.get(&2)).parse::<i64>().unwrap_or(-1);
-    let is_text = msg_type == 0;
+    // 0 = 普通文本，10 = tip 提示；两者正文都在属性 3，其余类型正文取属性 13。
+    let is_text = msg_type == 0 || msg_type == 10;
     let attach = text(properties.get(&3));
+    let body_key = if is_text { 3 } else { 13 };
     let time = text(properties.get(&20))
         .parse::<i64>()
         .unwrap_or_else(|_| {
@@ -625,11 +649,7 @@ pub fn normalize_message(body: &[u8]) -> Result<ChatMessage, String> {
         kind: if is_text { "text" } else { "custom" }.to_string(),
         uuid: text(properties.get(&1)),
         msg_type,
-        text: if is_text {
-            attach.clone()
-        } else {
-            text(properties.get(&13))
-        },
+        text: properties.get(&body_key).map(|value| text(Some(value))),
         attach,
         custom: text(properties.get(&4)),
         from_nick: text(properties.get(&7)),
@@ -970,7 +990,7 @@ mod tests {
         let frame = session.read_frame().await.expect("接收消息");
         assert_eq!((frame.service_id, frame.command_id), (13, 7));
         let message = normalize_message(&frame.body).expect("解析消息");
-        assert_eq!(message.text, "上播了");
+        assert_eq!(message.text.as_deref(), Some("上播了"));
         assert!(message.needs_ack);
 
         let ack = encode_properties(&[(1, message.uuid.clone()), (2, "4321".to_string())]);
@@ -1024,9 +1044,21 @@ mod tests {
         ]);
         let message = normalize_message(&body).unwrap();
         assert_eq!(message.kind, "text");
-        assert_eq!(message.text, "你好");
+        assert_eq!(message.text.as_deref(), Some("你好"));
         assert_eq!(message.msg_type, 0);
         assert!(message.needs_ack);
         assert_eq!(message.from, "123");
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(json["type"], "text");
+        assert_eq!(json["text"], "你好");
+    }
+
+    #[test]
+    fn message_omits_missing_text_instead_of_empty_string() {
+        let missing = encode_properties(&[(1, "uuid-3".to_string()), (2, "1".to_string())]);
+        let message = normalize_message(&missing).unwrap();
+        assert_eq!(message.text, None);
+        let json = serde_json::to_value(&message).unwrap();
+        assert!(json.get("text").is_none());
     }
 }

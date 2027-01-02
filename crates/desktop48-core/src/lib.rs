@@ -1,4 +1,4 @@
-//! Desktop48 lite 的共享领域核心。
+//! Desktop48 Native 的共享领域核心。
 //!
 //! 这里只放不依赖 Tauri、NSH 或任何 UI 运行时的逻辑：数据语义、写盘顺序、客户端身份、
 //! 网络出口规则、协议解析与任务生命周期。按领域分组目录组织，根模块保留对外稳定路径，
@@ -16,23 +16,26 @@
 mod accounts;
 mod catalog;
 mod data;
+pub mod gifts;
 mod network;
 mod rooms;
 mod streaming;
 mod support;
 
 pub use accounts::{account, bilibili, bilibili_live, pocket_auth};
-pub use catalog::{albums, bilibili_rooms, live, members, shows};
+pub use catalog::{albums, bilibili_rooms, live, members, shows, videos};
 pub use data::{database, fsutil, legacy, production};
-pub use network::{api, diagnose, identity, net};
+pub use gifts as pocket_gift;
+pub use network::{api, circuit, diagnose, identity, net};
 pub use rooms::{
-    nim, nim_chatroom, nim_qchat, nim_session, pocket_fanpai, pocket_message, room_read, room_send,
-    room_session, unread,
+    nim, nim_chatroom, nim_qchat, nim_session, pocket_capture, pocket_fanpai, pocket_message,
+    room_alerts, room_qchat_dev, room_read, room_send, room_session, unread,
 };
 pub use streaming::{
-    bilibili_danmaku, download_tasks, hls, media, recording, recording_tasks, rtmp,
+    bilibili_danmaku, download_tasks, hls, media, pocket_bubble_skin, pocket_entry_effect,
+    pocket_gift_effect, pocket_zip, recording, recording_tasks, rtmp,
 };
-pub use support::{app_log, power};
+pub use support::{app_log, power, remote_config};
 pub(crate) use support::{clock, sha256};
 
 /// 写一行到共享运行日志（`logs/main.log` + stderr），与原有 `eprintln!` 同参。

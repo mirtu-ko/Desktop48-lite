@@ -410,7 +410,10 @@ export function buildMemberSections(
   sortKey: MemberSortKey,
 ): MemberSectionData[] {
   if (tabKey === MEMBER_TAB_STATS) return [];
-  const scope = members.filter((member) => memberMatchesTab(member, tabKey) && memberMatchesQuery(member, query));
+  const hasQuery = query.trim() !== "";
+  // 搜索态忽略当前分团 tab，按成员库口径全库检索（含暂休/退团分区）。
+  const library = tabKey === MEMBER_TAB_LIBRARY || hasQuery;
+  const scope = members.filter((member) => (library || memberMatchesTab(member, tabKey)) && memberMatchesQuery(member, query));
   const activeMembers = scope.filter((member) => member.status === MEMBER_STATUS_ACTIVE);
   const buckets = new Map<string, MemberRecord[]>();
   for (const member of activeMembers) {
@@ -429,7 +432,7 @@ export function buildMemberSections(
     const accentSource = list.find((member) => member.teamColor.trim() !== "") ?? first;
     sections.push({
       key: `team-${key.replace("\u0000", "-")}`,
-      title: tabKey === MEMBER_TAB_LIBRARY ? `${group} · ${team}` : team,
+      title: library ? `${group} · ${team}` : team,
       team,
       group,
       accent: memberTeamAccent(accentSource),
@@ -440,7 +443,7 @@ export function buildMemberSections(
     });
   }
 
-  if (tabKey === MEMBER_TAB_LIBRARY) {
+  if (library) {
     for (const [status, title] of [[MEMBER_STATUS_HIATUS, "暂休"], [MEMBER_STATUS_LEFT, "退团"]] as const) {
       const list = scope.filter((member) => member.status === status);
       if (list.length === 0) continue;

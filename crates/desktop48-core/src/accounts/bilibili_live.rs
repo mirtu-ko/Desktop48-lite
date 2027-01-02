@@ -163,6 +163,8 @@ pub struct BilibiliLiveStream {
     pub url: String,
     /// 全部白名单内的 HTTP-FLV 候选（已按线路健康度排序，去重）
     pub candidates: Vec<String>,
+    /// HTTP-HLS(ts/avc) 兜底候选（FLV 候选全挂时由前端切本地 HLS 地址）
+    pub fallback_candidates: Vec<String>,
     pub room_id: u64,
     pub title: String,
     /// 服务端实际返回的画质（current_qn）
@@ -179,6 +181,7 @@ pub struct BilibiliLiveStream {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BilibiliFlvSelection {
     pub candidates: Vec<String>,
+    pub fallback_candidates: Vec<String>,
     pub qn: u32,
     pub qualities: Vec<BilibiliLiveQuality>,
 }
@@ -1091,6 +1094,7 @@ impl BilibiliLive {
         Ok(BilibiliLiveStream {
             url,
             candidates,
+            fallback_candidates: picked.fallback_candidates.clone(),
             room_id: real_room_id,
             title,
             qn: picked.qn,
@@ -1769,46 +1773,37 @@ fn room_referer(room_id: u64) -> String {
     format!("https://live.bilibili.com/{room_id}")
 }
 
-/// 从 getRoomPlayInfo 的 playurl 中收集全部 HTTP-FLV 候选：
-/// 只保留 http_stream/flv/avc 且域名在白名单内的地址；跳过 fmp4、hevc。
-pub fn pick_bilibili_flv_selection(
+struct AvcCodecUrls {
+    current_qn: u32,
+    accept_qn: Vec<u32>,
+    urls: Vec<String>,
+    /// 是否存在至少一条 host/extra 完整、需要走白名单校验的地址
+    saw_url: bool,
+}
+
+/// 按协议/封装/解码器遍历 AVC codec 并收集白名单内地址，供 FLV 主候选与 HLS 兜底共用
+fn collect_avc_codec_urls(
     playurl: Option<&Value>,
-) -> Result<Option<BilibiliFlvSelection>, BilibiliLiveError> {
+    protocol_name: &str,
+    format_names: &[&str],
+) -> Vec<AvcCodecUrls> {
     let Some(playurl) = playurl else {
-        return Ok(None);
+        return Vec::new();
     };
     let Some(streams) = playurl.get("stream").and_then(Value::as_array) else {
-        return Ok(None);
+        return Vec::new();
     };
-    let mut qn_desc: HashMap<u32, String> = HashMap::new();
-    if let Some(descs) = playurl.get("g_qn_desc").and_then(Value::as_array) {
-        for item in descs {
-            if let Some(qn) = positive_qn(item.get("qn"))
-                && let Some(desc) = item
-                    .get("desc")
-                    .and_then(Value::as_str)
-                    .filter(|desc| !desc.is_empty())
-            {
-                qn_desc.insert(qn, desc.to_string());
-            }
-        }
-    }
-
-    let mut candidates: Vec<String> = Vec::new();
-    let mut seen_urls: HashSet<String> = HashSet::new();
-    let mut qn_set: HashSet<u32> = HashSet::new();
-    let mut first_qn: Option<u32> = None;
-    let mut saw_candidate = false;
-
+    let mut results = Vec::new();
     for stream in streams {
-        if stream.get("protocol_name").and_then(Value::as_str) != Some("http_stream") {
+        if stream.get("protocol_name").and_then(Value::as_str) != Some(protocol_name) {
             continue;
         }
         let Some(formats) = stream.get("format").and_then(Value::as_array) else {
             continue;
         };
         for format in formats {
-            if format.get("format_name").and_then(Value::as_str) != Some("flv") {
+            let format_name = format.get("format_name").and_then(Value::as_str);
+            if !format_names.iter().any(|name| Some(*name) == format_name) {
                 continue;
             }
             let Some(codecs) = format.get("codec").and_then(Value::as_array) else {
@@ -1829,40 +1824,103 @@ pub fn pick_bilibili_flv_selection(
                     continue;
                 };
                 let current_qn = positive_qn(codec.get("current_qn")).unwrap_or(0);
-                if current_qn > 0 {
-                    qn_set.insert(current_qn);
-                }
-                if let Some(accepted) = codec.get("accept_qn").and_then(Value::as_array) {
-                    for item in accepted {
-                        if let Some(qn) = positive_qn(Some(item)) {
-                            qn_set.insert(qn);
+                let accept_qn = codec
+                    .get("accept_qn")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| positive_qn(Some(item)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut urls = Vec::new();
+                let mut saw_url = false;
+                if let Some(infos) = codec.get("url_info").and_then(Value::as_array) {
+                    for info in infos {
+                        let (Some(host), Some(extra)) = (
+                            info.get("host").and_then(Value::as_str),
+                            info.get("extra").and_then(Value::as_str),
+                        ) else {
+                            continue;
+                        };
+                        saw_url = true;
+                        let url = build_bilibili_media_url(host, base_url, extra);
+                        if is_allowed_bilibili_media_url(&url) {
+                            urls.push(url);
                         }
                     }
                 }
-                let Some(infos) = codec.get("url_info").and_then(Value::as_array) else {
-                    continue;
-                };
-                let mut codec_has_valid = false;
-                for info in infos {
-                    let (Some(host), Some(extra)) = (
-                        info.get("host").and_then(Value::as_str),
-                        info.get("extra").and_then(Value::as_str),
-                    ) else {
-                        continue;
-                    };
-                    saw_candidate = true;
-                    let url = build_bilibili_media_url(host, base_url, extra);
-                    if !is_allowed_bilibili_media_url(&url) {
-                        continue;
-                    }
-                    codec_has_valid = true;
-                    if seen_urls.insert(url.clone()) {
-                        candidates.push(url);
-                    }
-                }
-                if codec_has_valid && first_qn.is_none() && current_qn > 0 {
-                    first_qn = Some(current_qn);
-                }
+                results.push(AvcCodecUrls {
+                    current_qn,
+                    accept_qn,
+                    urls,
+                    saw_url,
+                });
+            }
+        }
+    }
+    results
+}
+
+/// 从 getRoomPlayInfo 的 playurl 中收集全部 HTTP-FLV 候选，并收集 HTTP-HLS(ts/avc) 兜底候选：
+/// 只保留 http_stream/flv/avc 与 http_hls/ts/avc 且域名在白名单内的地址；跳过 fmp4、hevc。
+pub fn pick_bilibili_flv_selection(
+    playurl: Option<&Value>,
+) -> Result<Option<BilibiliFlvSelection>, BilibiliLiveError> {
+    let Some(playurl) = playurl else {
+        return Ok(None);
+    };
+    if playurl.get("stream").and_then(Value::as_array).is_none() {
+        return Ok(None);
+    }
+    let mut qn_desc: HashMap<u32, String> = HashMap::new();
+    if let Some(descs) = playurl.get("g_qn_desc").and_then(Value::as_array) {
+        for item in descs {
+            if let Some(qn) = positive_qn(item.get("qn"))
+                && let Some(desc) = item
+                    .get("desc")
+                    .and_then(Value::as_str)
+                    .filter(|desc| !desc.is_empty())
+            {
+                qn_desc.insert(qn, desc.to_string());
+            }
+        }
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut fallback_candidates: Vec<String> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut qn_set: HashSet<u32> = HashSet::new();
+    let mut first_qn: Option<u32> = None;
+    let mut saw_candidate = false;
+
+    for item in collect_avc_codec_urls(Some(playurl), "http_stream", &["flv"]) {
+        if item.current_qn > 0 {
+            qn_set.insert(item.current_qn);
+        }
+        for accepted in item.accept_qn {
+            qn_set.insert(accepted);
+        }
+        if item.saw_url {
+            saw_candidate = true;
+        }
+        let has_urls = !item.urls.is_empty();
+        for url in item.urls {
+            if seen_urls.insert(url.clone()) {
+                candidates.push(url);
+            }
+        }
+        if has_urls && first_qn.is_none() && item.current_qn > 0 {
+            first_qn = Some(item.current_qn);
+        }
+    }
+
+    // HTTP-HLS(ts/avc) 作为 FLV 全挂时的兜底：实测 B 站 FLV 路径偶发 404 期间 HLS 仍正常返回分片
+    for item in collect_avc_codec_urls(Some(playurl), "http_hls", &["ts"]) {
+        for url in item.urls {
+            if seen_urls.insert(url.clone()) {
+                fallback_candidates.push(url);
             }
         }
     }
@@ -1896,6 +1954,7 @@ pub fn pick_bilibili_flv_selection(
 
     Ok(Some(BilibiliFlvSelection {
         candidates,
+        fallback_candidates,
         qn,
         qualities,
     }))

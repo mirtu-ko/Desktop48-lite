@@ -1,5 +1,10 @@
 {
   "extends": "./.nsh/tsconfig.json",
+  "compilerOptions": {
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true
+  },
   "include": ["App.tsx", "App.test.tsx", "src/**/*.ts", "src/**/*.tsx"],
   "exclude": ["poc-media", "scripts", "ext", "target", "node_modules", ".nsh"]
 }

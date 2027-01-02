@@ -29,6 +29,22 @@ pub struct LiveItem {
     pub ctime_ms: i64,
     pub duration: String,
     pub status: i64,
+    /// 是否正在连麦（接口可能是布尔 / 0|1 / 字符串）。
+    pub in_microphone_connection: bool,
+    /// 是否正在连麦 PK。
+    pub in_microphone_pk_connection: bool,
+}
+
+fn loose_flag(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(text)) => {
+            let normalized = text.trim().to_ascii_lowercase();
+            !normalized.is_empty() && normalized != "0" && normalized != "false"
+        }
+        _ => false,
+    }
 }
 
 /// 一页公开直播列表及聚合计数。
@@ -597,6 +613,8 @@ fn map_live_item(row: &Value) -> LiveItem {
         ctime_ms: json_i64(row.get("ctime")).unwrap_or(0),
         duration: json_scalar_text(row.get("duration")),
         status: json_i64(row.get("status")).unwrap_or(0),
+        in_microphone_connection: loose_flag(row.get("inMicrophoneConnection")),
+        in_microphone_pk_connection: loose_flag(row.get("inMicrophonePkConnection")),
     }
 }
 

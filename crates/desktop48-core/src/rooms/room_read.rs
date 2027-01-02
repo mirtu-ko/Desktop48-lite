@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +35,8 @@ const TEAM_SERVER_LIST_URL: &str = "https://pocketapi.48.cn/im/api/v1/im/team/se
 
 /// 消息分页与被未读计数封顶共用的条数（与旧版 `ROOM_MESSAGE_LIMIT` 同值）。
 pub const ROOM_MESSAGE_LIMIT: i64 = 50;
+/// room/info 统一出口的短缓存（权限 / 门禁 / 题面 / 归属共用）。
+const ROOM_INFO_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -64,6 +67,10 @@ pub struct RoomMessage {
     pub user_id: String,
     pub nick: String,
     pub avatar: String,
+    #[serde(default)]
+    pub avatar_frame: String,
+    #[serde(default)]
+    pub bubble_id: String,
     pub level: i64,
     pub role_id: i64,
     pub is_member: bool,
@@ -108,6 +115,12 @@ pub struct RoomMessage {
     pub gift_count: i64,
     pub gift_icon: String,
     pub gift_user: String,
+    #[serde(default)]
+    pub share_url: String,
+    #[serde(default)]
+    pub share_cover: String,
+    #[serde(default)]
+    pub share_desc: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -190,11 +203,38 @@ pub struct RoomOwner {
 pub struct RoomPermission {
     /// 当前账号能否发文字（服务端已合并等级 / 身份组 / 房间设置 / 个人禁言）。
     pub send_text: bool,
+    /// 只有服务端明确给出 `sendGift == true` 才为 true（送礼涉及扣费）。
+    pub send_gift: bool,
     pub cd_time: i64,
     pub room_role: String,
     pub follow_flag: bool,
     /// `channelInfo.hasMsgBoard`：false = 房间关闭；None = 回包没给。
     pub has_msg_board: Option<bool>,
+    pub channel_id: String,
+    pub server_id: String,
+    pub channel_name: String,
+    pub owner_id: i64,
+    pub owner_name: String,
+    pub bg_img: String,
+    pub user_chat_config_bg_img: String,
+    pub room_bg_img: String,
+    pub bubble_id: String,
+}
+
+/// `room/info` 统一状态契约（权限 / 门禁 / 暗号题面 / 关闭态单出口）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomChannelState {
+    Ok {
+        permission: RoomPermission,
+        closed: bool,
+    },
+    Gated {
+        gate: RoomGate,
+        question: Option<RoomQuestion>,
+    },
+    Missing {
+        message: String,
+    },
 }
 
 /// 小房间门禁类型（`room/info` 拦下时的业务原因）。
@@ -483,6 +523,7 @@ pub fn message_from_raw(raw: &Value) -> RoomMessage {
         "REPLY" | "GIFTREPLY" | "AUDIO_REPLY" | "AUDIO_GIFT_REPLY" => "reply",
         "FLIPCARD" | "FLIPCARD_AUDIO" | "FLIPCARD_VIDEO" => "flip",
         "LIVEPUSH" | "OPEN_LIVE" | "SHARE_LIVE" | "SHARE_PLAYBACK" | "PLAYBACK_SHARE" => "live",
+        "SHARE_WEB" => "share",
         "PRESENT_NORMAL"
         | "PRESENT_TEXT"
         | "GIFT_TEXT"
@@ -546,6 +587,19 @@ pub fn message_from_raw(raw: &Value) -> RoomMessage {
         }
     };
     let avatar = source_url(&avatar_raw);
+    let avatar_frame = source_url(&text_field(user, &["pfUrl"]));
+    let bubble_id = {
+        let raw_bubble = ext
+            .as_ref()
+            .and_then(|value| value.get("bubbleId"))
+            .map(|value| loose_text(Some(value)))
+            .unwrap_or_default();
+        if raw_bubble.is_empty() || raw_bubble == "0" {
+            String::new()
+        } else {
+            raw_bubble
+        }
+    };
     let role_id = i64_of(user.and_then(|value| value.get("roleId")));
     let level = i64_of(user.and_then(|value| value.get("level")));
 
@@ -626,6 +680,16 @@ pub fn message_from_raw(raw: &Value) -> RoomMessage {
                 "[礼物]".to_string()
             } else {
                 summary
+            }
+        }
+        "SHARE_WEB" => {
+            let info = parse_json_value(field(body.as_ref(), "shareInfo"))
+                .unwrap_or_else(|| body.clone().unwrap_or(Value::Null));
+            let title = text_field(Some(&info), &["shareTitle", "title"]);
+            if title.is_empty() {
+                "[分享]".to_string()
+            } else {
+                format!("[分享] {title}")
             }
         }
         "VOTE" => "[投票]".to_string(),
@@ -891,6 +955,28 @@ pub fn message_from_raw(raw: &Value) -> RoomMessage {
     let gift_icon = media_url(&text_field(gift_node.as_ref(), &["picPath"]), "source");
     let gift_user = text_field(gift_node.as_ref(), &["userName"]);
 
+    let mut share_url = String::new();
+    let mut share_cover = String::new();
+    let mut share_desc = String::new();
+    if msg_type == "SHARE_WEB" {
+        let info = parse_json_value(field(body.as_ref(), "shareInfo"))
+            .or_else(|| body.clone())
+            .unwrap_or(Value::Null);
+        share_cover = media_url(
+            &text_field(
+                Some(&info),
+                &["sharePic", "cover", "pic", "imgUrl", "image"],
+            ),
+            "source",
+        );
+        share_desc = text_field(Some(&info), &["shareDesc", "desc", "description"]);
+        let raw_url = text_field(Some(&info), &["jumpPath", "url", "link"]);
+        let trimmed = raw_url.trim();
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            share_url = trimmed.to_string();
+        }
+    }
+
     let msg_id_client = loose_text(raw.get("msgIdClient"));
     let msg_id_server = loose_text(raw.get("msgIdServer"));
     let msg_time_ms = i64_of(raw.get("msgTime"));
@@ -910,6 +996,8 @@ pub fn message_from_raw(raw: &Value) -> RoomMessage {
         user_id,
         nick,
         avatar,
+        avatar_frame,
+        bubble_id,
         level,
         role_id,
         is_member: role_id > 1,
@@ -941,6 +1029,9 @@ pub fn message_from_raw(raw: &Value) -> RoomMessage {
         gift_count,
         gift_icon,
         gift_user,
+        share_url,
+        share_cover,
+        share_desc,
     }
 }
 
@@ -1870,6 +1961,7 @@ pub fn parse_room_permission(content: &Value) -> RoomPermission {
         Some(Value::Number(number)) => number.as_i64().unwrap_or(1) != 0,
         _ => true,
     };
+    let send_gift = user_function.get("sendGift") == Some(&Value::Bool(true));
     let has_msg_board = channel_info
         .get("hasMsgBoard")
         .and_then(|value| match value {
@@ -1883,8 +1975,11 @@ pub fn parse_room_permission(content: &Value) -> RoomPermission {
             _ => None,
         });
     let room_role = loose_text(content.get("roomRole"));
+    let user_chat_config = content.get("userChatConfig").unwrap_or(&Value::Null);
+    let room_setting = content.get("roomSetting").unwrap_or(&Value::Null);
     RoomPermission {
         send_text,
+        send_gift,
         cd_time: i64_of(user_function.get("cdTime")).max(0),
         room_role: if room_role.is_empty() {
             "0".to_string()
@@ -1896,9 +1991,17 @@ pub fn parse_room_permission(content: &Value) -> RoomPermission {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         has_msg_board,
+        channel_id: loose_text(channel_info.get("channelId")),
+        server_id: loose_text(channel_info.get("serverId")),
+        channel_name: loose_text(channel_info.get("channelName")),
+        owner_id: i64_of(channel_info.get("ownerId")).max(0),
+        owner_name: loose_text(channel_info.get("ownerName")),
+        bg_img: loose_text(channel_info.get("bgImg")),
+        user_chat_config_bg_img: loose_text(user_chat_config.get("bgImg")),
+        room_bg_img: loose_text(room_setting.get("roomBg")),
+        bubble_id: loose_text(user_chat_config.get("bubbleId")),
     }
 }
-
 /// 房间发言权限与关闭判据（`room/info`）。
 pub async fn room_permissions(
     client: &reqwest::Client,
@@ -2013,7 +2116,6 @@ fn normalize_last_message(item: &Value) -> Option<RoomLastMessage> {
 
 const STAR_MAP_TTL: Duration = Duration::from_secs(5 * 60);
 const SERVER_DETAIL_TTL: Duration = Duration::from_secs(5 * 60);
-const ROOM_PERMISSION_TTL: Duration = Duration::from_secs(30);
 /// 成员频道映射落盘后的信任期（房间可能换频道）。
 const STORED_CHANNEL_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const CHANNEL_CACHE_VERSION: u32 = 1;
@@ -2034,11 +2136,6 @@ struct CachedMap {
 struct CachedDetail {
     fetched_at: Instant,
     detail: ServerDetail,
-}
-
-struct CachedPermission {
-    fetched_at: Instant,
-    permission: RoomPermission,
 }
 
 /// 频道缓存的落盘形态（字段名与旧版一致，可直接沿用旧文件）。
@@ -2064,7 +2161,9 @@ pub struct RoomCache {
     star_map_lock: tokio::sync::Mutex<()>,
     details: Mutex<HashMap<String, CachedDetail>>,
     detail_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    permissions: Mutex<HashMap<String, CachedPermission>>,
+    room_info: Mutex<HashMap<String, (Instant, pocket_auth::ApiEnvelope)>>,
+    room_info_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    room_info_generation: AtomicU64,
     channels: Mutex<HashMap<i64, StoredChannelEntry>>,
     channel_path: Option<PathBuf>,
 }
@@ -2082,7 +2181,9 @@ impl RoomCache {
             star_map_lock: tokio::sync::Mutex::new(()),
             details: Mutex::new(HashMap::new()),
             detail_locks: Mutex::new(HashMap::new()),
-            permissions: Mutex::new(HashMap::new()),
+            room_info: Mutex::new(HashMap::new()),
+            room_info_locks: Mutex::new(HashMap::new()),
+            room_info_generation: AtomicU64::new(0),
             channels: Mutex::new(HashMap::new()),
             channel_path: None,
         }
@@ -2230,10 +2331,297 @@ impl RoomCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        self.permissions
+        self.invalidate_room_info(None);
+    }
+
+    /// 作废 room/info 短缓存（`None` = 全部频道，换号/退出时使用）。
+    pub fn invalidate_room_info(&self, channel_id: Option<&str>) {
+        self.room_info_generation.fetch_add(1, Ordering::SeqCst);
+        let mut guard = self
+            .room_info
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(channel_id) = channel_id {
+            guard.remove(channel_id.trim());
+        } else {
+            guard.clear();
+        }
+    }
+
+    fn cached_room_info(&self, channel_id: &str) -> Option<pocket_auth::ApiEnvelope> {
+        let guard = self
+            .room_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(channel_id)
+            .and_then(|(at, envelope)| (at.elapsed() < ROOM_INFO_TTL).then(|| envelope.clone()))
+    }
+
+    fn room_info_lock(&self, channel_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .room_info_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(channel_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    async fn room_info(
+        &self,
+        client: &reqwest::Client,
+        gate: &NetGate,
+        device_id: &str,
+        token: &str,
+        channel_id: &str,
+        force: bool,
+    ) -> Result<Option<pocket_auth::ApiEnvelope>, String> {
+        let channel_id = channel_id.trim();
+        if channel_id.is_empty() {
+            return Ok(None);
+        }
+        if force {
+            self.invalidate_room_info(Some(channel_id));
+        } else if let Some(cached) = self.cached_room_info(channel_id) {
+            return Ok(Some(cached));
+        }
+        let lock = self.room_info_lock(channel_id);
+        let _guard = lock.lock().await;
+        if !force && let Some(cached) = self.cached_room_info(channel_id) {
+            return Ok(Some(cached));
+        }
+        let generation = self.room_info_generation.load(Ordering::SeqCst);
+        let envelope = pocket_auth::call_api_envelope(
+            client,
+            gate,
+            device_id,
+            token,
+            ROOM_INFO_URL,
+            &json!({ "channelId": channel_id }),
+        )
+        .await?;
+        if envelope.invalid_token {
+            return Err("登录已过期，请重新登录".to_string());
+        }
+        if self.room_info_generation.load(Ordering::SeqCst) == generation
+            && let Ok(mut guard) = self.room_info.lock()
+        {
+            guard.insert(channel_id.to_string(), (Instant::now(), envelope.clone()));
+        }
+        Ok(Some(envelope))
+    }
+
+    /// 统一 room/info 状态出口：一次查询同时给出权限/元数据、门禁/题面或频道不存在/关闭态。
+    pub async fn inspect_room_channel(
+        &self,
+        client: &reqwest::Client,
+        gate: &NetGate,
+        device_id: &str,
+        token: &str,
+        channel_id: &str,
+        force: bool,
+    ) -> Result<RoomChannelState, String> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Ok(RoomChannelState::Missing {
+                message: "缺少房间频道 ID".to_string(),
+            });
+        }
+        let Some(envelope) = self
+            .room_info(client, gate, device_id, token, trimmed, force)
+            .await?
+        else {
+            return Ok(RoomChannelState::Missing {
+                message: "未获取到房间频道信息".to_string(),
+            });
+        };
+        if !envelope.failed() {
+            let content = envelope.content.unwrap_or_else(|| json!({}));
+            let mut permission = parse_room_permission(&content);
+            if permission.channel_id.is_empty() {
+                permission.channel_id = trimmed.to_string();
+            }
+            let closed = permission.has_msg_board == Some(false);
+            return Ok(RoomChannelState::Ok { permission, closed });
+        }
+        let msg = envelope.message.trim().to_string();
+        if msg.contains("频道不存在") || msg.contains("房间不存在") {
+            return Ok(RoomChannelState::Missing { message: msg });
+        }
+        let room_gate = classify_room_gate(envelope.status, &envelope.message);
+        let question = if room_gate.kind == RoomGateKind::Question {
+            parse_question_envelope(&envelope.message).map(|(question_id, question)| RoomQuestion {
+                question_id,
+                question,
+            })
+        } else {
+            None
+        };
+        Ok(RoomChannelState::Gated {
+            gate: RoomGate {
+                kind: room_gate.kind,
+                status: room_gate.status,
+                message: if room_gate.kind == RoomGateKind::Question {
+                    String::new()
+                } else {
+                    room_gate.message
+                },
+            },
+            question,
+        })
+    }
+
+    /// 从内存 server/detail 或 room/info 短缓存里查已知频道名（无网络请求）。
+    pub fn cached_channel_name(&self, server_id: &str, channel_id: &str) -> Option<String> {
+        let channel_id = channel_id.trim();
+        if channel_id.is_empty() {
+            return None;
+        }
+        if !server_id.trim().is_empty()
+            && let Some(detail) = self.cached_detail(server_id.trim())
+            && let Some(name) = detail
+                .channels
+                .iter()
+                .find(|ch| ch.channel_id == channel_id)
+                .map(|ch| ch.channel_name.trim())
+                .filter(|name| !name.is_empty())
+        {
+            return Some(name.to_string());
+        }
+        let guard = self
+            .room_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_, envelope) = guard.get(channel_id)?;
+        if envelope.failed() {
+            return None;
+        }
+        let content = envelope.content.as_ref()?;
+        let permission = parse_room_permission(content);
+        let name = permission.channel_name.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
+    /// 统一 room/info 出口：发言权限与频道元数据。
+    pub async fn inspect_permission(
+        &self,
+        client: &reqwest::Client,
+        gate: &NetGate,
+        device_id: &str,
+        token: &str,
+        channel_id: &str,
+        force: bool,
+    ) -> Result<Option<RoomPermission>, String> {
+        let Some(envelope) = self
+            .room_info(client, gate, device_id, token, channel_id, force)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if envelope.failed() {
+            return Err(if envelope.message.trim().is_empty() {
+                "获取房间发言权限失败".to_string()
+            } else {
+                envelope.message
+            });
+        }
+        let content = envelope.content.unwrap_or_else(|| json!({}));
+        let mut permission = parse_room_permission(&content);
+        if permission.channel_id.is_empty() {
+            permission.channel_id = channel_id.trim().to_string();
+        }
+        Ok(Some(permission))
+    }
+
+    /// 统一 room/info 出口：小房间门禁定性。
+    pub async fn inspect_gate(
+        &self,
+        client: &reqwest::Client,
+        gate: &NetGate,
+        device_id: &str,
+        token: &str,
+        channel_id: &str,
+        force: bool,
+    ) -> Result<Option<RoomGate>, String> {
+        let Some(envelope) = self
+            .room_info(client, gate, device_id, token, channel_id, force)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !envelope.failed() {
+            return Ok(None);
+        }
+        Ok(Some(classify_room_gate(envelope.status, &envelope.message)))
+    }
+
+    /// 统一 room/info 出口：暗号题面。
+    pub async fn inspect_question(
+        &self,
+        client: &reqwest::Client,
+        gate: &NetGate,
+        device_id: &str,
+        token: &str,
+        channel_id: &str,
+        force: bool,
+    ) -> Result<Option<RoomQuestion>, String> {
+        if channel_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some(envelope) = self
+            .room_info(client, gate, device_id, token, channel_id, force)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !envelope.failed() {
+            return Ok(None);
+        }
+        match parse_question_envelope(&envelope.message) {
+            Some((question_id, question)) => Ok(Some(RoomQuestion {
+                question_id,
+                question,
+            })),
+            None => Err(if envelope.message.trim().is_empty() {
+                "获取暗号问题失败".to_string()
+            } else {
+                envelope.message
+            }),
+        }
+    }
+
+    /// 统一 room/info 出口：频道归属反查。
+    pub async fn inspect_owner(
+        &self,
+        client: &reqwest::Client,
+        gate: &NetGate,
+        device_id: &str,
+        token: &str,
+        channel_id: &str,
+        force: bool,
+    ) -> Result<RoomOwner, RoomInfoError> {
+        let envelope = self
+            .room_info(client, gate, device_id, token, channel_id, force)
+            .await
+            .map_err(RoomInfoError::from)?;
+        let Some(envelope) = envelope else {
+            return Ok(RoomOwner {
+                channel_id: channel_id.to_string(),
+                server_id: String::new(),
+                owner_id: 0,
+            });
+        };
+        if !envelope.failed() {
+            let content = envelope.content.unwrap_or_else(|| json!({}));
+            return Ok(parse_room_owner(&content, channel_id));
+        }
+        Err(RoomInfoError {
+            status: envelope.status,
+            gate: classify_room_gate(envelope.status, &envelope.message),
+            message: envelope.message,
+        })
     }
 
     /// 关注 / 取关后立即作废成员 → server 映射（与旧版 `invalidate_star_server_map`
@@ -2406,7 +2794,7 @@ impl RoomCache {
         })
     }
 
-    /// 房间发言权限（30 秒缓存，与原版一致）。
+    /// 房间发言权限（共用 room/info 5 秒短缓存与在途合并）。
     pub async fn permissions(
         &self,
         client: &reqwest::Client,
@@ -2415,37 +2803,8 @@ impl RoomCache {
         token: &str,
         channel_id: &str,
     ) -> Result<Option<RoomPermission>, String> {
-        let channel_id = channel_id.trim();
-        if channel_id.is_empty() {
-            return Ok(None);
-        }
-        if let Some(permission) = self.cached_permission(channel_id) {
-            return Ok(Some(permission));
-        }
-        let permission = room_permissions(client, gate, device_id, token, channel_id).await?;
-        if let Some(permission) = &permission {
-            self.permissions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(
-                    channel_id.to_string(),
-                    CachedPermission {
-                        fetched_at: Instant::now(),
-                        permission: permission.clone(),
-                    },
-                );
-        }
-        Ok(permission)
-    }
-
-    fn cached_permission(&self, channel_id: &str) -> Option<RoomPermission> {
-        let permissions = self
-            .permissions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        permissions.get(channel_id).and_then(|cached| {
-            (cached.fetched_at.elapsed() < ROOM_PERMISSION_TTL).then(|| cached.permission.clone())
-        })
+        self.inspect_permission(client, gate, device_id, token, channel_id, false)
+            .await
     }
 }
 
@@ -2948,5 +3307,32 @@ mod tests {
             Some(("9".to_string(), "92".to_string()))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_room_dress_up_and_backgrounds() {
+        let perm = parse_room_permission(&json!({
+            "channelInfo": { "channelId": "c1", "serverId": "s1", "bgImg": "/channel-bg.png" },
+            "userChatConfig": { "bgImg": "/user-bg.png", "bubbleId": 338785331586015244_i64 },
+            "roomSetting": { "roomBg": "/room-bg.png" },
+            "userFunction": { "sendText": true, "sendGift": false },
+        }));
+        assert_eq!(perm.bg_img, "/channel-bg.png");
+        assert_eq!(perm.user_chat_config_bg_img, "/user-bg.png");
+        assert_eq!(perm.room_bg_img, "/room-bg.png");
+        assert_eq!(perm.bubble_id, "338785331586015244");
+
+        let msg = message_from_raw(&json!({
+            "msgIdClient": "m1",
+            "msgTime": 1_700_000_000_000_i64,
+            "msgType": "TEXT",
+            "bodys": "你好",
+            "extInfo": json!({
+                "bubbleId": 338785331586015244_i64,
+                "user": { "userId": 1001, "nickName": "测试", "pfUrl": "/frame.png", "roleId": 1 }
+            }).to_string()
+        }));
+        assert_eq!(msg.avatar_frame, "https://source.48.cn/frame.png");
+        assert_eq!(msg.bubble_id, "338785331586015244");
     }
 }

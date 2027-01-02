@@ -832,7 +832,7 @@ mod tests {
         assert_eq!(sender.level, 1);
         assert_eq!(sender.role_id, 1);
         assert!(sender.vip);
-        let ext = crate::room_send::build_sender_ext(&sender);
+        let ext = crate::room_send::build_sender_ext(&sender, "0");
         let ext: serde_json::Value = serde_json::from_str(&ext).unwrap();
         assert_eq!(ext["user"]["userId"], 186515495);
         assert_eq!(ext["user"]["roleId"], 1);

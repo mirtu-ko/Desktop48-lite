@@ -4,7 +4,6 @@ import { Window, displays, windows } from "nsh/desktop";
 import { dockReserve } from "../../shared/lib/layout-view";
 import { registerPageRefresh, registerPageScroller, reportPageScroll, unregisterPageRefresh, unregisterPageScroller } from "../../shared/lib/page-control";
 import type { AppStore } from "../../app/store";
-import { UI_ICONS } from "../../shared/ui/icons";
 import { FloatingRefreshButton } from "../../shared/ui/refresh-button";
 import { clearToast, showToast } from "../../shared/ui/toast";
 import {

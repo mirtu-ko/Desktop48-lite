@@ -384,7 +384,7 @@ fn acquire_lock(dir: &Path) -> Result<File, String> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => {
-            Err("另一个 Desktop48 lite 正在使用数据目录".to_string())
+            Err("另一个 Desktop48 Native 正在使用数据目录".to_string())
         }
         Err(fs::TryLockError::Error(err)) => {
             Err(format!("无法锁定数据目录 {}：{err}", dir.display()))

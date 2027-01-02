@@ -1,4 +1,4 @@
-import { Clipboard, Image, List, Scroll, Storage, Text, View, WebView, computed, createMotion, effect, network, platform, reduceMotion, signal, windowSize, type ScrollRef } from "nsh";
+import { Clipboard, Image, Scroll, Storage, Text, View, WebView, computed, createMotion, effect, network, platform, reduceMotion, signal, windowSize, type ScrollRef } from "nsh";
 import { Combobox, Input, TitleBar } from "nsh/base";
 import { Button } from "../../shared/ui/button";
 import { Window, currentWindow, displays, windows } from "nsh/desktop";
@@ -7,7 +7,6 @@ import type {
   BilibiliLiveQuality,
   LiveDetail,
   LiveFeed,
-  LiveItem,
   LiveResult,
   Recording,
   ShowItem,
@@ -89,6 +88,7 @@ import {
   playbackFilterRequest,
   LIVE_IDLE_REFRESH_MS,
   LIVE_ONLINE_POLL_MS,
+  LIVE_STATUS_POLL_MS,
   ongoingShows,
   previewPlaybacks,
   previewPlaybacksTitle,
@@ -103,23 +103,42 @@ import {
 } from "./live-view";
 import { UI_ICONS } from "../../shared/ui/icons";
 import { FloatingRefreshButton } from "../../shared/ui/refresh-button";
+import { GiftPanel } from "./GiftPanel";
 import {
   POCKET_DANMAKU_MAX_LENGTH,
-  activeLiveBubbles,
-  appendLiveBubble,
   formatLiveMoney,
   isLiveSelfEcho,
-  liveBubbleFromMessage,
   normalizeLiveChatMessage,
   computeLiveDanmakuLayout,
+  pocketSourceUrl,
   splitDanmakuContent,
-  type LiveBubble,
+  type DanmakuSegment,
+  type LiveCohostUser,
+  type LiveDanmakuEmoteMap,
   type LiveDanmakuMessage,
   type LiveDanmakuPlacement,
   type LiveDisableNotice,
   type LiveRankUser,
   type LiveSelfEchoClaim,
+  type PocketEntryBanner,
+  type PocketSenderDecorations,
 } from "./live-danmaku";
+import {
+  normalizeDanmakuColor,
+  resolveDanmakuBadgePlan,
+  type DanmakuBadgePlan,
+} from "./danmaku-decorations";
+import {
+  bubbleSkinUrlsOf,
+  buildDanmakuBubbleSkinStyle,
+  createBubbleSkinStore,
+  resolveGiftEffectUrl,
+} from "./danmaku-bubble-skin";
+import {
+  createEntryEffectQueue,
+  createGiftEffectQueue,
+} from "./gift-effect-queue";
+import { createLiveAnnouncementController } from "./live-announcement";
 
 function chunkItems<T>(items: readonly T[], size: number): T[][] {
   const width = Math.max(1, Math.floor(size));
@@ -130,135 +149,64 @@ function chunkItems<T>(items: readonly T[], size: number): T[][] {
   return rows;
 }
 
-function LiveDanmakuBubble(props: {
-  bubble: LiveBubble;
-  index: number;
-  fontSize: number;
-  compact: boolean;
-  plain: boolean;
-  failedEmotes?: ReadonlySet<string>;
-  onEmoteError?: (key: string) => void;
-}) {
-  const bubble = props.bubble;
-  const fontSize = props.fontSize;
-  const author = bubble.nick.trim();
-  const lineHeight = Math.round(fontSize * 1.35);
-  const segments = splitDanmakuContent(bubble.text, bubble.emots);
-  const hasEmote = segments.some((segment) => segment.type === "emote");
-  const authorColor = bubble.kind === "gift" ? "#ffd479" : "#9489da";
-  const paddingX = props.compact ? Math.round(fontSize * 0.6) : Math.round(fontSize * 0.6);
-  const paddingY = props.compact ? 3 : 4;
-  const levelFont = Math.max(8, Math.round(fontSize * 0.78));
-  return (
-    <View
-      testID={`live-float-bubble-${props.index}`}
-      class="flex-row items-start"
-      style={{
-        alignSelf: "flex-start",
-        maxWidth: "100%",
-        gap: Math.round(fontSize * 0.4),
-        paddingTop: paddingY,
-        paddingBottom: paddingY,
-        paddingLeft: props.plain ? 0 : paddingX,
-        paddingRight: props.plain ? 0 : paddingX,
-        borderRadius: Math.round(fontSize * (props.compact ? 1 : 1.33)),
-        backgroundColor: props.plain ? "transparent" : "rgba(18,16,28,0.82)",
-        borderWidth: props.plain ? 0 : 1,
-        borderColor: props.plain ? "transparent" : "rgba(255,255,255,0.16)",
-      }}
-    >
-      <If when={bubble.level !== undefined && bubble.level > 0}>
-        <View
-          class="items-center justify-center"
-          style={{
-            flexShrink: 0,
-            alignSelf: "flex-start",
-            marginTop: Math.max(0, Math.round(fontSize * 0.09)),
-            paddingLeft: Math.max(3, Math.round(fontSize * 0.45)),
-            paddingRight: Math.max(3, Math.round(fontSize * 0.45)),
-            borderRadius: 999,
-            backgroundColor: "rgba(255,212,121,0.16)",
-            borderWidth: 1,
-            borderColor: "rgba(255,212,121,0.4)",
-          }}
-        >
-          <Text style={{ fontSize: levelFont, fontWeight: 600, lineHeight: levelFont + 3, color: "#ffd479" }}>
-            {`Lv.${bubble.level}`}
-          </Text>
-        </View>
-      </If>
-      <If when={author !== ""}>
-        <Text
-          style={{
-            flexShrink: 0,
-            maxWidth: Math.round(fontSize * 8),
-            numberOfLines: 1,
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            fontSize,
-            fontWeight: 500,
-            lineHeight,
-            color: authorColor,
-          }}
-        >
-          {author}
-        </Text>
-      </If>
-      <If when={!hasEmote}>
-        <Text
-          style={{
-            flexShrink: 1,
-            minWidth: 0,
-            fontSize,
-            fontWeight: 400,
-            lineHeight,
-            color: "rgba(255,255,255,0.86)",
-          }}
-        >
-          {bubble.text}
-        </Text>
-      </If>
-      <If when={hasEmote}>
-        <View
-          style={{
-            flexShrink: 1,
-            minWidth: 0,
-            flexDirection: "row",
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: 1,
-          }}
-        >
-          {segments.map((segment, index) => {
-            if (segment.type === "emote") {
-              const key = `${bubble.id}-${index}`;
-              if (props.failedEmotes?.has(key)) {
-                return (
-                  <Text style={{ fontSize, fontWeight: 400, lineHeight, color: "rgba(255,255,255,0.86)" }}>
-                    {segment.text}
-                  </Text>
-                );
-              }
-              const height = Math.round(fontSize * 1.35);
-              const width = Math.max(1, Math.round(height * segment.width / Math.max(1, segment.height)));
-              return (
-                <Image
-                  src={segment.url}
-                  style={{ width, height, flexShrink: 0 }}
-                  onError={() => props.onEmoteError?.(key)}
-                />
-              );
-            }
-            return (
-              <Text style={{ fontSize, fontWeight: 400, lineHeight, color: "rgba(255,255,255,0.86)", flexShrink: 1 }}>
-                {segment.text}
-              </Text>
-            );
-          })}
-        </View>
-      </If>
-    </View>
-  );
+interface IslandLiveDanmakuItem {
+  id: number;
+  content: string;
+  username: string;
+  tone?: "gift" | "system";
+  level?: number;
+  isSelf?: boolean;
+  receivedAt: number;
+  avatar?: string;
+  avatarFrame?: string;
+  entry?: {
+    nameColor?: string;
+    describeColor?: string;
+  };
+  ranked?: boolean;
+  badgePlan?: DanmakuBadgePlan;
+  skinKey?: string;
+  segments: DanmakuSegment[];
+}
+
+function normalizeBadgePlanForIsland(
+  decorations: PocketSenderDecorations | undefined,
+  showSpecial: boolean,
+): DanmakuBadgePlan | undefined {
+  const plan = resolveDanmakuBadgePlan(decorations, { showSpecial });
+  if (!plan) return undefined;
+  return {
+    ...(plan.rankLabel ? { rankLabel: plan.rankLabel } : {}),
+    ...(plan.fanBadge
+      ? {
+          fanBadge: {
+            text: plan.fanBadge.text,
+            level: plan.fanBadge.level,
+            img: pocketSourceUrl(plan.fanBadge.img),
+            levelColor: normalizeDanmakuColor(plan.fanBadge.levelColor, "#7A6AE4"),
+            textColor: normalizeDanmakuColor(plan.fanBadge.textColor, "#ffffff"),
+          },
+        }
+      : {}),
+    ...(plan.nameplate
+      ? {
+          nameplate: {
+            ...plan.nameplate,
+            img: pocketSourceUrl(plan.nameplate.img),
+            ...(plan.nameplate.levelImg ? { levelImg: pocketSourceUrl(plan.nameplate.levelImg) } : {}),
+            ...(plan.nameplate.levelColor
+              ? { levelColor: normalizeDanmakuColor(plan.nameplate.levelColor, "#7A6AE4") }
+              : {}),
+            ...(plan.nameplate.textColor
+              ? { textColor: normalizeDanmakuColor(plan.nameplate.textColor, "#ffffff") }
+              : {}),
+          },
+        }
+      : {}),
+    imageBadges: plan.imageBadges
+      .map((badge) => ({ url: pocketSourceUrl(badge.url), kind: badge.kind }))
+      .filter((badge) => badge.url !== ""),
+  };
 }
 
 
@@ -367,7 +315,7 @@ const FLOAT_PAGE = "/float";
 export function LiveFloatPlayer(props: {
   windowId: string;
   url: string;
-  kind: "live" | "playback";
+  kind: "live" | "playback" | "video";
   title: string;
   anchor: string;
   avatar: string;
@@ -415,7 +363,7 @@ export function LiveFloatPlayer(props: {
   const initialPreference = props.topmostPreference();
   const initialPlacementSetting = props.store.settingsSnapshot().find((item) => item.key === "danmakuPlacement")?.value;
   const initialDanmakuPlacement: LiveDanmakuPlacement = initialPlacementSetting === "left" ? "left" : "video";
-  const initialChatroomAvailable = props.pocketChatroom !== false && props.store.account().userId !== "";
+  const initialChatroomAvailable = props.kind === "live" && props.pocketChatroom !== false && props.store.account().userId !== "";
   const state = signal<LiveFloatState>(liveFloatInitialState(props.kind));
   const liveEnded = signal(false);
   const loadFailureKind = signal<LiveLoadFailureKind | null>(null);
@@ -441,6 +389,8 @@ export function LiveFloatPlayer(props: {
   let pocketReceivedCount = 0;
   const failedEndAvatars = signal<Set<string>>(new Set<string>());
   const streamUrl = signal(props.url);
+  const hlsFallbackUrl = signal("");
+  const usingHlsFallback = signal(false);
   const playbackBarrage = signal<PlaybackDanmakuEntry[]>([]);
   const playbackBarrageLoaded = signal(false);
   const playbackBarrageFailed = signal(false);
@@ -475,7 +425,7 @@ export function LiveFloatPlayer(props: {
   let composeFocusTimer: number | undefined;
   let fullscreenReturnMode: "normal" | "maximized" = "normal";
   let barrageInput: { focus(): void } | null = null;
-  let webViewRef: { evaluate(script: string): Promise<unknown>; reload(): void } | null = null;
+  let webViewRef: { evaluate(script: string): Promise<{ value: unknown }>; reload(): void } | null = null;
   const webViewMounted = signal(false);
 
   const windowWidth = (): number => frameSize().width;
@@ -539,42 +489,7 @@ export function LiveFloatPlayer(props: {
     fullscreen: isFullScreen(),
   });
   const canFloatDanmaku = (): boolean => liveDanmakuLayout().canFloatLeft;
-  const danmakuLayerStyle = () => {
-    if (flowHostOverlays) {
-      return {
-        position: "relative" as const,
-        width: "100%" as const,
-        height: Math.max(72, Math.round(liveDanmakuLayout().fontSize * 5.2)),
-        flexShrink: 0,
-        paddingLeft: 10,
-        paddingRight: 10,
-        paddingTop: 4,
-        paddingBottom: 4,
-        flexDirection: "column" as const,
-        justifyContent: "flex-end" as const,
-        alignItems: "flex-start" as const,
-        overflow: "hidden" as const,
-        gap: Math.max(2, Math.round(liveDanmakuLayout().fontSize * 0.2)),
-        pointerEvents: "none" as const,
-      };
-    }
-    const layout = liveDanmakuLayout();
-    const base = {
-      position: "absolute" as const,
-      top: (isFullScreen() ? 0 : barHeight()) + layout.inset,
-      bottom: layout.bottom,
-      zIndex: 10,
-      flexDirection: "column" as const,
-      justifyContent: "flex-end" as const,
-      alignItems: "flex-start" as const,
-      overflow: "hidden" as const,
-      gap: Math.max(2, Math.round(layout.fontSize * 0.2)),
-      pointerEvents: "none" as const,
-    };
-    return layout.width === null
-      ? { ...base, left: layout.left, right: layout.left }
-      : { ...base, left: layout.left, width: layout.width };
-  };
+  const danmakuDisplay = () => props.store.danmakuDisplay();
   const rankPositionStyle = () => {
     if (flowHostOverlays) {
       return {
@@ -713,15 +628,328 @@ export function LiveFloatPlayer(props: {
   const barrageText = signal("");
   const barrageComposing = signal(false);
   const barrageSending = signal(false);
-  const bubbleNow = signal(Date.now());
-  const bubbles = signal<LiveBubble[]>([]);
-  const failedEmoteKeys = signal<Set<string>>(new Set<string>());
   const rankUsers = signal<LiveRankUser[]>([]);
+  let islandDanmakuSeq = 1;
+  const pendingIslandDanmaku: IslandLiveDanmakuItem[] = [];
+  const trackedSkinItems: Array<{ entry?: PocketEntryBanner; decorations?: PocketSenderDecorations }> = [];
+
+  function evaluateIsland(script: string): void {
+    if (!webViewLoaded() || !webViewRef) return;
+    void webViewRef.evaluate(script).catch(() => {});
+  }
+
+  function pushBubbleSkinsToIsland() {
+    if (props.kind !== "live" || !webViewLoaded() || !webViewRef) return;
+    if (!danmakuDisplay().danmakuShowSkins) {
+      evaluateIsland("if(typeof window.__setLiveBubbleSkins==='function')window.__setLiveBubbleSkins({})");
+      return;
+    }
+    const compact = windowWidth() < 420;
+    const styleOptions = compact
+      ? { insetScale: 0.68, horizontalPaddingScale: 0.7, minHorizontalPadding: 6, minVerticalPadding: 3 }
+      : { insetScale: 0.85, horizontalPaddingScale: 0.7, minHorizontalPadding: 8, minVerticalPadding: 4 };
+    const map: Record<string, Record<string, string>> = {};
+    for (const ref of trackedSkinItems) {
+      const { primary, fallback } = bubbleSkinUrlsOf(ref);
+      if (!primary) continue;
+      const chosen = bubbleSkinStore.isFailed(primary) && fallback ? fallback : primary;
+      const skin = bubbleSkinStore.get(chosen);
+      const style = buildDanmakuBubbleSkinStyle(skin, styleOptions);
+      if (style) {
+        map[primary] = style;
+        if (chosen !== primary) map[chosen] = style;
+      }
+    }
+    const payload = JSON.stringify(map).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+    evaluateIsland(`if(typeof window.__setLiveBubbleSkins==="function")window.__setLiveBubbleSkins(${payload});`);
+  }
+
+  const bubbleSkinStore = createBubbleSkinStore(
+    (url) => props.store.live.bubbleSkin(url),
+    () => pushBubbleSkinsToIsland(),
+  );
+
+  function flushIslandDanmaku() {
+    if (!webViewLoaded() || !webViewRef || pendingIslandDanmaku.length === 0) return;
+    const batch = pendingIslandDanmaku.splice(0, pendingIslandDanmaku.length);
+    const json = JSON.stringify(batch).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+    evaluateIsland(`if(typeof window.__pushLiveDanmaku==="function")window.__pushLiveDanmaku(${json});`);
+  }
+
+  function resetIslandDanmaku() {
+    pendingIslandDanmaku.splice(0, pendingIslandDanmaku.length);
+    trackedSkinItems.splice(0, trackedSkinItems.length);
+    evaluateIsland("if(typeof window.__resetLiveDanmaku==='function')window.__resetLiveDanmaku();");
+  }
+
+  function pushLiveItemToIsland(input: {
+    content: string;
+    username: string;
+    tone?: "gift" | "system";
+    level?: number;
+    isSelf?: boolean;
+    receivedAt?: number;
+    avatar?: string;
+    entry?: PocketEntryBanner;
+    decorations?: PocketSenderDecorations;
+    emots?: LiveDanmakuEmoteMap;
+  }) {
+    if (!input.content) return;
+    const showSpecial = Boolean(input.tone) || Boolean(input.entry);
+    const badgePlan = normalizeBadgePlanForIsland(input.decorations, showSpecial);
+    const ranked = Boolean(input.decorations?.inTop || (input.decorations?.liveRank ?? 0) > 0);
+    let skinKey: string | undefined;
+    if (!input.entry && input.decorations?.bubble) {
+      const { primary, fallback } = bubbleSkinUrlsOf({ decorations: input.decorations });
+      if (primary) {
+        skinKey = primary;
+        if (!trackedSkinItems.some((item) => bubbleSkinUrlsOf(item).primary === primary)) {
+          trackedSkinItems.push({ decorations: input.decorations });
+          if (trackedSkinItems.length > 64) trackedSkinItems.shift();
+        }
+        if (danmakuDisplay().danmakuShowSkins) {
+          bubbleSkinStore.ensure(primary, fallback);
+        }
+      }
+    }
+    const entryColors = input.entry
+      ? {
+          ...(input.entry.nameColor
+            ? { nameColor: normalizeDanmakuColor(input.entry.nameColor, "#ffffff") }
+            : {}),
+          ...(input.entry.describeColor
+            ? { describeColor: normalizeDanmakuColor(input.entry.describeColor, "#ffffff") }
+            : {}),
+        }
+      : undefined;
+    const item: IslandLiveDanmakuItem = {
+      id: islandDanmakuSeq++,
+      content: input.content,
+      username: input.username,
+      ...(input.tone ? { tone: input.tone } : {}),
+      ...(input.level && input.level > 0 ? { level: input.level } : {}),
+      ...(input.isSelf ? { isSelf: true } : {}),
+      receivedAt: input.receivedAt ?? Date.now(),
+      ...(input.avatar ? { avatar: pocketSourceUrl(input.avatar) } : {}),
+      ...(input.decorations?.avatarFrame
+        ? { avatarFrame: pocketSourceUrl(input.decorations.avatarFrame) }
+        : {}),
+      ...(entryColors ? { entry: entryColors } : {}),
+      ...(ranked ? { ranked: true } : {}),
+      ...(badgePlan ? { badgePlan } : {}),
+      ...(skinKey ? { skinKey } : {}),
+      segments: splitDanmakuContent(input.content, input.emots),
+    };
+    pendingIslandDanmaku.push(item);
+    if (pendingIslandDanmaku.length > 500) {
+      pendingIslandDanmaku.splice(0, pendingIslandDanmaku.length - 500);
+    }
+    flushIslandDanmaku();
+  }
+
+  const giftEffectsEnabled = (): boolean =>
+    props.kind === "live"
+    && !liveEnded()
+    && loadFailureKind() === null
+    && danmakuDisplay().danmakuShowGiftEffects;
+
+  const entryEffectsEnabled = (): boolean =>
+    props.kind === "live"
+    && !liveEnded()
+    && loadFailureKind() === null
+    && danmakuVisible()
+    && danmakuDisplay().danmakuShowEntryEffects;
+
+  const giftEffectQueue = createGiftEffectQueue({
+    requestAsset: (eff) =>
+      props.store.live.giftEffect(
+        resolveGiftEffectUrl(eff.zipPath),
+        eff.zipMd5,
+        eff.playTime,
+        eff.giftName,
+      ),
+    startPlayback: async (_eff, asset) => {
+      if (!webViewLoaded() || !webViewRef || !asset.pagUrl) return null;
+      const script = `typeof window.__playGiftPag==="function"?window.__playGiftPag(${JSON.stringify(asset.pagUrl)}):false`;
+      const evalRes = await webViewRef.evaluate(script).catch(() => null);
+      if (evalRes?.value !== true) return null;
+      return {
+        stop: () => {
+          evaluateIsland("if(typeof window.__clearGiftPag==='function')window.__clearGiftPag();");
+        },
+      };
+    },
+  });
+
+  const entryEffectQueue = createEntryEffectQueue({
+    requestPagUrl: async (event) => {
+      const candidates = [event.entry.iosUrl, event.entry.androidUrl]
+        .map((raw) => (raw ? pocketSourceUrl(raw) : ""))
+        .filter((url, idx, arr) => url !== "" && arr.indexOf(url) === idx);
+      for (const url of candidates) {
+        try {
+          const pagUrl = await props.store.live.entryEffect(url);
+          if (pagUrl) return pagUrl;
+        } catch {}
+      }
+      return null;
+    },
+    startPlayback: async (event, pagUrl) => {
+      if (!webViewLoaded() || !webViewRef) return null;
+      const payload = {
+        username: event.nick,
+        content: event.text,
+        level: event.level,
+        avatar: event.avatar ? pocketSourceUrl(event.avatar) : undefined,
+        avatarFrame: event.decorations?.avatarFrame
+          ? pocketSourceUrl(event.decorations.avatarFrame)
+          : undefined,
+        entry: {
+          ...(event.entry.nameColor
+            ? { nameColor: normalizeDanmakuColor(event.entry.nameColor, "#ffffff") }
+            : {}),
+          ...(event.entry.describeColor
+            ? { describeColor: normalizeDanmakuColor(event.entry.describeColor, "#ffffff") }
+            : {}),
+        },
+        pagUrl: pagUrl ?? "",
+      };
+      const json = JSON.stringify(payload).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+      const evalRes = await webViewRef
+        .evaluate(`typeof window.__playEntryBanner==="function"?window.__playEntryBanner(${json}):0`)
+        .catch(() => null);
+      const rawDuration = evalRes?.value;
+      const durationMs = typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration > 0
+        ? rawDuration
+        : 0;
+      const holdMs = durationMs > 0 ? Math.min(4500, Math.max(2600, durationMs)) : 3200;
+      const fadeTimer = setTimeout(() => {
+        evaluateIsland("if(typeof window.__fadeOutEntryBanner==='function')window.__fadeOutEntryBanner();");
+      }, holdMs);
+      return {
+        durationMs,
+        stop: () => {
+          clearTimeout(fadeTimer);
+          evaluateIsland("if(typeof window.__clearEntryBanner==='function')window.__clearEntryBanner();");
+        },
+      };
+    },
+  });
   const failedRankAvatars = signal<Set<string>>(new Set<string>());
   const rankOnline = signal(0);
   const rankAllMoney = signal(0);
   const rankExpanded = signal(false);
   const rankTitleHover = signal(false);
+  /** 连麦贡献值榜单（MICROPHONE_CONNECTION_SCORE）：与互动榜共用同一面板。 */
+  const cohostUsers = signal<LiveCohostUser[]>([]);
+  const panelSource = signal<"rank" | "cohost">("cohost");
+  const activePanelSource = (): "rank" | "cohost" => {
+    if (panelSource() === "cohost" && cohostUsers().length > 0) return "cohost";
+    if (panelSource() === "rank" && rankUsers().length > 0) return "rank";
+    return cohostUsers().length > 0 ? "cohost" : "rank";
+  };
+  const activePanelLabel = (): string => activePanelSource() === "cohost" ? "连麦榜" : "互动榜";
+  const canSwitchPanelSource = (): boolean => cohostUsers().length > 0 && rankUsers().length > 0;
+  const panelUsers = () => {
+    if (activePanelSource() === "cohost") {
+      return cohostUsers().slice(0, 10).map((user, index) => ({
+        key: `cohost:${user.userId || index}`,
+        userId: user.userId,
+        userName: user.userName,
+        avatar: user.avatar,
+        level: undefined as number | undefined,
+        money: undefined as number | undefined,
+        score: user.score,
+      }));
+    }
+    return rankUsers().slice(0, 10).map((user, index) => ({
+      key: `rank:${user.userId || index}`,
+      userId: user.userId,
+      userName: user.userName,
+      avatar: user.avatar,
+      level: user.level,
+      money: user.money,
+      score: undefined as number | undefined,
+    }));
+  };
+  const panelTopUsers = () => {
+    if (activePanelSource() === "cohost") {
+      return cohostUsers().slice(0, 3).map((user) => ({ avatar: user.avatar, userName: user.userName, userId: user.userId }));
+    }
+    return rankUsers().slice(0, 3).map((user) => ({ avatar: user.avatar, userName: user.userName, userId: user.userId }));
+  };
+  const formatCohostScore = (score: number): string => {
+    if (!Number.isFinite(score) || score <= 0) return "0";
+    if (score >= 10000) return `${(score / 10000).toFixed(1)}w`;
+    return String(Math.floor(score));
+  };
+  const liveAnnouncement = createLiveAnnouncementController();
+  const announcementOpen = signal(false);
+  const announcementUnread = signal(false);
+  const announcementAutoShown = signal(false);
+  let announcementAutoCloseTimer: number | undefined;
+  function clearAnnouncementAutoClose() {
+    if (announcementAutoCloseTimer === undefined) return;
+    clearTimeout(announcementAutoCloseTimer);
+    announcementAutoCloseTimer = undefined;
+  }
+  function scheduleAnnouncementAutoClose() {
+    clearAnnouncementAutoClose();
+    announcementAutoCloseTimer = setTimeout(() => {
+      announcementAutoCloseTimer = undefined;
+      if (announcementOpen()) announcementOpen.set(false);
+    }, 7000);
+  }
+  function onLiveAnnouncement(change: ReturnType<typeof liveAnnouncement.fromChat>) {
+    if (!change.applied) return;
+    if (!change.current) {
+      clearAnnouncementAutoClose();
+      announcementOpen.set(false);
+      announcementUnread.set(false);
+      return;
+    }
+    const changed =
+      !change.previous
+      || change.previous.text !== change.current.text
+      || change.previous.time !== change.current.time;
+    if (!changed) return;
+    if (!announcementAutoShown()) {
+      if (isFullScreen() || playerFullscreen()) {
+        announcementUnread.set(true);
+        return;
+      }
+      announcementAutoShown.set(true);
+      announcementOpen.set(true);
+      announcementUnread.set(false);
+      scheduleAnnouncementAutoClose();
+      return;
+    }
+    if (announcementOpen()) {
+      scheduleAnnouncementAutoClose();
+    } else {
+      announcementUnread.set(true);
+    }
+  }
+  function toggleAnnouncement() {
+    if (!liveAnnouncement.announcement()) return;
+    if (announcementOpen()) {
+      clearAnnouncementAutoClose();
+      announcementOpen.set(false);
+      return;
+    }
+    announcementOpen.set(true);
+    announcementUnread.set(false);
+  }
+  const announcementTimeText = (): string => {
+    const time = liveAnnouncement.announcement()?.time;
+    return time ? `更新于 ${new Date(time).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}` : "";
+  };
+  const giftOpen = signal(false);
+  const giftAccount = (): string => {
+    const current = props.store.account();
+    return `${current.loggedIn ? 1 : 0}|${current.userId}|${current.savedAtMs}`;
+  };
+  const canGift = (): boolean => props.kind === "live" && props.source === "user" && props.store.account().loggedIn && !liveEnded() && loadFailureKind() === null;
   let chatGeneration = 0;
   let chatPollTimer: number | undefined;
   let chatBubbleTimer: number | undefined;
@@ -804,6 +1032,8 @@ export function LiveFloatPlayer(props: {
       closeFloatWindow();
       return;
     }
+    const me = myChatUserId();
+    if (notice.targetId && me && notice.targetId !== me) return;
     // 管理员操作须是房主本人，其余只认成员操作（缺失按成员放行）。
     if (notice.operatorType === 2) {
       const owner = props.ownerUserId || "";
@@ -831,6 +1061,16 @@ export function LiveFloatPlayer(props: {
     if (gen !== chatGeneration) return;
     const message = normalizeLiveChatMessage(raw, props.liveId);
     if (message === null) return;
+    if (message.announcement !== undefined) {
+      onLiveAnnouncement(liveAnnouncement.fromChat(message.announcement));
+      return;
+    }
+    if (message.kind === "cohost") {
+      const users = message.cohostUsers ?? [];
+      cohostUsers.set(users);
+      if (rankExpanded() && users.length > 0 && rankUsers().length > 0) panelSource.set("cohost");
+      return;
+    }
     if (message.kind === "rank") {
       if (message.rankUsers !== undefined) {
         if (message.rankUsers.length > 0 || rankUsers().length === 0) {
@@ -867,10 +1107,35 @@ export function LiveFloatPlayer(props: {
         return;
       }
     }
-    const bubble = liveBubbleFromMessage(message, now, raw.uuid);
-    if (bubble) {
+    if (message.giftEffect && giftEffectsEnabled()) {
+      giftEffectQueue.enqueue(message.giftEffect);
+    }
+    if (message.entry && (message.entry.iosUrl || message.entry.androidUrl) && entryEffectsEnabled()) {
+      entryEffectQueue.enqueue({
+        nick: message.nick,
+        text: message.text,
+        level: message.level,
+        avatar: message.avatar,
+        decorations: message.decorations,
+        entry: message.entry,
+      });
+    }
+    if (
+      (message.kind === "barrage" || message.kind === "gift" || message.kind === "system")
+      && message.text
+    ) {
       pocketReceivedCount += 1;
-      bubbles.set(appendLiveBubble(bubbles(), bubble));
+      const tone = message.kind === "gift" ? "gift" : message.kind === "system" ? "system" : undefined;
+      pushLiveItemToIsland({
+        content: message.text,
+        username: message.nick,
+        tone,
+        level: message.level,
+        receivedAt: now,
+        avatar: message.avatar,
+        entry: message.entry,
+        decorations: message.decorations,
+      });
     }
   }
 
@@ -967,11 +1232,13 @@ export function LiveFloatPlayer(props: {
   }
 
   function applyBilibiliSession(
-    session: { url: string; qn?: number | null; qualities?: BilibiliLiveQuality[] | null; availableMaxQn?: number | null },
+    session: { url: string; hlsUrl?: string | null; qn?: number | null; qualities?: BilibiliLiveQuality[] | null; availableMaxQn?: number | null },
     roomId: number,
     preferred: number | null = preferredBilibiliQn(),
   ) {
     streamSource.set("bilibili");
+    hlsFallbackUrl.set(typeof session.hlsUrl === "string" ? session.hlsUrl : "");
+    usingHlsFallback.set(false);
     bilibiliRoomIdSignal.set(roomId);
     const actualQn = typeof session.qn === "number" && session.qn > 0 ? session.qn : undefined;
     bilibiliQnSignal.set(actualQn);
@@ -1082,6 +1349,8 @@ export function LiveFloatPlayer(props: {
           bilibiliQnSignal.set(bili.qn);
           bilibiliQualitiesSignal.set(bili.qualities);
           bilibiliMaxQnSignal.set(bili.availableMaxQn);
+          hlsFallbackUrl.set((bili as { hlsUrl?: string }).hlsUrl ?? "");
+          usingHlsFallback.set(false);
           webViewLoaded.set(false);
           streamUrl.set(bili.url);
           setTimeout(() => {
@@ -1096,7 +1365,10 @@ export function LiveFloatPlayer(props: {
         if (liveEnded()) return;
         if (playback.localUrl === "") throw new Error("未获取到公演直播流地址");
         streamSource.set("pocket");
+        hlsFallbackUrl.set("");
+        usingHlsFallback.set(false);
         bilibiliQnSignal.set(undefined);
+        bilibiliQualitiesSignal.set([]);
         bilibiliQualitiesSignal.set([]);
         bilibiliMaxQnSignal.set(undefined);
         preferredBilibiliQn.set(null);
@@ -1132,13 +1404,6 @@ export function LiveFloatPlayer(props: {
     }
   }
 
-  function markEmoteFailed(key: string) {
-    if (failedEmoteKeys().has(key)) return;
-    const next = new Set(failedEmoteKeys());
-    next.add(key);
-    failedEmoteKeys.set(next);
-  }
-
   function enterLiveEnded(by: LiveEndBy = "detail") {
     if (props.kind !== "live" || liveEnded()) return;
     trackLiveEnded(by);
@@ -1148,9 +1413,14 @@ export function LiveFloatPlayer(props: {
     props.store.live.markUnavailable(props.liveId);
     props.store.bilibili.stopLiveStream(activeLiveId());
     stopChatSession();
-    bubbles.set([]);
-    failedEmoteKeys.set(new Set<string>());
+    giftEffectQueue.clear();
+    entryEffectQueue.clear();
+    resetIslandDanmaku();
     rankUsers.set([]);
+    cohostUsers.set([]);
+    liveAnnouncement.announcement.set(null);
+    announcementOpen.set(false);
+    announcementUnread.set(false);
     rankOnline.set(0);
     rankAllMoney.set(0);
     syncAwake(false);
@@ -1241,8 +1511,17 @@ export function LiveFloatPlayer(props: {
     chatNotice.set("");
     chatProblem.set("");
     chatBarred.set(false);
-    bubbles.set([]);
+    giftEffectQueue.clear();
+    entryEffectQueue.clear();
+    resetIslandDanmaku();
     rankUsers.set([]);
+    cohostUsers.set([]);
+    panelSource.set("cohost");
+    liveAnnouncement.reset();
+    clearAnnouncementAutoClose();
+    announcementOpen.set(false);
+    announcementUnread.set(false);
+    announcementAutoShown.set(false);
     failedRankAvatars.set(new Set<string>());
     rankOnline.set(0);
     rankAllMoney.set(0);
@@ -1271,7 +1550,6 @@ export function LiveFloatPlayer(props: {
       }
       chatStatus.set("connecting");
       chatPollTimer = setInterval(() => pollChatRoom(room, gen), 400);
-      chatBubbleTimer = setInterval(() => bubbleNow.set(Date.now()), 250);
     } catch (caught) {
       if (gen !== chatGeneration) return;
       chatConnected.set(false);
@@ -1317,12 +1595,13 @@ export function LiveFloatPlayer(props: {
       const uuid = result.uuid || `self-${now}`;
       pendingSelfEcho.push({ uuid, userId, text, expiresAt: now + 10_000 });
       while (pendingSelfEcho.length > 8) pendingSelfEcho.shift();
-      const bubble = liveBubbleFromMessage(
-        { kind: "barrage", text, nick: me.nickname || "我", userId, uuid, avatar: me.avatar || undefined },
-        now,
-        uuid,
-      );
-      if (bubble) bubbles.set(appendLiveBubble(bubbles(), bubble));
+      pushLiveItemToIsland({
+        content: text,
+        username: me.nickname || "我",
+        isSelf: true,
+        receivedAt: now,
+        avatar: me.avatar || undefined,
+      });
     } catch (caught) {
       trackEvent("danmaku:send", { starName, result: "fail", reason: "error" }, FLOAT_PAGE);
       showToast(`弹幕发送失败：${chatErrorText(caught)}`);
@@ -1406,6 +1685,42 @@ export function LiveFloatPlayer(props: {
     if (webViewMounted() && rankOnline() > 0) pushLiveOnlineToIsland();
   });
 
+  // WebView 加载完成后刷新待投直播弹幕、展示开关（徽章/皮肤/可否跟发）与输入框高度避让。
+  effect(() => {
+    if (props.kind !== "live" || !webViewLoaded() || !webViewRef) return;
+    const display = danmakuDisplay();
+    const canComposeNow = chatroomId() !== "" && props.store.account().loggedIn && !liveEnded();
+    const cfg = JSON.stringify({
+      showBadges: display.danmakuShowBadges,
+      showSkins: display.danmakuShowSkins,
+      canCompose: canComposeNow,
+    });
+    evaluateIsland(`if(typeof window.__setLiveDanmakuConfig==="function")window.__setLiveDanmakuConfig(${cfg});`);
+    evaluateIsland(`if(typeof window.__setLiveComposeOpen==="function")window.__setLiveComposeOpen(${composeOpen()});`);
+    if (display.danmakuShowSkins) {
+      for (const ref of trackedSkinItems) {
+        const { primary, fallback } = bubbleSkinUrlsOf(ref);
+        if (primary) bubbleSkinStore.ensure(primary, fallback);
+      }
+    }
+    pushBubbleSkinsToIsland();
+    flushIslandDanmaku();
+  });
+
+  effect(() => {
+    if (!giftEffectsEnabled()) {
+      giftEffectQueue.clear();
+      evaluateIsland("if(typeof window.__clearGiftPag==='function')window.__clearGiftPag();");
+    }
+  });
+
+  effect(() => {
+    if (!entryEffectsEnabled()) {
+      entryEffectQueue.clear();
+      evaluateIsland("if(typeof window.__clearEntryBanner==='function')window.__clearEntryBanner();");
+    }
+  });
+
   function toggleRankExpanded() {
     const next = !rankExpanded();
     rankExpanded.set(next);
@@ -1423,9 +1738,36 @@ export function LiveFloatPlayer(props: {
     failedRankAvatars.set(next);
   }
 
+  let lastFloatGiftKey = "";
+  effect(() => {
+    const key = `${giftAccount()}|${props.liveId}`;
+    if (key === lastFloatGiftKey) return;
+    lastFloatGiftKey = key;
+    if (giftOpen()) giftOpen.set(false);
+  });
+  effect(() => {
+    if (!canGift() && !giftOpen()) return;
+    if (!canGift()) giftOpen.set(false);
+  });
+
   effect(() => {
     void startChatSession();
     return () => stopChatSession();
+  });
+
+  // 初始公告：浮窗没有其它详情请求，进场时补拉一次详情；推送到达会按时序覆盖。
+  effect(() => {
+    if (props.kind !== "live" || props.pocketChatroom === false) return;
+    let cancelled = false;
+    const applyDetail = liveAnnouncement.beginDetail();
+    void props.store.live.fetchDetail(props.liveId).then((detail) => {
+      if (cancelled || liveEnded()) return;
+      const text = (detail.announcement || "").trim();
+      onLiveAnnouncement(applyDetail(text));
+    }).catch(() => {
+      // 详情补拉失败不影响播放与推送公告。
+    });
+    return () => { cancelled = true; };
   });
 
   // 只统计真正播放的时间；暂停/重连/结束时清理定时器，恢复播放后继续累计。
@@ -1524,10 +1866,12 @@ export function LiveFloatPlayer(props: {
     syncLevel(nextGlobal, state().playing);
   });
 
+  const kindLabel = (): string => (props.kind === "playback" ? "回放" : props.kind === "video" ? "视频" : "直播");
+
   // 窗口标题与栏高跟随尺寸曲线；用户手动缩放后不再自动调整比例。
   effect(() => {
-    const modeLabel = props.kind === "playback" ? "回放" : "直播";
-    const nextTitle = `${modeLabel} · ${props.anchor}: ${props.title}`;
+    const modeLabel = kindLabel();
+    const nextTitle = props.anchor ? `${modeLabel} · ${props.anchor}: ${props.title}` : `${modeLabel} · ${props.title}`;
     if (nextTitle === lastTitle) return;
     lastTitle = nextTitle;
     win.set({ title: nextTitle });
@@ -1586,6 +1930,8 @@ export function LiveFloatPlayer(props: {
       if (props.kind === "live" && streamSource() === "bilibili") {
         props.store.bilibili.stopLiveStream(activeLiveId());
       }
+      giftEffectQueue.dispose();
+      entryEffectQueue.dispose();
       webViewRef = null;
       syncAwake(false);
     };
@@ -1749,7 +2095,6 @@ export function LiveFloatPlayer(props: {
         const batch = props.store.bilibili.danmakuPoll(room, subscriber);
         if (batch.items.length === 0) return;
         const now = Date.now();
-        let next = bubbles();
         for (let index = 0; index < batch.items.length; index++) {
           const item = batch.items[index];
           const emots = item.emots && item.emots.length > 0
@@ -1758,17 +2103,13 @@ export function LiveFloatPlayer(props: {
               { url: emote.url, width: emote.width, height: emote.height },
             ]))
             : undefined;
-          next = appendLiveBubble(next, {
-            id: `bili-${room}-${now}-${index}-${Math.random().toString(36).slice(2)}`,
-            kind: "barrage",
-            text: item.text,
-            nick: item.username,
-            userId: item.userId === undefined || item.userId === null ? "" : String(item.userId),
+          pushLiveItemToIsland({
+            content: item.text,
+            username: item.username,
+            receivedAt: now,
             emots,
-            expiresAt: now + 6000,
           });
         }
-        bubbles.set(next);
       }, 200);
     };
     void start();
@@ -1777,13 +2118,6 @@ export function LiveFloatPlayer(props: {
       if (pollTimer !== undefined) clearInterval(pollTimer);
       props.store.bilibili.danmakuStop(room, subscriber);
     };
-  });
-
-  // 气泡层时钟：没有口袋聊天室时（B 站弹幕 / 公演）也要驱动过期回收。
-  effect(() => {
-    if (props.kind !== "live" || liveEnded()) return;
-    const timer = setInterval(() => bubbleNow.set(Date.now()), 250);
-    return () => clearInterval(timer);
   });
 
   // 公演匹配不到 B 站直播间时在控制条上说明“暂无弹幕”。
@@ -1820,9 +2154,25 @@ export function LiveFloatPlayer(props: {
     }
   });
 
+  function tryBilibiliHlsFallback(): boolean {
+    if (props.kind !== "live" || streamSource() !== "bilibili") return false;
+    if (usingHlsFallback() || livePlayTracked || liveEnded()) return false;
+    const hlsUrl = hlsFallbackUrl();
+    if (!hlsUrl) return false;
+    usingHlsFallback.set(true);
+    webViewLoaded.set(false);
+    streamUrl.set(hlsUrl);
+    state.set({ ...state(), status: "FLV 播放失败，正在切换 B 站 HLS 兜底…", error: "", ended: false, playing: false });
+    setTimeout(() => {
+      try { webViewRef?.reload(); } catch { /* not ready */ }
+    }, 0);
+    return true;
+  }
+
   function acceptMessage(raw: string) {
     if (props.kind === "live" && liveEnded()) return;
     const parsed = parsePlayerMessage(raw);
+    if (parsed.ok && (parsed.message.kind === "error" || parsed.message.kind === "exhausted") && tryBilibiliHlsFallback()) return;
     if (parsed.ok && parsed.message.kind === "live-quality") {
       if (props.kind === "live") void switchBilibiliQuality(parsed.message.qn);
       return;
@@ -1856,14 +2206,25 @@ export function LiveFloatPlayer(props: {
         trackEvent("danmaku:placement", { placement: message.placement }, FLOAT_PAGE);
         return;
       }
-      if (message.kind === "ready" && props.kind === "playback" && !playbackTracked) {
+      if (message.kind === "danmaku-prefill") {
+        if (props.kind === "live" && chatroomId() !== "") {
+          barrageText.set(message.text.slice(0, POCKET_DANMAKU_MAX_LENGTH));
+          composeOpen.set(true);
+          danmakuVisible.set(true);
+          focusBarrageInput();
+        }
+        return;
+      }
+      if (message.kind === "ready" && (props.kind === "playback" || props.kind === "video") && !playbackTracked) {
         playbackTracked = true;
         markPlayDurationStarted(playDurationId);
-        trackEvent("playback:play", {
-          title: props.anchor,
-          media: props.liveType !== 1 ? "radio" : "video",
-          source: props.source === "open" ? "open" : "user",
-        }, FLOAT_PAGE);
+        if (props.kind === "playback") {
+          trackEvent("playback:play", {
+            title: props.anchor,
+            media: props.liveType !== 1 ? "radio" : "video",
+            source: props.source === "open" ? "open" : "user",
+          }, FLOAT_PAGE);
+        }
       }
       if (message.kind === "playing") {
         if (props.kind === "live" && !livePlayTracked) {
@@ -1876,14 +2237,16 @@ export function LiveFloatPlayer(props: {
             source: props.source === "open" ? "open" : props.source === "bilibili" ? "bilibili" : "user",
           }, FLOAT_PAGE);
         }
-        if (props.kind === "playback" && !playbackTracked) {
+        if ((props.kind === "playback" || props.kind === "video") && !playbackTracked) {
           playbackTracked = true;
           markPlayDurationStarted(playDurationId);
-          trackEvent("playback:play", {
-            title: props.anchor,
-            media: props.liveType !== 1 ? "radio" : "video",
-            source: props.source === "open" ? "open" : "user",
-          }, FLOAT_PAGE);
+          if (props.kind === "playback") {
+            trackEvent("playback:play", {
+              title: props.anchor,
+              media: props.liveType !== 1 ? "radio" : "video",
+              source: props.source === "open" ? "open" : "user",
+            }, FLOAT_PAGE);
+          }
         }
       }
       if (message.kind === "reconnecting") {
@@ -2002,8 +2365,7 @@ export function LiveFloatPlayer(props: {
     }
   }
 
-  const kindLabel = (): string => (props.kind === "playback" ? "回放" : "直播");
-  const headerButtonStyle = { width: 24, height: 22, borderRadius: 6, alignItems: "center" as const, justifyContent: "center" as const, backgroundColor: "transparent" as const };
+
 
   return (
     <View class="flex-1" style={{ position: "relative", overflow: "hidden", backgroundColor: "#09090b" }}>
@@ -2012,7 +2374,7 @@ export function LiveFloatPlayer(props: {
           class="flex-row items-center"
           style={{
             height: barHeight(),
-            gap: barHeight() >= 36 ? 9 : 6,
+            gap: barHeight() >= 34 ? 9 : 6,
             paddingLeft: 6,
             paddingRight: 0,
             flexShrink: 0,
@@ -2057,13 +2419,17 @@ export function LiveFloatPlayer(props: {
             class="flex-row items-center justify-center"
             style={{
               flexShrink: 0,
-              paddingLeft: barHeight() >= 36 ? 9 : 7,
-              paddingRight: barHeight() >= 36 ? 9 : 7,
+              paddingLeft: barHeight() >= 34 ? 9 : 7,
+              paddingRight: barHeight() >= 34 ? 9 : 7,
               paddingTop: 2,
               paddingBottom: 2,
               borderRadius: 999,
-              backgroundColor: props.kind === "playback" ? "#7467c7" : (isHeaderHover("kind") ? "#f2566d" : "#f43f5e"),
-              backgroundImage: props.kind === "playback" ? "linear-gradient(135deg, #8a7ed6, #7467c7)" : undefined,
+              backgroundColor: props.kind === "playback" ? "#7467c7" : props.kind === "video" ? "#5b6ef5" : (isHeaderHover("kind") ? "#f2566d" : "#f43f5e"),
+              backgroundImage: props.kind === "playback"
+                ? "linear-gradient(135deg, #8a7ed6, #7467c7)"
+                : props.kind === "video"
+                  ? "linear-gradient(135deg, #748bff, #5b6ef5)"
+                  : undefined,
             }}
           >
             <View style={{ width: 22, height: 14, alignItems: "center", justifyContent: "center" }}>
@@ -2071,8 +2437,8 @@ export function LiveFloatPlayer(props: {
                 <Image src={UI_ICONS.link} style={{ width: 12, height: 12, tintColor: "#ffffff" }} />
               </If>
               <If when={!isHeaderHover("kind")}>
-                <Text style={{ fontSize: barHeight() >= 36 ? 11 : 10, fontWeight: 600, lineHeight: 14, color: "#ffffff" }}>
-                  {props.kind === "playback" ? "回放" : "直播"}
+                <Text style={{ fontSize: barHeight() >= 34 ? 10.5 : 10, fontWeight: 600, lineHeight: 14, color: "#ffffff" }}>
+                  {kindLabel()}
                 </Text>
               </If>
             </View>
@@ -2097,9 +2463,9 @@ export function LiveFloatPlayer(props: {
           <View class="flex-1 min-w-0">
             <Text
               style={{
-                fontSize: barHeight() >= 36 ? 13.5 : 12.5,
+                fontSize: barHeight() >= 34 ? 13 : 12,
                 fontWeight: 600,
-                lineHeight: 18,
+                lineHeight: 17,
                 color: "#1a1629",
                 overflow: "hidden",
                 numberOfLines: 1,
@@ -2110,7 +2476,54 @@ export function LiveFloatPlayer(props: {
             </Text>
           </View>
 
-          <If when={watchMs() >= 1000 && barHeight() >= 34}>
+          <If when={canGift()}>
+            <Button
+              testID="live-float-gift-toggle"
+              accessibilityLabel={giftOpen() ? "收起礼物" : "送礼物"}
+              onPress={() => giftOpen.set(!giftOpen())}
+              class="flex-row items-center"
+              style={{ flexShrink: 0, height: Math.round(barHeight() - 8), gap: 4, paddingLeft: 8, paddingRight: 8, borderRadius: 999, backgroundColor: giftOpen() ? "rgba(229,160,13,0.26)" : "rgba(229,160,13,0.14)", borderWidth: 1, borderColor: "rgba(190,133,15,0.28)" }}
+            >
+              <Image src={UI_ICONS.dockElections} style={{ width: 12, height: 12, flexShrink: 0, tintColor: "#8a6208" }} />
+              <If when={barHeight() >= 32}>
+                <Text style={{ fontSize: 10.5, fontWeight: 600, color: "#8a6208" }}>礼物</Text>
+              </If>
+            </Button>
+          </If>
+
+          <If when={liveAnnouncement.announcement() !== null}>
+            <Button
+              testID="live-float-announcement"
+              accessibilityLabel={announcementUnread() ? "有新公告，点击查看" : announcementOpen() ? "收起公告" : "查看直播公告"}
+              onPress={toggleAnnouncement}
+              class="flex-row items-center"
+              style={{
+                flexShrink: 0,
+                maxWidth: barHeight() >= 34 ? 200 : 92,
+                height: Math.round(barHeight() - 8),
+                gap: 4,
+                paddingLeft: 7,
+                paddingRight: 7,
+                borderRadius: 999,
+                backgroundColor: announcementOpen() ? "rgba(247,186,42,0.34)" : "rgba(247,186,42,0.16)",
+                borderWidth: 1,
+                borderColor: "rgba(190,133,15,0.26)",
+              }}
+            >
+              <Image src={UI_ICONS.document} style={{ width: 12, height: 12, flexShrink: 0, tintColor: "#7a5200" }} />
+              <If when={barHeight() >= 32}>
+                <Text style={{ flexShrink: 0, fontSize: 10.5, fontWeight: 600, color: "#7a5200" }}>公告</Text>
+                <Text style={{ minWidth: 0, fontSize: 10.5, color: "#6d5a37", numberOfLines: 1, overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {liveAnnouncement.announcement()?.text ?? ""}
+                </Text>
+              </If>
+              <If when={announcementUnread()}>
+                <View style={{ position: "absolute", right: 1, top: 1, width: 7, height: 7, borderRadius: 999, backgroundColor: "#f43f5e", borderWidth: 1.5, borderColor: "#f3f0fb" }} />
+              </If>
+            </Button>
+          </If>
+
+          <If when={watchMs() >= 1000 && barHeight() >= 32}>
             <Text
               testID="live-float-watch-duration"
               style={{
@@ -2158,6 +2571,56 @@ export function LiveFloatPlayer(props: {
             </Button>
           </View>
         </TitleBar>
+      </If>
+      <If when={liveAnnouncement.announcement() !== null && announcementOpen() && !isFullScreen() && !playerFullscreen()}>
+        <View
+          testID="live-float-announcement-popover"
+          style={{
+            position: "absolute",
+            right: 10,
+            top: barHeight() + 8,
+            zIndex: 38,
+            width: Math.min(340, Math.max(200, windowWidth() - 20)),
+            maxHeight: Math.max(120, Math.round(windowHeight() * 0.48)),
+            borderRadius: 14,
+            backgroundColor: "#fbf9ff",
+            borderWidth: 1,
+            borderColor: "rgba(116,103,199,0.18)",
+            overflow: "hidden",
+            boxShadow: [{ x: 0, y: 12, blur: 30, spread: -10, color: "rgba(20,18,32,0.42)" }],
+          }}
+        >
+          <View class="flex-row items-center" style={{ gap: 6, paddingLeft: 12, paddingRight: 8, paddingTop: 9, paddingBottom: 8, borderBottomWidth: 1, borderBottomColor: "rgba(116,103,199,0.10)" }}>
+            <Text style={{ flexShrink: 0, fontSize: 13, fontWeight: 600, color: "#6b4500" }}>直播公告</Text>
+            <If when={announcementTimeText() !== ""}>
+              <Text style={{ flex: 1, minWidth: 0, fontSize: 10.5, color: "#68617c", numberOfLines: 1 }}>{announcementTimeText()}</Text>
+            </If>
+            <Button
+              accessibilityLabel="关闭公告"
+              onPress={() => { clearAnnouncementAutoClose(); announcementOpen.set(false); }}
+              class="items-center justify-center"
+              style={{ flexShrink: 0, width: 22, height: 22, borderRadius: 999, backgroundColor: "rgba(116,103,199,0.10)" }}
+            >
+              <Image src={UI_ICONS.close} style={{ width: 11, height: 11, tintColor: "#564aa6" }} />
+            </Button>
+          </View>
+          <Scroll style={{ maxHeight: Math.max(80, Math.round(windowHeight() * 0.48) - 48) }} contentStyle={{ paddingLeft: 12, paddingRight: 12, paddingTop: 9, paddingBottom: 11 }}>
+            <Text testID="live-float-announcement-text" style={{ fontSize: 12.5, lineHeight: 19, color: "#3a344c" }}>{liveAnnouncement.announcement()?.text ?? ""}</Text>
+          </Scroll>
+        </View>
+      </If>
+      <If when={giftOpen() && canGift()}>
+        <View style={{ position: "absolute", right: 10, top: barHeight() + 8, zIndex: 40 }}>
+          <GiftPanel
+            store={props.store}
+            kind="live"
+            liveId={props.liveId}
+            account={giftAccount()}
+            memberName={props.anchor}
+            canSend={canGift()}
+            onClose={() => giftOpen.set(false)}
+          />
+        </View>
       </If>
       <If when={!playerFullscreen() && showFloatOverlay()}>
         <View style={flowHostOverlays ? { flexShrink: 0, gap: 6, paddingLeft: 10, paddingRight: 10, paddingTop: 4, pointerEvents: "none" } : { position: "absolute", top: barHeight() + 8, left: 10, right: 10, zIndex: 14, gap: 6, pointerEvents: "none" }}>
@@ -2208,7 +2671,7 @@ export function LiveFloatPlayer(props: {
         <If when={!(props.kind === "live" && (liveEnded() || (flowHostOverlays && (ended() || loadFailureKind() !== null))))}>
           <WebView
             ref={(node) => { webViewRef = node; if (node) webViewMounted.set(true); }}
-            html={props.kind === "playback"
+            html={props.kind === "playback" || props.kind === "video"
               ? buildVodPlayerHtml(
                 props.url,
                 props.title,
@@ -2218,7 +2681,7 @@ export function LiveFloatPlayer(props: {
                 props.carouselIntervalMs,
                 false,
                 {
-                  available: (props.barrageUrl ?? "") !== "",
+                  available: props.kind === "playback" && (props.barrageUrl ?? "") !== "",
                   entries: [],
                   loaded: false,
                   failed: false,
@@ -2226,7 +2689,7 @@ export function LiveFloatPlayer(props: {
                   startTimeMs: props.startTimeMs ?? 0,
                 },
                 runtimeBaseUrl,
-                flowHostOverlays ? "download" : undefined,
+                props.kind === "playback" && flowHostOverlays ? "download" : undefined,
               )
               : buildLivePlayerHtml(
                 streamUrl(),
@@ -2242,6 +2705,8 @@ export function LiveFloatPlayer(props: {
                   startTimeMs: props.startTimeMs ?? 0,
                   onlineNum: props.onlineNum ?? 0,
                   danmakuPlacement: initialDanmakuPlacement,
+                  danmakuShowBadges: danmakuDisplay().danmakuShowBadges,
+                  danmakuShowSkins: danmakuDisplay().danmakuShowSkins,
                   streamSourceLabel: streamSourceLabel(),
                   streamSourceKind: streamSource(),
                   qualityLabel: streamQualityLabel(),
@@ -2252,7 +2717,7 @@ export function LiveFloatPlayer(props: {
                 runtimeBaseUrl,
                 flowHostOverlays && props.source !== "bilibili" ? "record" : undefined,
               )}
-            baseUrl={playerBaseUrl(props.kind === "playback" ? "vod" : "live")}
+            baseUrl={playerBaseUrl(props.kind === "playback" || props.kind === "video" ? "vod" : "live")}
             style={{ width: "100%", height: "100%" }}
             onLoad={() => { webViewLoaded.set(true); }}
             onMessage={(event) => acceptMessage(event.data)}
@@ -2370,25 +2835,7 @@ export function LiveFloatPlayer(props: {
           </View>
         </View>
       </If>
-      <If when={props.kind === "live" && !playerFullscreen() && !ended() && !liveLoadFailed() && danmakuVisible() && (chatroomId() !== "" || danmakuRoomId() !== undefined)}>
-        <View
-          testID="live-float-danmaku-layer"
-          style={danmakuLayerStyle()}
-        >
-          {activeLiveBubbles(bubbles(), bubbleNow()).map((bubble, index) => (
-            <LiveDanmakuBubble
-              bubble={bubble}
-              index={index}
-              fontSize={liveDanmakuLayout().fontSize}
-              compact={windowWidth() < 420}
-              plain={liveDanmakuLayout().floating}
-              failedEmotes={failedEmoteKeys()}
-              onEmoteError={markEmoteFailed}
-            />
-          ))}
-        </View>
-      </If>
-      <If when={props.kind === "live" && !playerFullscreen() && !ended() && !liveLoadFailed() && rankVisible() && rankUsers().length > 0}>
+      <If when={props.kind === "live" && !playerFullscreen() && !ended() && !liveLoadFailed() && rankVisible() && (rankUsers().length > 0 || cohostUsers().length > 0)}>
         <View style={rankPositionStyle()}>
           <If when={!rankExpanded()}>
             <Button
@@ -2415,7 +2862,7 @@ export function LiveFloatPlayer(props: {
                 style={{ width: Math.round(liveFp(16, 20)), height: Math.round(liveFp(16, 20)), flexShrink: 0, tintColor: "#f7ba2a" }}
               />
               <View class="flex-row items-center" style={{ flexShrink: 0 }}>
-                {rankUsers().slice(0, 3).map((user, index) => (
+                {panelTopUsers().map((user, index) => (
                   <View
                     class="items-center justify-center rounded-full overflow-hidden"
                     style={{
@@ -2485,7 +2932,7 @@ export function LiveFloatPlayer(props: {
                 <Text
                   style={{ flexShrink: 0, fontSize: Math.round(liveFp(11, 13.5)), fontWeight: 600, lineHeight: Math.round(liveFp(11, 13.5) * 1.35), color: rankTitleHover() ? "#ffd166" : "#f7ba2a" }}
                 >
-                  互动榜
+                  {activePanelLabel()}
                 </Text>
                 <View class="flex-row items-center" style={{ marginLeft: "auto", flexShrink: 0, gap: liveFp(3, 7) }}>
                   <If when={rankAllMoney() > 0}>
@@ -2499,6 +2946,25 @@ export function LiveFloatPlayer(props: {
                   />
                 </View>
               </Button>
+              <If when={canSwitchPanelSource()}>
+                <View class="flex-row items-center" style={{ width: "100%", gap: 4, marginBottom: 4 }}>
+                  {(["cohost", "rank"] as const).map((source) => {
+                    const active = activePanelSource() === source;
+                    return (
+                      <Button
+                        accessibilityLabel={source === "cohost" ? "连麦榜" : "互动榜"}
+                        onPress={() => panelSource.set(source)}
+                        class="items-center justify-center"
+                        style={{ flex: 1, paddingTop: 3, paddingBottom: 3, borderRadius: 999, backgroundColor: active ? "rgba(247,186,42,0.28)" : "rgba(255,255,255,0.08)" }}
+                      >
+                        <Text style={{ fontSize: Math.round(liveFontSm()), fontWeight: active ? 600 : 400, color: active ? "#f7ba2a" : "rgba(255,255,255,0.72)" }}>
+                          {source === "cohost" ? "连麦榜" : "互动榜"}
+                        </Text>
+                      </Button>
+                    );
+                  })}
+                </View>
+              </If>
               <Scroll
                 class="min-h-0"
                 style={{
@@ -2507,7 +2973,7 @@ export function LiveFloatPlayer(props: {
                 }}
               >
                 <View style={{ width: "100%", gap: 0 }}>
-                  {rankUsers().slice(0, 10).map((user, index) => (
+                  {panelUsers().map((user, index) => (
                     <View
                       testID={`live-float-rank-${index}`}
                       class="flex-row items-center"
@@ -2559,7 +3025,12 @@ export function LiveFloatPlayer(props: {
                       >
                         {user.userName || "神秘用户"}
                       </Text>
-                      <If when={(user.level !== undefined && user.level > 0) || (user.money !== undefined && user.money > 0)}>
+                      <If when={user.score !== undefined}>
+                        <Text style={{ minWidth: Math.round(liveFontSm() * 3.1), flexShrink: 0, fontSize: Math.round(liveFontSm()), fontWeight: 600, lineHeight: Math.round(liveFontSm() * 1.36), color: "#f7ba2a", textAlign: "right" }}>
+                          {formatCohostScore(user.score ?? 0)}
+                        </Text>
+                      </If>
+                      <If when={user.score === undefined && ((user.level !== undefined && user.level > 0) || (user.money !== undefined && user.money > 0))}>
                         <View class="flex-row items-center" style={{ flexShrink: 0, gap: liveFp(3, 7) }}>
                           <If when={user.level !== undefined && user.level > 0}>
                             <View class="items-center justify-center" style={{ minWidth: Math.round(liveFontSm() * 3.2), paddingLeft: 5, paddingRight: 5, borderRadius: 999, backgroundColor: "#7467c7", backgroundImage: "linear-gradient(135deg, #8a7ed6, #7467c7)" }}>
@@ -2698,7 +3169,7 @@ export function LiveFloatPlayer(props: {
 export interface LiveFloatOpenRequest {
   store: AppStore;
   liveId: string;
-  kind: "live" | "playback";
+  kind: "live" | "playback" | "video";
   url: string;
   title: string;
   anchor: string;
@@ -2766,15 +3237,15 @@ export function openLiveFloatWindow(request: LiveFloatOpenRequest): LiveFloatOpe
   );
   const topmost = topmostPreference();
   const initialPinned = resolveLiveFloatTopmost(topmost, null);
-  const title = request.title || (kind === "playback" ? "真实回放" : "真实直播");
-  const anchor = request.anchor || "主播";
+  const title = request.title || (kind === "playback" ? "真实回放" : kind === "video" ? "官方视频" : "真实直播");
+  const anchor = request.anchor || (kind === "video" ? "" : "主播");
   const avatar = request.avatar || "";
   const cover = request.cover || "";
   const liveType = request.liveType ?? 1;
   const liveMode = request.liveMode ?? 0;
   const carouselUrls = request.carouselUrls ?? [];
   const carouselIntervalMs = request.carouselIntervalMs ?? 5000;
-  const kindLabel = kind === "playback" ? "回放" : "直播";
+  const kindLabel = kind === "playback" ? "回放" : kind === "video" ? "视频" : "直播";
 
   const mainDisplay = Window.get("main")?.state()?.display
     ?? displays().find((display) => display.primary)
@@ -2789,7 +3260,7 @@ export function openLiveFloatWindow(request: LiveFloatOpenRequest): LiveFloatOpe
       height: workArea.size.height,
     }
     : undefined;
-  const geometry = liveFloatGeometry(liveType, liveMode, request.source, floatWorkArea);
+  const geometry = liveFloatGeometry(liveType, liveMode, request.source, floatWorkArea, kind);
   const defaultPosition = floatWorkArea
     ? resolveLiveFloatPosition(floatWorkArea, geometry.defaultSize, openFloatCount)
     : "center" as const;
@@ -2829,7 +3300,7 @@ export function openLiveFloatWindow(request: LiveFloatOpenRequest): LiveFloatOpe
       ),
       {
         id: windowId,
-        title: `Desktop48 · ${title} · 真实${kindLabel}浮窗`,
+        title: `Desktop48 · ${title} · ${kind === "video" ? "官方视频" : `真实${kindLabel}浮窗`}`,
         defaultSize: geometry.defaultSize,
         minSize: geometry.minSize,
         defaultPosition,
@@ -2845,6 +3316,35 @@ export function openLiveFloatWindow(request: LiveFloatOpenRequest): LiveFloatOpe
   } catch (caught) {
     return { ok: false, error: `无法打开独立浮窗：${errorText(caught).replace(/^Error:\s*/, "")}` };
   }
+}
+
+export interface OfficialVideoFloatInput {
+  videoId: string;
+  title: string;
+  videoUrl: string;
+  cover?: string;
+  startTimeMs?: number;
+}
+
+/** 打开官方视频独立播放窗（直连 MP4，无弹幕/聊天室/录制）。 */
+export function openOfficialVideoFloat(
+  store: AppStore,
+  input: OfficialVideoFloatInput,
+): LiveFloatOpenResult {
+  if (!input.videoUrl) return { ok: false, error: "未获取到该视频的播放地址" };
+  return openLiveFloatWindow({
+    store,
+    liveId: input.videoId,
+    kind: "video",
+    url: input.videoUrl,
+    title: input.title || "官方视频",
+    anchor: "",
+    cover: input.cover || "",
+    liveType: 1,
+    liveMode: 0,
+    startTimeMs: input.startTimeMs ?? 0,
+    pocketChatroom: false,
+  });
 }
 
 /** 打开 B 站关注直播间：先解析 B 站流并登记本地会话，再开独立浮窗。 */
@@ -3021,12 +3521,10 @@ export function LivePage(props: {
   const failedCovers = signal<Set<string>>(new Set<string>());
   const recording = signal<Recording | null>(null);
   const recordingNotice = signal("");
-  const recordingBusy = signal(false);
   const floatNotice = signal("");
   const openingFloatKey = signal("");
   const idleClock = signal(Date.now());
   const hoveredLiveId = signal<string | null>(null);
-  const hoveredTab = signal<"live" | "replay" | "">("");
   const shows = signal<ShowItem[]>([]);
   const showsLoaded = signal(false);
   const showsLoading = signal(false);
@@ -3132,6 +3630,24 @@ export function LivePage(props: {
     } catch {
       // 页面已经卸载，无法再做清理。
     }
+  });
+
+  // 列表态自动轮询：在播列表非空且页面可见时，与原版 live-status store 一致每 180 秒刷新一次；
+  // 切回页面若距上次拉取已超 180 秒则立即补拉一轮。
+  effect(() => {
+    if (isPlayback()) return;
+    if (props.active && !props.active()) return;
+    if (idleEmpty() || feed() === null) return;
+    const elapsed = Date.now() - (feed()?.fetchedAtMs ?? 0);
+    if (elapsed >= LIVE_STATUS_POLL_MS && !loading()) {
+      void refreshLive();
+    }
+    const timer = setInterval(() => {
+      if (!loading() && !isPlayback() && !idleEmpty()) {
+        void refreshLive();
+      }
+    }, LIVE_STATUS_POLL_MS);
+    return () => clearInterval(timer);
   });
 
   // 待机时每秒刷新已等待时间，每 120 秒自动检查真实开播；与 KeepAlive 一致，页面隐藏时停止轮询。
@@ -3310,37 +3826,6 @@ export function LivePage(props: {
     if (isNearLiveListBottom(e)) void loadMoreLive();
   }
 
-  function onLivePlayerMessage(e: { data: string }) {
-    let payload: { kind?: string; message?: string; currentTime?: number; duration?: number };
-    try {
-      payload = JSON.parse(e.data);
-    } catch {
-      playbackStatus.set("播放器回传了无法解析的消息");
-      return;
-    }
-    const kind = payload.kind || "";
-    if (kind === "fullscreen" || kind === "engine" || kind === "meta") return;
-    const playbackMode = isPlayback();
-    if (kind === "ready") { playbackEnded.set(false); playbackStatus.set(playbackMode ? "真实回放已就绪，正在等待首帧" : "真实直播已就绪，正在等待首帧"); }
-    else if (kind === "playing") { playbackEnded.set(false); playbackError.set(""); playbackStatus.set(playbackMode ? "正在播放真实回放（静音自动播放，可在画面控件取消静音）" : "正在播放真实直播（静音自动播放，可在画面控件取消静音）"); syncDetailAwake(true); }
-    else if (kind === "reconnecting") {
-      playbackError.set("");
-      playbackEnded.set(false);
-      syncDetailAwake(false);
-      playbackStatus.set(`连接中断，正在自动重连（第 ${(payload as { attempt?: number }).attempt || 1} 次）…`);
-    }
-    else if (kind === "paused") { syncDetailAwake(false); playbackStatus.set(playbackMode ? "真实回放已暂停 · 空格继续，M 静音，F 全屏" : "真实直播已暂停 · 空格继续，M 静音，F 全屏"); }
-    else if (kind === "buffering") playbackStatus.set(playbackMode ? "真实回放缓冲中…" : "真实直播缓冲中…");
-    else if (kind === "blocked") { syncDetailAwake(false); playbackStatus.set("自动播放被阻止，请点击播放器中的播放按钮"); }
-    else if (kind === "ended") { syncDetailAwake(false); playbackEnded.set(true); playbackStatus.set(playbackMode ? "真实回放播放结束" : "真实直播已结束"); }
-    else if (kind === "error") {
-      syncDetailAwake(false);
-      playbackEnded.set(false);
-      playbackError.set(payload.message || (playbackMode ? "回放播放器失败" : "mpegts.js 播放失败"));
-      playbackStatus.set(playbackMode ? "真实回放播放失败" : "真实直播播放失败");
-    } else if (kind === "tick") playbackStatus.set(`${playbackMode ? "正在播放真实回放" : "正在播放真实直播"} · ${(payload.currentTime || 0).toFixed(1)}s`);
-  }
-
   async function selectLive(item: LiveRecord) {
     const id = item.liveId;
     // 重复点击当前已加载的卡片时不重拉详情、不重建会话，避免播放器闪断。
@@ -3508,45 +3993,6 @@ export function LivePage(props: {
     recordingPoll = setInterval(tick, 700);
   }
 
-  async function beginRecording() {
-    const id = selectedId();
-    if (!id || recordingBusy()) return;
-    recordingBusy.set(true);
-    recordingNotice.set("正在向真实直播建立录制任务…");
-    try {
-      const current = selected();
-      const info = detail();
-      const anchor = info?.anchorName || current?.anchorName || "直播";
-      const startTime = info?.ctimeMs || current?.ctimeMs || Date.now();
-      const filename = taskFileName(anchor, startTime, "flv", " ");
-      trackEvent("task:start", { kind: "record" });
-      const next = await props.store.recordings.start(id, filename);
-      if (selectedId() === id) {
-        recording.set(next);
-        recordingNotice.set("");
-        pollRecording(id);
-      }
-    } catch (caught) {
-      recordingNotice.set(`无法开始录制：${String(caught)}`);
-    } finally {
-      recordingBusy.set(false);
-    }
-  }
-
-  function endRecording() {
-    const id = selectedId();
-    if (!id) return;
-    try {
-      trackEvent("task:stop", { kind: "record" });
-      const next = props.store.recordings.stop(id);
-      recording.set(next);
-      recordingNotice.set("已请求停止录制，等待写入收尾…");
-      pollRecording(id);
-    } catch (caught) {
-      recordingNotice.set(`停止录制失败：${String(caught)}`);
-    }
-  }
-
   function closeDetail(keepNotice = false) {
     stopRecordingPoll();
     syncDetailAwake(false);
@@ -3562,29 +4008,6 @@ export function LivePage(props: {
     recording.set(null);
     recordingNotice.set("");
     if (!keepNotice) floatNotice.set("");
-  }
-
-  function retryPlayback() {
-    const item = selected();
-    if (!item || detailLoading()) return;
-    // 直播的独立浮窗共享同一本地会话；重新准备会让其 token 失效，必须先关闭浮窗。
-    if (!isPlayback() && Window.get(liveFloatWindowId(item.liveId)) !== null) {
-      floatNotice.set("独立浮窗仍在使用共享直播会话，请先关闭浮窗再重试播放器。");
-      return;
-    }
-    floatNotice.set("");
-    syncDetailAwake(false);
-    playbackUrl.set("");
-    playbackError.set("");
-    playbackEnded.set(false);
-    void selectLive(item);
-  }
-
-  function retrySelected() {
-    const item = selected();
-    if (!item || detailLoading()) return;
-    // 准备失败时 selectedId 仍在但 playbackUrl 为空，selectLive 会重新拉详情与地址。
-    void selectLive(item);
   }
 
   function toggleOnlyFollowed() {
@@ -3825,6 +4248,11 @@ export function LivePage(props: {
       if (preview) void openPreviewPlayback(item);
       else void playLiveCard(item);
     };
+    const connectionTag = item.inMicrophonePkConnection
+      ? { text: "PK中", color: "#f97316" }
+      : item.inMicrophoneConnection
+        ? { text: "连麦中", color: "#14b8a6" }
+        : null;
     return (
       <View
         onMouseEnter={() => hoveredLiveId.set(item.liveId)}
@@ -3836,14 +4264,14 @@ export function LivePage(props: {
           style={{
             borderRadius: 14,
             backgroundColor: "#ffffff",
-            backgroundImage: followed ? "linear-gradient(180deg, rgba(255,255,255,0) 35%, rgba(229,160,13,0.07))" : undefined,
+            backgroundImage: followed ? "linear-gradient(180deg, rgba(255,255,255,0) 35%, rgba(229,160,13,0.06))" : undefined,
             borderWidth: 1,
-            borderColor: selected ? "#7467c7" : hovered ? "rgba(116,103,199,0.26)" : followed ? "#e5a00d" : "rgba(116,103,199,0.10)",
+            borderColor: selected ? "#7467c7" : followed ? "#e5a00d" : hovered ? "rgba(116,103,199,0.26)" : "rgba(116,103,199,0.10)",
             boxShadow: selected || hovered
-              ? [{ x: 0, y: 6, blur: 20, spread: 0, color: "rgba(55,42,108,0.09)" }]
-              : followed
-                ? [{ x: 0, y: 0, blur: 0, spread: 1, color: "rgba(229,160,13,0.45)" }, { x: 0, y: 4, blur: 16, spread: -6, color: "rgba(229,160,13,0.48)" }]
-                : [{ x: 0, y: 1, blur: 3, spread: 0, color: "rgba(55,42,108,0.05)" }],
+              ? (followed
+                ? [{ x: 0, y: 0, blur: 0, spread: 1, color: "#e5a00d" }, { x: 0, y: 8, blur: 18, spread: -8, color: "rgba(229,160,13,0.60)" }]
+                : [{ x: 0, y: 6, blur: 20, spread: 0, color: "rgba(55,42,108,0.09)" }])
+              : [{ x: 0, y: 1, blur: 3, spread: 0, color: "rgba(55,42,108,0.05)" }],
           }}
         >
           <Button
@@ -3862,12 +4290,18 @@ export function LivePage(props: {
                   </View>
                 </If>
               </View>
-              <View class="rounded-full" style={{ position: "absolute", top: 8, left: 8, paddingLeft: 8, paddingRight: 8, paddingTop: 2, paddingBottom: 2, backgroundColor: liveBadgeColor(item) }}>
-                <Text style={{ fontSize: 11, fontWeight: 600, lineHeight: 16, color: "#ffffff" }}>{liveBadgeLabel(item)}</Text>
+              <View style={{ position: "absolute", top: 8, left: 8, paddingLeft: 8, paddingRight: 8, paddingTop: 2, paddingBottom: 2, borderRadius: 4, backgroundColor: liveBadgeColor(item) }}>
+                <Text style={{ fontSize: 12, fontWeight: 500, lineHeight: 18, letterSpacing: 1, color: "#ffffff" }}>{liveBadgeLabel(item)}</Text>
               </View>
-              <If when={followed}>
-                <View class="flex-row items-center gap-1 rounded-full" style={{ position: "absolute", top: 8, right: 8, paddingLeft: 8, paddingRight: 8, paddingTop: 3, paddingBottom: 3, backgroundColor: "#e5a00d", backgroundImage: "linear-gradient(135deg, #fcd34d, #e5a00d)", boxShadow: [{ x: 0, y: 3, blur: 10, spread: -3, color: "rgba(229,160,13,0.75)" }] }}>
-                  <Text style={{ fontSize: 11, lineHeight: 11, color: "#ffffff" }}>★</Text><Text style={{ fontSize: 11, fontWeight: 600, lineHeight: 11, color: "#ffffff" }}>已关注</Text>
+              <If when={followed && connectionTag === null}>
+                <View accessibilityLabel="已关注成员" class="items-center justify-center rounded-full" style={{ position: "absolute", top: 8, right: 8, width: 22, height: 22, backgroundColor: "#e5a00d", backgroundImage: "linear-gradient(135deg, #f9cf69, #e5a00d)", borderWidth: 1, borderColor: "rgba(255,255,255,0.32)", boxShadow: [{ x: 0, y: 3, blur: 10, spread: -3, color: "rgba(229,160,13,0.85)" }] }}>
+                  <Image src={UI_ICONS.starFilled} style={{ width: 12, height: 12, tintColor: "#ffffff", transform: "translateY(-0.5px)" }} />
+                </View>
+              </If>
+              <If when={connectionTag !== null}>
+                <View class="flex-row items-center gap-1 rounded-full" style={{ position: "absolute", top: 8, right: 8, paddingLeft: 8, paddingRight: 8, paddingTop: 3, paddingBottom: 3, backgroundColor: connectionTag!.color }}>
+                  <View style={{ width: 5, height: 5, borderRadius: 999, backgroundColor: "#ffffff" }} />
+                  <Text style={{ fontSize: 11, fontWeight: 600, lineHeight: 11, color: "#ffffff" }}>{connectionTag!.text}</Text>
                 </View>
               </If>
               <If when={item.onlineUserNum > 0}>

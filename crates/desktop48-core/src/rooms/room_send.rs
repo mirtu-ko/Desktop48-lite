@@ -59,8 +59,10 @@ pub fn new_msg_id_client() -> String {
         .collect()
 }
 
-/// Build the JSON snapshot for `ext.user`.
-pub fn build_sender_ext(profile: &RoomSenderProfile) -> String {
+/// Build the JSON snapshot for `ext.user` (`bubbleId` defaults to `"0"` when blank).
+pub fn build_sender_ext(profile: &RoomSenderProfile, bubble_id: &str) -> String {
+    let skin_id = bubble_id.trim();
+    let skin_id = if skin_id.is_empty() { "0" } else { skin_id };
     let mut user = serde_json::Map::new();
     let user_id = profile
         .user_id
@@ -80,7 +82,7 @@ pub fn build_sender_ext(profile: &RoomSenderProfile) -> String {
         "module": "QCHAT",
         "channelRole": 0,
         "user": user,
-        "bubbleId": "0",
+        "bubbleId": skin_id,
     })
     .to_string()
 }
@@ -92,6 +94,7 @@ pub fn build_send_input(
     text: &str,
     reply: Option<&ReplyTarget>,
     profile: &RoomSenderProfile,
+    bubble_id: &str,
 ) -> Result<QChatSendInput, String> {
     if server_id.trim().is_empty() || channel_id.trim().is_empty() {
         return Err("缺少房间服务器或频道 ID".to_string());
@@ -106,7 +109,7 @@ pub fn build_send_input(
     let base = QChatSendInput {
         server_id: server_id.trim().to_string(),
         channel_id: channel_id.trim().to_string(),
-        ext: build_sender_ext(profile),
+        ext: build_sender_ext(profile, bubble_id),
         msg_id_client: new_msg_id_client(),
         ..Default::default()
     };
@@ -151,6 +154,7 @@ pub fn build_local_echo(
     input: &QChatSendInput,
     result: &QChatSendResult,
     profile: &RoomSenderProfile,
+    bubble_id: &str,
 ) -> RoomMessage {
     let msg_id_client = if result.msg_id_client.trim().is_empty() {
         input.msg_id_client.clone()
@@ -244,6 +248,15 @@ pub fn build_local_echo(
         user_id: profile.user_id.clone(),
         nick: profile.nickname.clone(),
         avatar: profile.avatar.clone(),
+        avatar_frame: crate::api::source_url(&profile.pf_url),
+        bubble_id: {
+            let trimmed = bubble_id.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                String::new()
+            } else {
+                trimmed.to_string()
+            }
+        },
         level: profile.level,
         role_id: profile.role_id,
         is_member: profile.role_id > 0,
@@ -278,7 +291,7 @@ mod tests {
 
     #[test]
     fn text_message_uses_body() {
-        let input = build_send_input("1", "2", " 你好\u{7} ", None, &profile()).unwrap();
+        let input = build_send_input("1", "2", " 你好\u{7} ", None, &profile(), "0").unwrap();
         assert_eq!(input.body, "你好");
         assert_eq!(input.msg_type, 0);
         assert!(input.attachment.is_empty());
@@ -294,14 +307,24 @@ mod tests {
     }
 
     #[test]
+    fn bubble_id_is_passed_through_and_blank_falls_back_to_zero() {
+        let ext: serde_json::Value =
+            serde_json::from_str(&build_sender_ext(&profile(), "338785331586015244")).unwrap();
+        assert_eq!(ext["bubbleId"], "338785331586015244");
+        let blank: serde_json::Value =
+            serde_json::from_str(&build_sender_ext(&profile(), "   ")).unwrap();
+        assert_eq!(blank["bubbleId"], "0");
+    }
+
+    #[test]
     fn empty_and_overlong_text_are_rejected() {
         assert_eq!(
-            build_send_input("1", "2", "   ", None, &profile()).unwrap_err(),
+            build_send_input("1", "2", "   ", None, &profile(), "0").unwrap_err(),
             "请输入消息内容"
         );
         let too_long = "字".repeat(MAX_ROOM_TEXT_CHARS + 1);
-        assert!(build_send_input("1", "2", &too_long, None, &profile()).is_err());
-        assert!(build_send_input("", "2", "hi", None, &profile()).is_err());
+        assert!(build_send_input("1", "2", &too_long, None, &profile(), "0").is_err());
+        assert!(build_send_input("", "2", "hi", None, &profile(), "0").is_err());
     }
 
     #[test]
@@ -312,7 +335,7 @@ mod tests {
             text: "原消息".into(),
             gift_info: None,
         };
-        let input = build_send_input("1", "2", "回复你", Some(&reply), &profile()).unwrap();
+        let input = build_send_input("1", "2", "回复你", Some(&reply), &profile(), "0").unwrap();
         assert_eq!(input.msg_type, 100);
         assert!(input.body.is_empty());
         let attachment: serde_json::Value = serde_json::from_str(&input.attachment).unwrap();
@@ -323,18 +346,20 @@ mod tests {
 
     #[test]
     fn local_echo_uses_client_id_and_time() {
-        let input = build_send_input("1", "2", "hi", None, &profile()).unwrap();
+        let input = build_send_input("1", "2", "hi", None, &profile(), "42").unwrap();
         let result = QChatSendResult {
             msg_id_client: input.msg_id_client.clone(),
             msg_id_server: "srv-1".into(),
             time: 1234,
         };
-        let echo = build_local_echo(&input, &result, &profile());
+        let echo = build_local_echo(&input, &result, &profile(), "42");
         assert_eq!(echo.id, input.msg_id_client);
         assert_eq!(echo.text, "hi");
         assert_eq!(echo.nick, "测试");
         assert_eq!(echo.msg_time_ms, 1234);
         assert_eq!(echo.msg_id_server, "srv-1");
+        assert_eq!(echo.bubble_id, "42");
+        assert_eq!(echo.avatar_frame, "https://example.com/p");
     }
 
     #[test]
@@ -345,13 +370,13 @@ mod tests {
             text: "被回复的消息".into(),
             gift_info: None,
         };
-        let input = build_send_input("1", "2", "回复你", Some(&reply), &profile()).unwrap();
+        let input = build_send_input("1", "2", "回复你", Some(&reply), &profile(), "0").unwrap();
         let result = QChatSendResult {
             msg_id_client: input.msg_id_client.clone(),
             msg_id_server: "srv-2".into(),
             time: 2345,
         };
-        let echo = build_local_echo(&input, &result, &profile());
+        let echo = build_local_echo(&input, &result, &profile(), "0");
         assert_eq!(echo.kind, "reply");
         assert_eq!(echo.text, "回复你");
         assert_eq!(echo.msg_id_client, input.msg_id_client);
@@ -360,5 +385,6 @@ mod tests {
         assert_eq!(echo.reply_to_text, "被回复的消息");
         assert_eq!(echo.reply_to_message_id, "client-abc");
         assert!(!echo.reply_is_gift);
+        assert_eq!(echo.bubble_id, "");
     }
 }

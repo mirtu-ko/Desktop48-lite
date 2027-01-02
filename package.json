@@ -1,9 +1,9 @@
 {
-  "name": "desktop48-lite",
+  "name": "desktop48-native",
   "private": true,
   "version": "0.3.0",
   "type": "module",
-  "description": "Desktop48 lite —— 口袋48 桌面客户端（Native Shell）",
+  "description": "Desktop48 Native —— 口袋48 桌面客户端（Native Shell）",
   "license": "MIT",
   "scripts": {
     "dev": "node scripts/run.mjs",

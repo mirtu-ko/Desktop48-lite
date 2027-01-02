@@ -1,10 +1,10 @@
 import { Image, Notifications, appInfo, computed, effect, keymap, mount, platform, signal, Text, untracked, View } from "nsh";
 import { TitleBar } from "nsh/base";
 import { Button } from "./src/shared/ui/button";
-import { Application, Window, currentWindow, displays, type WindowRef } from "nsh/desktop";
+import { Application, Tray, Window, currentWindow, displays, isAvailable as desktopAvailable, type WindowRef } from "nsh/desktop";
 import { Desktop48Backend } from "desktop48-native";
 import { createAppStore } from "./src/app/store";
-import { LivePage } from "./src/features/live/LivePage";
+import { LivePage, openLiveOrPlaybackFloat } from "./src/features/live/LivePage";
 import { BilibiliLivePage } from "./src/features/live/BilibiliLivePage";
 import { MemberLibrary } from "./src/features/members/MemberLibrary";
 import { MemberProfileOverlay } from "./src/features/members/MemberProfileOverlay";
@@ -18,7 +18,7 @@ import { MessagesPage } from "./src/features/messages/MessagesPage";
 import { AccountPage } from "./src/features/account/AccountPage";
 import { UI_ICONS } from "./src/shared/ui/icons";
 import appIcon from "./src/assets/icon.png";
-import { ToastHost } from "./src/shared/ui/toast";
+import { ToastHost, showToast } from "./src/shared/ui/toast";
 import { DownloadsCard, DownloadsEntry } from "./src/features/downloads/downloads";
 import { dockUnreadText, unreadTotal } from "./src/features/rooms/rooms-view";
 import { MOTION_COLORS, MOTION_SURFACE } from "./src/shared/ui/chrome";
@@ -26,6 +26,7 @@ import { BackTopButton } from "./src/shared/ui/back-top-button";
 import { refreshPage, scrollPageToTop } from "./src/shared/lib/page-control";
 import { boundsToArea, fitWindowToWorkArea, initialMainGeometry, primaryWorkArea } from "./src/shared/lib/window-geometry";
 import { trackEvent, trackPage } from "./src/shared/lib/umami";
+import { REMOTE_CONFIG_REFRESH_MS, resolveMediaConfig } from "./src/features/albums/remote-config";
 
 export type PageId = "live" | "playbacks" | "bilibili" | "members" | "settings" | "shows" | "albums" | "elections" | "account" | "room" | "messages";
 
@@ -47,8 +48,13 @@ export function pageAnalyticsPath(id: PageId): string {
 }
 
 let mainWindow: WindowRef | undefined;
+let trayReady = false;
 
-/** macOS 点 Dock 图标时，把隐藏/最小化的主窗口重新显示并聚焦（原版 app.on("activate")）。 */
+function shouldHideMainWindowOnClose(): boolean {
+  return platform.os === "macos" || trayReady;
+}
+
+/** 隐藏主窗口到系统托盘 / Dock：后台未读检测、QChat 推送与开播提醒继续运行。 */
 function hideMainWindow(): void {
   const win = Window.get("main") ?? mainWindow;
   win?.hide();
@@ -62,6 +68,26 @@ function showMainWindow(): void {
   win.focus();
 }
 
+function setupSystemTray(): void {
+  if (!desktopAvailable) return;
+  try {
+    Tray.set({
+      icon: appIcon,
+      tooltip: "Desktop48 Native",
+      onClick: () => showMainWindow(),
+      menu: [
+        { label: "显示主窗口", onSelect: () => showMainWindow() },
+        { type: "separator" },
+        { label: "退出应用", onSelect: () => Application.quit() },
+      ],
+    });
+    Application.setQuitMode("explicit");
+    trayReady = true;
+  } catch {
+    trayReady = false;
+  }
+}
+
 interface DockEntry {
   id: PageId;
   label: string;
@@ -69,12 +95,12 @@ interface DockEntry {
   color: string;
 }
 
-/** Original Desktop48 dock order: 直播 / 房间 / 公演 / 专辑 / 成员 / 总选 / 设置. */
+/** Original Desktop48 dock order: 直播 / 房间 / 公演 / 影音 / 成员 / 总选 / 设置. */
 const DOCK_ITEMS: readonly DockEntry[] = [
   { id: "live", label: "直播", icon: UI_ICONS.dockLive, color: "#f43f5e" },
   { id: "room", label: "房间", icon: UI_ICONS.dockRoom, color: "#06b6d4" },
   { id: "shows", label: "公演", icon: UI_ICONS.dockShows, color: "#a855f7" },
-  { id: "albums", label: "专辑", icon: UI_ICONS.dockAlbums, color: "#7467c7" },
+  { id: "albums", label: "影音", icon: UI_ICONS.dockFilm, color: "#7467c7" },
   { id: "members", label: "成员", icon: UI_ICONS.dockMembers, color: "#ec4899" },
   { id: "elections", label: "总选", icon: UI_ICONS.dockElections, color: "#ef4444" },
   { id: "settings", label: "设置", icon: UI_ICONS.dockSettings, color: "#64748b" },
@@ -124,7 +150,7 @@ function AppTitleBar() {
     win.setMode(isMaximized() ? "normal" : "maximized");
   }
   function close() {
-    if (platform.os === "macos") {
+    if (shouldHideMainWindowOnClose()) {
       hideMainWindow();
       return;
     }
@@ -147,7 +173,7 @@ function AppTitleBar() {
         class={`items-center justify-center ${MOTION_COLORS}`}
         style={{
           width: 44,
-          height: 36,
+          height: 34,
           borderRadius: 0,
           backgroundColor: "transparent",
         }}
@@ -184,7 +210,7 @@ function AppTitleBar() {
     <TitleBar
       class="flex-row items-center justify-between"
       style={{
-        height: 36,
+        height: 34,
         zIndex: 2,
         backgroundColor: "#f6f3fe",
         backgroundImage: "linear-gradient(90deg, #f6f3fe, #f0edfc)",
@@ -192,11 +218,11 @@ function AppTitleBar() {
         borderBottomColor: "rgba(116,103,199,0.12)",
       }}
     >
-      <View class="flex-row items-center gap-2.5" style={{ height: 36, paddingLeft: 14 }}>
+      <View class="flex-row items-center gap-2.5" style={{ height: 34, paddingLeft: 14 }}>
         <Image src={appIcon} style={{ width: 18, height: 18, borderRadius: 5, objectFit: "contain" }} />
-        <Text style={{ fontSize: 13, fontWeight: 600, lineHeight: 18, color: "#1f1b2e" }}>Desktop48 lite</Text>
+        <Text style={{ fontSize: 13, fontWeight: 600, lineHeight: 18, color: "#1f1b2e" }}>Desktop48 Native</Text>
       </View>
-      <View class="flex-row items-center" style={{ height: 36 }}>
+      <View class="flex-row items-center" style={{ height: 34 }}>
         <ActionButton label="titlebar-minimize" icon={UI_ICONS.minus} onPress={minimize} />
         <ActionButton label="titlebar-maximize" icon={isMaximized() ? UI_ICONS.restore : UI_ICONS.maximize} onPress={toggleMaximize} />
         <ActionButton label="titlebar-close" icon={UI_ICONS.close} onPress={close} close />
@@ -253,6 +279,7 @@ function DockButton(props: { item: DockEntry; selected: boolean; badge?: number;
 }
 
 function AppDock(props: {
+  items: () => readonly DockEntry[];
   page: () => PageId;
   onSelect: (id: PageId) => void;
   onRevisit: (id: PageId) => void;
@@ -309,7 +336,7 @@ function AppDock(props: {
           ],
         }}
       >
-        {DOCK_ITEMS.map((item) => (
+        {props.items().map((item) => (
           <DockButton
             item={item}
             selected={active() === item.id}
@@ -364,20 +391,26 @@ function App() {
   });
   const memberOverlayId = signal<number | null>(null);
   const roomMemberTarget = signal<number | null>(null);
+  const roomMemberKindTarget = signal<"room" | "small" | null>(null);
   const playbackMemberTarget = signal<number | null>(null);
   const backend = new Desktop48Backend();
   const store = createAppStore(backend);
   const albumPlayer = createAlbumPlayer();
+  const visibleDockItems = computed<readonly DockEntry[]>(() => {
+    const mediaVisible = resolveMediaConfig(store.remoteConfig.snapshot()).visible;
+    return mediaVisible ? DOCK_ITEMS : DOCK_ITEMS.filter((item) => item.id !== "albums");
+  });
 
-  // 应用级快捷键（Cmd/Ctrl+1..7 切 Dock、Cmd/Ctrl+R 刷新当前页、Cmd/Ctrl+, 设置、Home 回顶）。
+  // 应用级快捷键（Cmd/Ctrl+1..N 切 Dock、Cmd/Ctrl+R 刷新当前页、Cmd/Ctrl+, 设置、Home 回顶；调试构建 Cmd/Ctrl+Shift+T 复制 Token）。
   effect(() => {
+    const items = visibleDockItems();
     const unbinds: Array<() => void> = [];
     const bindCommand = (combo: string, handler: () => void) => {
       const options = { when: "notEditing" as const };
       unbinds.push(keymap.bind(`mod+${combo}`, handler, options));
       if (platform.os === "macos") unbinds.push(keymap.bind(`ctrl+${combo}`, handler, options));
     };
-    DOCK_ITEMS.forEach((item, index) => {
+    items.forEach((item, index) => {
       if (index < 9) bindCommand(String(index + 1), () => selectDock(item.id));
     });
     bindCommand("r", () => {
@@ -387,6 +420,14 @@ function App() {
     });
     bindCommand(",", () => selectDock("settings"));
     unbinds.push(keymap.bind("home", () => scrollPageToTop(page()), { when: "notEditing" }));
+    if (store.dev.isDebug()) {
+      const copyToken = () => {
+        const res = store.dev.copyPocketToken();
+        if (res.ok) showToast("已复制当前口袋48 Token", "success");
+        else showToast(res.reason || "复制调试 Token 失败", "warning");
+      };
+      unbinds.push(keymap.bind("mod+shift+t", copyToken, { when: "always" }));
+    }
     return () => {
       for (const unbind of unbinds) unbind();
     };
@@ -443,6 +484,71 @@ function App() {
 
   // 应用级未读轮询：页面没开、窗口在后台时也照常积累未读。
   const unreadTimer = setInterval(() => { void store.unread.tick(); }, 60000);
+  // 远程紧急开关配置刷新（启动后异步拉一次，之后每 5 分钟刷新；ephemeral 测试目录跳过外网请求）。
+  const remoteConfigTimer = setInterval(() => { void store.remoteConfig.refreshRemote(); }, REMOTE_CONFIG_REFRESH_MS);
+  void store.remoteConfig.refreshRemote();
+  // 后台房间消息推送与个人开播提醒（主窗口隐藏到托盘后继续运行）。
+  let alertsTicking = false;
+  const alertsTimer = setInterval(() => {
+    if (alertsTicking || !store.account().loggedIn) return;
+    alertsTicking = true;
+    const win = Window.get("main") ?? mainWindow;
+    const st = win?.state();
+    const mainFocused = Boolean(st?.visible && !st?.minimized && st?.focused);
+    void store.alerts
+      .tick(mainFocused)
+      .then(async (res) => {
+        if (!res.notices || res.notices.length === 0) return;
+        for (const notice of res.notices) {
+          try {
+            const perm = await Notifications.permission();
+            if (perm === "default") await Notifications.requestPermission();
+            await Notifications.show({
+              id: notice.id,
+              title: notice.title,
+              body: notice.body,
+            });
+          } catch {
+            // 系统通知权限未授予或无签名终端环境时忽略
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        alertsTicking = false;
+      });
+  }, 2000);
+  // 系统通知点击路由：唤起主窗并跳转到目标大/小房间，或直接打开新开播成员的直播浮窗。
+  effect(() => {
+    try {
+      return Notifications.on("press", (press) => {
+        showMainWindow();
+        void store.alerts
+          .resolveClick(press.id)
+          .then(async (route) => {
+            if (!route) return;
+            if (route.routeKind === "room" && route.userId > 0) {
+              openRoom(route.userId, route.roomKind === "small" ? "small" : "room");
+              return;
+            }
+            if (route.routeKind === "live" && route.liveId) {
+              const opened = await openLiveOrPlaybackFloat(store, {
+                liveId: route.liveId,
+                kind: "live",
+                title: route.title || undefined,
+                anchor: route.nickname || undefined,
+                startTimeMs: route.startTime || undefined,
+                liveType: route.liveType || undefined,
+              });
+              if (!opened.ok && opened.error) showToast(opened.error, "warning");
+            }
+          })
+          .catch(() => {});
+      });
+    } catch {
+      return undefined;
+    }
+  });
   // 任务中心与播放器录制/下载按钮共用任务快照；仅在有运行中任务时轮询进度。
   store.tasks.refresh();
   const hasActiveMediaTasks = computed(() => store.tasks.snapshot().some((task) => task.state === "running" || task.state === "stopping" || task.state === "recording"));
@@ -453,6 +559,8 @@ function App() {
   });
   effect(() => () => {
     clearInterval(unreadTimer);
+    clearInterval(alertsTimer);
+    clearInterval(remoteConfigTimer);
   });
   void store.unread.tick();
 
@@ -466,9 +574,10 @@ function App() {
     memberOverlayId.set(userId);
   }
 
-  function openRoom(userId: number) {
+  function openRoom(userId: number, roomKind: "room" | "small" = "room") {
     if (!Number.isFinite(userId) || userId <= 0) return;
     memberOverlayId.set(null);
+    roomMemberKindTarget.set(roomKind);
     roomMemberTarget.set(userId);
     navigate("room");
   }
@@ -573,7 +682,11 @@ function App() {
                       onOpenMessages={() => navigate("messages")}
                       onOpenMember={openMember}
                       temporaryMember={roomMemberTarget}
-                      onTemporaryMemberHandled={() => roomMemberTarget.set(null)}
+                      temporaryRoomKind={roomMemberKindTarget}
+                      onTemporaryMemberHandled={() => {
+                        roomMemberTarget.set(null);
+                        roomMemberKindTarget.set(null);
+                      }}
                     />
                   )}
                 </Each>
@@ -593,7 +706,7 @@ function App() {
         </View>
         <AlbumAudioBar player={albumPlayer} />
         <BackTopButton page={() => page()} />
-        <AppDock page={page} onSelect={selectDock} onRevisit={revisitDock} unreadTotal={() => unreadTotal(store.unread.snapshot())} />
+        <AppDock items={() => visibleDockItems()} page={page} onSelect={selectDock} onRevisit={revisitDock} unreadTotal={() => unreadTotal(store.unread.snapshot())} />
         <If when={memberOverlayId() !== null}>
           <MemberProfileOverlay
             store={store}
@@ -618,21 +731,37 @@ function App() {
 }
 
 function AppRoot() {
-  // 监听器挂在窗口外层：即使窗口关闭重建，Dock 唤起仍能恢复主窗口。
-  effect(() => Application.on("reopen", showMainWindow));
+  setupSystemTray();
+  // 监听器与托盘挂在窗口外层：即使窗口隐藏或第二实例唤起，仍能恢复主窗口。
+  effect(() => {
+    const offReopen = Application.on("reopen", showMainWindow);
+    const offSecond = Application.on("secondInstance", () => showMainWindow());
+    const offQuitReq = Application.on("quitRequest", () => Application.quit());
+    return () => {
+      offReopen();
+      offSecond();
+      offQuitReq();
+      trayReady = false;
+      try {
+        Tray.set(null);
+      } catch {
+        // 清理托盘失败可忽略
+      }
+    };
+  });
 
   const geometry = initialMainGeometry(displays());
   return (
     <Window
       id="main"
-      title="Desktop48 lite"
+      title="Desktop48 Native"
       defaultSize={{ width: geometry.size.width, height: geometry.size.height }}
       defaultPosition={geometry.position}
       minSize={{ width: geometry.size.minWidth, height: geometry.size.minHeight }}
       defaultMode="normal"
-      titleBar={{ style: "hidden", height: 36, controls: "app" }}
-      closeOnPress={platform.os !== "macos"}
-      onClosePress={platform.os === "macos" ? hideMainWindow : undefined}
+      titleBar={{ style: "hidden", height: 34, controls: "app" }}
+      closeOnPress={!shouldHideMainWindowOnClose()}
+      onClosePress={shouldHideMainWindowOnClose() ? hideMainWindow : undefined}
       ref={(node) => { mainWindow = node; }}
     >
       <App />

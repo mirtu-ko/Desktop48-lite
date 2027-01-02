@@ -6,11 +6,12 @@
  */
 import { DURATION_BUCKET_FAILED, durationBucket, trackEvent } from "../../shared/lib/umami";
 
-export type PlayDurationKind = "live" | "playback";
+export type PlayDurationKind = "live" | "playback" | "video";
 
 const EVENT_NAMES: Record<PlayDurationKind, string> = {
   live: "live:duration",
   playback: "playback:duration",
+  video: "video:duration",
 };
 
 const FLOAT_PAGE = "/float";

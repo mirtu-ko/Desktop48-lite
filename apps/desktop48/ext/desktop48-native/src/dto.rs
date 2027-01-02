@@ -5,8 +5,8 @@
 
 use desktop48_core::{
     account, albums, bilibili, bilibili_live, bilibili_rooms, diagnose, live, media, members,
-    pocket_auth, pocket_fanpai, pocket_message, recording_tasks, room_read, room_session, shows,
-    unread,
+    pocket_auth, pocket_bubble_skin, pocket_capture, pocket_fanpai, pocket_gift, pocket_message,
+    recording_tasks, remote_config, room_alerts, room_read, room_session, shows, unread, videos,
 };
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
@@ -181,6 +181,8 @@ pub struct LiveItem {
     pub ctime_ms: i64,
     pub duration: String,
     pub status: i64,
+    pub in_microphone_connection: bool,
+    pub in_microphone_pk_connection: bool,
 }
 
 impl From<live::LiveItem> for LiveItem {
@@ -198,6 +200,8 @@ impl From<live::LiveItem> for LiveItem {
             ctime_ms: item.ctime_ms,
             duration: item.duration,
             status: item.status,
+            in_microphone_connection: item.in_microphone_connection,
+            in_microphone_pk_connection: item.in_microphone_pk_connection,
         }
     }
 }
@@ -884,6 +888,8 @@ impl From<bilibili_live::BilibiliLiveError> for BilibiliLiveErrorInfo {
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 pub struct LiveStreamSession {
     pub url: String,
+    #[prop(skip_none)]
+    pub hls_url: Option<String>,
     pub live_id: String,
     #[prop(skip_none)]
     pub qn: Option<u32>,
@@ -897,6 +903,7 @@ impl From<media::LiveStreamSession> for LiveStreamSession {
     fn from(session: media::LiveStreamSession) -> Self {
         Self {
             url: session.url,
+            hls_url: session.hls_url,
             live_id: session.live_id,
             qn: session.qn,
             qualities: session
@@ -1071,22 +1078,42 @@ impl From<room_read::ServerDetail> for RoomServerDetail {
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 pub struct RoomPermission {
     pub send_text: bool,
+    pub send_gift: bool,
     pub cd_time: i64,
     pub room_role: String,
     pub follow_flag: bool,
     pub has_msg_board: bool,
     pub has_msg_board_known: bool,
+    pub channel_id: String,
+    pub server_id: String,
+    pub channel_name: String,
+    pub owner_id: i64,
+    pub owner_name: String,
+    pub bg_img: String,
+    pub user_chat_config_bg_img: String,
+    pub room_bg_img: String,
+    pub bubble_id: String,
 }
 
 impl From<room_read::RoomPermission> for RoomPermission {
     fn from(permission: room_read::RoomPermission) -> Self {
         Self {
             send_text: permission.send_text,
+            send_gift: permission.send_gift,
             cd_time: permission.cd_time,
             room_role: permission.room_role,
             follow_flag: permission.follow_flag,
             has_msg_board: permission.has_msg_board.unwrap_or(true),
             has_msg_board_known: permission.has_msg_board.is_some(),
+            channel_id: permission.channel_id,
+            server_id: permission.server_id,
+            channel_name: permission.channel_name,
+            owner_id: permission.owner_id,
+            owner_name: permission.owner_name,
+            bg_img: permission.bg_img,
+            user_chat_config_bg_img: permission.user_chat_config_bg_img,
+            room_bg_img: permission.room_bg_img,
+            bubble_id: permission.bubble_id,
         }
     }
 }
@@ -1154,6 +1181,8 @@ pub struct RoomMessage {
     pub user_id: String,
     pub nick: String,
     pub avatar: String,
+    pub avatar_frame: String,
+    pub bubble_id: String,
     pub level: i64,
     pub role_id: i64,
     pub is_member: bool,
@@ -1185,6 +1214,9 @@ pub struct RoomMessage {
     pub gift_count: i64,
     pub gift_icon: String,
     pub gift_user: String,
+    pub share_url: String,
+    pub share_cover: String,
+    pub share_desc: String,
 }
 
 impl From<room_read::RoomMessage> for RoomMessage {
@@ -1197,6 +1229,8 @@ impl From<room_read::RoomMessage> for RoomMessage {
             user_id: message.user_id,
             nick: message.nick,
             avatar: message.avatar,
+            avatar_frame: message.avatar_frame,
+            bubble_id: message.bubble_id,
             level: message.level,
             role_id: message.role_id,
             is_member: message.is_member,
@@ -1228,6 +1262,9 @@ impl From<room_read::RoomMessage> for RoomMessage {
             gift_count: message.gift_count,
             gift_icon: message.gift_icon,
             gift_user: message.gift_user,
+            share_url: message.share_url,
+            share_cover: message.share_cover,
+            share_desc: message.share_desc,
         }
     }
 }
@@ -1236,6 +1273,14 @@ impl From<room_read::RoomMessage> for RoomMessage {
 pub struct RoomMessages {
     pub messages: Vec<RoomMessage>,
     pub next_time: String,
+}
+
+/// QChat 24/16 历史消息页（小房间只读预览用）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RoomQChatHistoryPage {
+    pub messages: Vec<RoomMessage>,
+    pub has_more: bool,
+    pub next_time: i64,
 }
 
 /// 远程图片下载到下载目录后的文件名。
@@ -1291,11 +1336,13 @@ pub struct LiveChatMessage {
     pub msg_type: i64,
     pub attach: String,
     pub custom: String,
-    pub text: String,
+    pub text: Option<String>,
     pub from_nick: String,
     pub from_avatar: String,
     pub from: String,
     pub time: i64,
+    #[prop(skip_none)]
+    pub raw_json: Option<String>,
 }
 
 impl From<desktop48_core::nim::ChatMessage> for LiveChatMessage {
@@ -1311,6 +1358,7 @@ impl From<desktop48_core::nim::ChatMessage> for LiveChatMessage {
             from_avatar: message.from_avatar,
             from: message.from,
             time: message.time,
+            raw_json: None,
         }
     }
 }
@@ -1642,12 +1690,32 @@ pub struct UnreadClosedChannel {
     pub server_id: String,
 }
 
+/// 单个成员的房间与开播提醒偏好。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RoomAlertPrefs {
+    pub room: bool,
+    #[prop(skip_none)]
+    pub small: Option<bool>,
+    pub live: bool,
+}
+
+/// 未读快照里的成员提醒偏好条目。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct UnreadAlertEntry {
+    pub user_id: String,
+    pub room: bool,
+    #[prop(skip_none)]
+    pub small: Option<bool>,
+    pub live: bool,
+}
+
 /// 未读全量快照。
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 pub struct UnreadBatch {
     pub rooms: Vec<UnreadRoom>,
     pub previews: Vec<UnreadPreview>,
     pub closed_channels: Vec<UnreadClosedChannel>,
+    pub alerts: Vec<UnreadAlertEntry>,
 }
 
 impl From<unread::UnreadBatch> for UnreadBatch {
@@ -1686,6 +1754,16 @@ impl From<unread::UnreadBatch> for UnreadBatch {
                     server_id: item.server_id,
                 })
                 .collect(),
+            alerts: batch
+                .alerts
+                .into_iter()
+                .map(|(user_id, prefs)| UnreadAlertEntry {
+                    user_id,
+                    room: prefs.room,
+                    small: prefs.small,
+                    live: prefs.live,
+                })
+                .collect(),
         }
     }
 }
@@ -1696,4 +1774,824 @@ pub struct UnreadReadMark {
     pub found: bool,
     pub msg_time: i64,
     pub msg_id_server: String,
+}
+
+/// 口袋直播 / 房间礼物条目（不回传内部路由与凭据）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct LiveGift {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub category: String,
+    pub price: i64,
+    pub pocket: bool,
+    pub stock: i64,
+    pub restriction: String,
+}
+
+impl From<pocket_gift::LiveGift> for LiveGift {
+    fn from(gift: pocket_gift::LiveGift) -> Self {
+        Self {
+            id: gift.id,
+            name: gift.name,
+            image: gift.image,
+            category: gift.category,
+            price: gift.price,
+            pocket: gift.pocket,
+            stock: gift.stock,
+            restriction: gift.restriction.unwrap_or_default(),
+        }
+    }
+}
+
+/// 直播礼物目录。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct LiveGiftCatalog {
+    pub live_id: String,
+    pub member_id: String,
+    pub member_name: String,
+    pub account: String,
+    pub verification_issue: String,
+    pub gifts: Vec<LiveGift>,
+}
+
+impl From<pocket_gift::LiveGiftCatalog> for LiveGiftCatalog {
+    fn from(catalog: pocket_gift::LiveGiftCatalog) -> Self {
+        Self {
+            live_id: catalog.live_id,
+            member_id: catalog.member_id,
+            member_name: catalog.member_name,
+            account: catalog.account,
+            verification_issue: catalog.verification_issue,
+            gifts: catalog.gifts.into_iter().map(LiveGift::from).collect(),
+        }
+    }
+}
+
+/// 房间礼物目录（收礼人固定为房主）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RoomGiftCatalog {
+    pub channel_id: String,
+    pub member_id: String,
+    pub member_name: String,
+    pub account: String,
+    pub verification_issue: String,
+    pub gifts: Vec<LiveGift>,
+}
+
+impl From<pocket_gift::RoomGiftCatalog> for RoomGiftCatalog {
+    fn from(catalog: pocket_gift::RoomGiftCatalog) -> Self {
+        Self {
+            channel_id: catalog.channel_id,
+            member_id: catalog.member_id,
+            member_name: catalog.member_name,
+            account: catalog.account,
+            verification_issue: catalog.verification_issue,
+            gifts: catalog.gifts.into_iter().map(LiveGift::from).collect(),
+        }
+    }
+}
+
+/// 礼物可选数量规则。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct GiftQuantities {
+    pub choices: Vec<i64>,
+    pub custom: bool,
+}
+
+impl From<pocket_gift::GiftQuantities> for GiftQuantities {
+    fn from(quantities: pocket_gift::GiftQuantities) -> Self {
+        Self {
+            choices: quantities.choices,
+            custom: quantities.custom,
+        }
+    }
+}
+
+/// 待核对赠送记录（直播或房间统一形态）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct GiftPendingReview {
+    pub id: String,
+    pub created_at: i64,
+    pub kind: String,
+    pub live_id: String,
+    pub room_id: String,
+    pub member_name: String,
+    pub gift_name: String,
+    pub quantity: i64,
+    pub pocket: bool,
+}
+
+impl From<&pocket_gift::GiftPendingReview> for GiftPendingReview {
+    fn from(review: &pocket_gift::GiftPendingReview) -> Self {
+        match review {
+            pocket_gift::GiftPendingReview::Live(item) => Self {
+                id: item.id.clone(),
+                created_at: item.created_at,
+                kind: "live".to_string(),
+                live_id: item.live_id.clone(),
+                room_id: String::new(),
+                member_name: item.member_name.clone(),
+                gift_name: item.gift_name.clone(),
+                quantity: item.quantity,
+                pocket: item.pocket,
+            },
+            pocket_gift::GiftPendingReview::Room(item) => Self {
+                id: item.id.clone(),
+                created_at: item.created_at,
+                kind: "room".to_string(),
+                live_id: String::new(),
+                room_id: item.room_id.clone(),
+                member_name: item.member_name.clone(),
+                gift_name: item.gift_name.clone(),
+                quantity: item.quantity,
+                pocket: item.pocket,
+            },
+        }
+    }
+}
+
+/// 送礼结果：成功或结果不明待核对。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct GiftSendResult {
+    pub status: String,
+    pub balance: Option<f64>,
+    pub pending_review: Option<GiftPendingReview>,
+}
+
+/// 直播送礼下单参数。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct LiveGiftOrder {
+    pub live_id: String,
+    pub member_id: String,
+    pub account: String,
+    pub gift_id: String,
+    pub name: String,
+    pub pocket: bool,
+    pub price: f64,
+    pub quantity: f64,
+}
+
+impl From<LiveGiftOrder> for pocket_gift::LiveGiftOrder {
+    fn from(order: LiveGiftOrder) -> Self {
+        Self {
+            live_id: order.live_id,
+            member_id: order.member_id,
+            account: order.account,
+            gift_id: order.gift_id,
+            name: order.name,
+            pocket: order.pocket,
+            price: order.price,
+            quantity: order.quantity,
+        }
+    }
+}
+
+/// 房间送礼下单参数。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RoomGiftOrder {
+    pub channel_id: String,
+    pub member_id: String,
+    pub account: String,
+    pub gift_id: String,
+    pub name: String,
+    pub pocket: bool,
+    pub price: f64,
+    pub quantity: f64,
+}
+
+impl From<RoomGiftOrder> for pocket_gift::RoomGiftOrder {
+    fn from(order: RoomGiftOrder) -> Self {
+        Self {
+            channel_id: order.channel_id,
+            member_id: order.member_id,
+            account: order.account,
+            gift_id: order.gift_id,
+            name: order.name,
+            pocket: order.pocket,
+            price: order.price,
+            quantity: order.quantity,
+        }
+    }
+}
+
+/// 一键已读结果。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct MarkAllReadResult {
+    pub rooms: i64,
+    pub channels: i64,
+}
+
+impl From<unread::MarkAllReadResult> for MarkAllReadResult {
+    fn from(result: unread::MarkAllReadResult) -> Self {
+        Self {
+            rooms: result.rooms as i64,
+            channels: result.channels as i64,
+        }
+    }
+}
+
+/// 设置页提醒管理列表的一行。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RoomAlertMember {
+    pub user_id: i64,
+    pub name: String,
+    pub small_unlocked: bool,
+}
+
+/// 待投递的一条系统通知。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RoomAlertNotice {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub kind: String,
+}
+
+impl From<room_alerts::RoomAlertNotice> for RoomAlertNotice {
+    fn from(notice: room_alerts::RoomAlertNotice) -> Self {
+        Self {
+            id: notice.id,
+            title: notice.title,
+            body: notice.body,
+            kind: notice.kind,
+        }
+    }
+}
+
+/// 后台房间/开播提醒轮询结果。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RoomAlertTickResult {
+    pub notices: Vec<RoomAlertNotice>,
+    pub unread_changed: bool,
+}
+
+/// 点击系统通知后的路由目标（`route_kind`: `"room"` 或 `"live"`）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RoomAlertClickRoute {
+    pub route_kind: String,
+    pub user_id: i64,
+    pub room_kind: String,
+    pub live_id: String,
+    pub nickname: String,
+    pub title: String,
+    pub start_time: i64,
+    pub live_type: i64,
+}
+
+impl From<room_alerts::RoomAlertRoute> for RoomAlertClickRoute {
+    fn from(route: room_alerts::RoomAlertRoute) -> Self {
+        match route {
+            room_alerts::RoomAlertRoute::Room { user_id, kind } => Self {
+                route_kind: "room".to_string(),
+                user_id,
+                room_kind: kind,
+                ..Default::default()
+            },
+            room_alerts::RoomAlertRoute::Live {
+                user_id,
+                live_id,
+                nickname,
+                title,
+                start_time,
+                live_type,
+            } => Self {
+                route_kind: "live".to_string(),
+                user_id,
+                live_id,
+                nickname,
+                title,
+                start_time,
+                live_type,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// 房间频道统一状态查询结果（`status`: `"ok"` / `"gated"` / `"missing"`）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RoomChannelStateDto {
+    pub status: String,
+    #[prop(skip_none)]
+    pub permission: Option<RoomPermission>,
+    pub closed: bool,
+    #[prop(skip_none)]
+    pub gate: Option<RoomGate>,
+    #[prop(skip_none)]
+    pub question: Option<RoomQuestion>,
+    pub message: String,
+}
+
+impl From<room_read::RoomChannelState> for RoomChannelStateDto {
+    fn from(state: room_read::RoomChannelState) -> Self {
+        match state {
+            room_read::RoomChannelState::Ok { permission, closed } => Self {
+                status: "ok".to_string(),
+                permission: Some(permission.into()),
+                closed,
+                ..Default::default()
+            },
+            room_read::RoomChannelState::Gated { gate, question } => Self {
+                status: "gated".to_string(),
+                gate: Some(gate.into()),
+                question: question.map(RoomQuestion::from),
+                ..Default::default()
+            },
+            room_read::RoomChannelState::Missing { message } => Self {
+                status: "missing".to_string(),
+                message,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct BubbleInsetsDto {
+    pub top: f64,
+    pub left: f64,
+    pub bottom: f64,
+    pub right: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct BubbleSliceDto {
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct BubbleImageSizeDto {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct BubbleSizeFDto {
+    pub width: f64,
+    pub height: f64,
+}
+
+/// 直播弹幕气泡皮肤渲染元数据。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct PocketBubbleSkinDto {
+    pub image: String,
+    pub scale: u32,
+    pub text_color: String,
+    pub nick_color: String,
+    pub insets: BubbleInsetsDto,
+    #[prop(skip_none)]
+    pub slice: Option<BubbleSliceDto>,
+    #[prop(skip_none)]
+    pub image_size: Option<BubbleImageSizeDto>,
+    pub min_size: BubbleSizeFDto,
+    #[prop(skip_none)]
+    pub is_default: Option<bool>,
+}
+
+impl From<pocket_bubble_skin::PocketBubbleSkin> for PocketBubbleSkinDto {
+    fn from(skin: pocket_bubble_skin::PocketBubbleSkin) -> Self {
+        Self {
+            image: skin.image,
+            scale: skin.scale,
+            text_color: skin.text_color,
+            nick_color: skin.nick_color,
+            insets: BubbleInsetsDto {
+                top: skin.insets.top,
+                left: skin.insets.left,
+                bottom: skin.insets.bottom,
+                right: skin.insets.right,
+            },
+            slice: skin.slice.map(|slice| BubbleSliceDto {
+                top: slice.top,
+                right: slice.right,
+                bottom: slice.bottom,
+                left: slice.left,
+            }),
+            image_size: skin.image_size.map(|size| BubbleImageSizeDto {
+                width: size.width,
+                height: size.height,
+            }),
+            min_size: BubbleSizeFDto {
+                width: skin.min_size.width,
+                height: skin.min_size.height,
+            },
+            is_default: skin.is_default,
+        }
+    }
+}
+
+/// 全屏礼物特效（PAG 地址由本地 MediaServer 托管）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct PocketGiftEffectAssetDto {
+    pub pag_url: String,
+    pub play_time: u32,
+    pub gift_name: String,
+}
+
+/// 开发调试：复制当前账号 Token 到系统剪贴板结果（不回传 token 原文）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct DevCopyTokenResult {
+    pub ok: bool,
+    pub reason: String,
+}
+
+/// 开发调试：当前已连接的直播聊天室会话。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct DevChatroomSession {
+    pub chatroom_id: String,
+    pub live_id: String,
+    pub status: String,
+}
+
+/// 开发调试：向聊天室注入原始模拟报文结果。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct DevInjectRawResult {
+    pub ok: bool,
+    pub chatroom_id: String,
+    pub message: String,
+}
+
+/// 开发调试：13/7 聊天室原始报文抓包状态。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct DevDanmakuCaptureState {
+    pub enabled: bool,
+    pub file: String,
+}
+
+impl From<pocket_capture::PocketDanmakuCaptureDevState> for DevDanmakuCaptureState {
+    fn from(state: pocket_capture::PocketDanmakuCaptureDevState) -> Self {
+        Self {
+            enabled: state.enabled,
+            file: state.file,
+        }
+    }
+}
+
+/// 远程紧急开关：影音 tab 级开关。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct MediaTabsDto {
+    pub albums: bool,
+    pub videos: bool,
+    pub site: bool,
+}
+
+/// 远程紧急开关：影音入口配置。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RemoteMediaEntryConfigDto {
+    pub visible: bool,
+    pub reason: String,
+    pub tabs: MediaTabsDto,
+}
+
+/// 远程紧急开关：entries 容器。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RemoteConfigEntriesDto {
+    pub media: RemoteMediaEntryConfigDto,
+}
+
+/// 远程配置实体。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RemoteConfigDto {
+    pub version: u32,
+    #[prop(skip_none)]
+    pub expires_at: Option<u64>,
+    pub entries: RemoteConfigEntriesDto,
+}
+
+/// 远程配置快照（config 为 None 时渲染层回退全部展示）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct RemoteConfigSnapshotDto {
+    #[prop(skip_none)]
+    pub config: Option<RemoteConfigDto>,
+    pub fetched_at: u64,
+}
+
+impl From<remote_config::RemoteConfigSnapshot> for RemoteConfigSnapshotDto {
+    fn from(snapshot: remote_config::RemoteConfigSnapshot) -> Self {
+        Self {
+            config: snapshot.config.map(|config| RemoteConfigDto {
+                version: config.version,
+                expires_at: config.expires_at,
+                entries: RemoteConfigEntriesDto {
+                    media: RemoteMediaEntryConfigDto {
+                        visible: config.entries.media.visible,
+                        reason: config.entries.media.reason,
+                        tabs: MediaTabsDto {
+                            albums: config.entries.media.tabs.albums,
+                            videos: config.entries.media.tabs.videos,
+                            site: config.entries.media.tabs.site,
+                        },
+                    },
+                },
+            }),
+            fetched_at: snapshot.fetched_at,
+        }
+    }
+}
+
+/// 官方视频列表项。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct OfficialVideoDto {
+    pub video_id: i64,
+    pub title: String,
+    pub sub_title: String,
+    pub type_id: i64,
+    pub type_name: String,
+    pub thumb_url: String,
+    pub member_id: i64,
+    pub group_id: String,
+    pub ctime: i64,
+    pub play: i64,
+}
+
+/// 官方视频分类字典项。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct OfficialVideoTypeDto {
+    pub type_id: i64,
+    pub type_name: String,
+}
+
+/// 官方视频分页回包。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct OfficialVideoPageDto {
+    pub items: Vec<OfficialVideoDto>,
+    pub types: Vec<OfficialVideoTypeDto>,
+    pub next_ctime: String,
+}
+
+impl From<videos::OfficialVideoPage> for OfficialVideoPageDto {
+    fn from(page: videos::OfficialVideoPage) -> Self {
+        Self {
+            items: page
+                .items
+                .into_iter()
+                .map(|item| OfficialVideoDto {
+                    video_id: item.video_id,
+                    title: item.title,
+                    sub_title: item.sub_title,
+                    type_id: item.type_id,
+                    type_name: item.type_name,
+                    thumb_url: item.thumb_url,
+                    member_id: item.member_id,
+                    group_id: item.group_id,
+                    ctime: item.ctime,
+                    play: item.play,
+                })
+                .collect(),
+            types: page
+                .types
+                .into_iter()
+                .map(|item| OfficialVideoTypeDto {
+                    type_id: item.type_id,
+                    type_name: item.type_name,
+                })
+                .collect(),
+            next_ctime: page.next_ctime,
+        }
+    }
+}
+
+/// 官方视频详情（含直连 MP4 地址）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct OfficialVideoDetailDto {
+    pub video_id: i64,
+    pub title: String,
+    pub sub_title: String,
+    pub descp: String,
+    pub video_url: String,
+    pub duration: String,
+    pub thumb_url: String,
+    pub ctime: i64,
+}
+
+impl From<videos::OfficialVideoDetail> for OfficialVideoDetailDto {
+    fn from(detail: videos::OfficialVideoDetail) -> Self {
+        Self {
+            video_id: detail.video_id,
+            title: detail.title,
+            sub_title: detail.sub_title,
+            descp: detail.descp,
+            video_url: detail.video_url,
+            duration: detail.duration,
+            thumb_url: detail.thumb_url,
+            ctime: detail.ctime,
+        }
+    }
+}
+
+/// SNH48 官网精选视频单条记录。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct OfficialSiteVideoDto {
+    pub id: String,
+    pub title: String,
+    pub image: String,
+    pub href: String,
+    pub group_key: String,
+    pub gid: i64,
+    pub add_time: i64,
+    pub catname: String,
+    pub category_key: String,
+}
+
+/// SNH48 官网单团视频集合。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct OfficialSiteVideoGroupDataDto {
+    pub gid: i64,
+    pub group_key: String,
+    pub items: Vec<OfficialSiteVideoDto>,
+}
+
+impl From<videos::OfficialSiteVideoGroupData> for OfficialSiteVideoGroupDataDto {
+    fn from(data: videos::OfficialSiteVideoGroupData) -> Self {
+        Self {
+            gid: data.gid,
+            group_key: data.group_key,
+            items: data
+                .items
+                .into_iter()
+                .map(|item| OfficialSiteVideoDto {
+                    id: item.id,
+                    title: item.title,
+                    image: item.image,
+                    href: item.href,
+                    group_key: item.group_key,
+                    gid: item.gid,
+                    add_time: item.add_time,
+                    catname: item.catname,
+                    category_key: item.category_key,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// 房间气泡角标。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct PocketRoomBubbleCornerDto {
+    #[prop(rename = "type")]
+    pub kind: f64,
+    pub image: String,
+    pub width: f64,
+    pub height: f64,
+    pub natural_width: u32,
+    pub natural_height: u32,
+    pub margin_top: f64,
+    pub margin_bottom: f64,
+    pub margin_start: f64,
+    pub margin_end: f64,
+}
+
+/// 房间气泡 GIF 四角图片。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct PocketRoomGifCornersDto {
+    #[prop(skip_none)]
+    pub top_left: Option<String>,
+    #[prop(skip_none)]
+    pub top_right: Option<String>,
+    #[prop(skip_none)]
+    pub bottom_left: Option<String>,
+    #[prop(skip_none)]
+    pub bottom_right: Option<String>,
+}
+
+/// 房间气泡 GIF 四角自然像素尺寸。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct PocketRoomGifCornerSizesDto {
+    #[prop(skip_none)]
+    pub top_left: Option<BubbleImageSizeDto>,
+    #[prop(skip_none)]
+    pub top_right: Option<BubbleImageSizeDto>,
+    #[prop(skip_none)]
+    pub bottom_left: Option<BubbleImageSizeDto>,
+    #[prop(skip_none)]
+    pub bottom_right: Option<BubbleImageSizeDto>,
+}
+
+/// 房间气泡 GIF 四角边距（4 或 6 元组）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct PocketRoomGifMarginsDto {
+    #[prop(skip_none)]
+    pub top_left: Option<Vec<f64>>,
+    #[prop(skip_none)]
+    pub top_right: Option<Vec<f64>>,
+    #[prop(skip_none)]
+    pub bottom_left: Option<Vec<f64>>,
+    #[prop(skip_none)]
+    pub bottom_right: Option<Vec<f64>>,
+}
+
+/// 房间气泡单侧（左/右）渲染元数据。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct PocketRoomBubbleSideDto {
+    pub image: String,
+    pub scale: f64,
+    pub text_color: String,
+    pub nick_color: String,
+    pub insets: BubbleInsetsDto,
+    #[prop(skip_none)]
+    pub slice: Option<BubbleSliceDto>,
+    #[prop(skip_none)]
+    pub image_size: Option<BubbleImageSizeDto>,
+    pub min_size: BubbleSizeFDto,
+    #[prop(skip_none)]
+    pub corners: Option<Vec<PocketRoomBubbleCornerDto>>,
+    #[prop(skip_none)]
+    pub gif_corners: Option<PocketRoomGifCornersDto>,
+    #[prop(skip_none)]
+    pub gif_corner_sizes: Option<PocketRoomGifCornerSizesDto>,
+    #[prop(skip_none)]
+    pub gif_margins: Option<PocketRoomGifMarginsDto>,
+}
+
+fn map_room_bubble_side(side: pocket_bubble_skin::PocketRoomBubbleSide) -> PocketRoomBubbleSideDto {
+    let map_size = |size: pocket_bubble_skin::ImageSize| BubbleImageSizeDto {
+        width: size.width,
+        height: size.height,
+    };
+    PocketRoomBubbleSideDto {
+        image: side.image,
+        scale: side.scale,
+        text_color: side.text_color,
+        nick_color: side.nick_color,
+        insets: BubbleInsetsDto {
+            top: side.insets.top,
+            left: side.insets.left,
+            bottom: side.insets.bottom,
+            right: side.insets.right,
+        },
+        slice: side.slice.map(|slice| BubbleSliceDto {
+            top: slice.top,
+            right: slice.right,
+            bottom: slice.bottom,
+            left: slice.left,
+        }),
+        image_size: side.image_size.map(map_size),
+        min_size: BubbleSizeFDto {
+            width: side.min_size.width,
+            height: side.min_size.height,
+        },
+        corners: side.corners.map(|list| {
+            list.into_iter()
+                .map(|corner| PocketRoomBubbleCornerDto {
+                    kind: corner.kind,
+                    image: corner.image,
+                    width: corner.width,
+                    height: corner.height,
+                    natural_width: corner.natural_width,
+                    natural_height: corner.natural_height,
+                    margin_top: corner.margin_top,
+                    margin_bottom: corner.margin_bottom,
+                    margin_start: corner.margin_start,
+                    margin_end: corner.margin_end,
+                })
+                .collect()
+        }),
+        gif_corners: side.gif_corners.map(|map| PocketRoomGifCornersDto {
+            top_left: map.get("topLeft").cloned(),
+            top_right: map.get("topRight").cloned(),
+            bottom_left: map.get("bottomLeft").cloned(),
+            bottom_right: map.get("bottomRight").cloned(),
+        }),
+        gif_corner_sizes: side
+            .gif_corner_sizes
+            .map(|map| PocketRoomGifCornerSizesDto {
+                top_left: map.get("topLeft").cloned().map(map_size),
+                top_right: map.get("topRight").cloned().map(map_size),
+                bottom_left: map.get("bottomLeft").cloned().map(map_size),
+                bottom_right: map.get("bottomRight").cloned().map(map_size),
+            }),
+        gif_margins: side.gif_margins.map(|map| PocketRoomGifMarginsDto {
+            top_left: map.get("topLeft").cloned(),
+            top_right: map.get("topRight").cloned(),
+            bottom_left: map.get("bottomLeft").cloned(),
+            bottom_right: map.get("bottomRight").cloned(),
+        }),
+    }
+}
+
+/// 房间 QChat 气泡皮肤渲染元数据。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct PocketRoomBubbleSkinDto {
+    pub bubble_id: String,
+    #[prop(skip_none)]
+    pub left: Option<PocketRoomBubbleSideDto>,
+    #[prop(skip_none)]
+    pub right: Option<PocketRoomBubbleSideDto>,
+    #[prop(skip_none)]
+    pub is_default: Option<bool>,
+}
+
+impl From<pocket_bubble_skin::PocketRoomBubbleSkin> for PocketRoomBubbleSkinDto {
+    fn from(skin: pocket_bubble_skin::PocketRoomBubbleSkin) -> Self {
+        Self {
+            bubble_id: skin.bubble_id,
+            left: skin.left.map(map_room_bubble_side),
+            right: skin.right.map(map_room_bubble_side),
+            is_default: skin.is_default,
+        }
+    }
 }

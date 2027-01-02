@@ -4,3 +4,10 @@ members = [
   "crates/desktop48-core",
   "apps/desktop48/ext/desktop48-native",
 ]
+
+# 减小 debug 产物体积：本仓库 crate 保留行号级调试信息，第三方依赖不生成调试信息。
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

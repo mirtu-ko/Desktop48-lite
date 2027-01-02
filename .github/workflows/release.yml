@@ -54,7 +54,7 @@ jobs:
 
       - uses: native-shell/setup-nsh@v1
         with:
-          version: 0.10.1
+          version: 0.11.1
           cache: true
 
       - name: Check version matches tag
@@ -88,20 +88,21 @@ jobs:
           mkdir -p release
           case "${{ matrix.target }}" in
             macos)
-              app="dist/${{ matrix.name }}/Desktop48 lite.app"
+              app_name=$(node -p "require('./nsh.json').name")
+              app="dist/${{ matrix.name }}/${app_name}.app"
               test -d "$app"
               # 未配置 Apple Developer ID 时为 ad-hoc 签名（--sign -）；正式签名/公证见发行说明。
-              ditto -c -k --keepParent "$app" "release/Desktop48-lite-NSH-preview-${VERSION}-macos-universal.zip"
+              ditto -c -k --keepParent "$app" "release/Desktop48-Native-preview-${VERSION}-macos-universal.zip"
               ;;
             windows)
               archive=$(find "dist/${{ matrix.name }}" -maxdepth 3 -type f -name '*.zip' | head -n 1)
               test -n "$archive"
-              cp "$archive" "release/Desktop48-lite-NSH-preview-${VERSION}-windows-x64.zip"
+              cp "$archive" "release/Desktop48-Native-preview-${VERSION}-windows-x64.zip"
               ;;
             linux)
               archive=$(find "dist/${{ matrix.name }}" -maxdepth 3 -type f -name '*.tar.gz' | head -n 1)
               test -n "$archive"
-              cp "$archive" "release/Desktop48-lite-NSH-preview-${VERSION}-linux-x64.tar.gz"
+              cp "$archive" "release/Desktop48-Native-preview-${VERSION}-linux-x64.tar.gz"
               ;;
           esac
           ls -la release
@@ -133,5 +134,5 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" artifacts/* --clobber
           else
-            gh release create "$tag" artifacts/* --prerelease --title "Desktop48 lite NSH 预览版 ${tag#nsh-v}" --notes-file docs/release-notes.md
+            gh release create "$tag" artifacts/* --prerelease --title "Desktop48 Native 预览版 ${tag#nsh-v}" --notes-file docs/release-notes.md
           fi

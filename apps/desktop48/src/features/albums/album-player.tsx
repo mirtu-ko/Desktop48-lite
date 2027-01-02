@@ -1,4 +1,4 @@
-import { AudioPlayer, Image, Scroll, Text, View, effect, signal, windowSize } from "nsh";
+import { AudioPlayer, Image, Scroll, Text, View, createMotion, effect, reduceMotion, signal, windowSize } from "nsh";
 import { Slider } from "nsh/base";
 import { Button } from "../../shared/ui/button";
 import {
@@ -519,13 +519,27 @@ export function AlbumAudioBar(props: { player: AlbumPlayerController }) {
   }
 
   const current = () => player.current();
-  const progress = () => {
-    const total = player.duration();
-    return total > 0 ? Math.min(1, Math.max(0, player.currentTime() / total)) : 0;
-  };
   const barWidth = () => Math.min(316, Math.max(260, windowSize().width - 28));
   const panelWidth = () => Math.min(340, windowSize().width - 28);
-  const panelTitle = () => listOpen() ? "收起播放列表" : "播放列表";
+  const pulse = createMotion({ initial: { scale: 1, opacity: 0.5 } });
+
+  effect(() => {
+    const active = player.status() === "playing" && player.queue().length > 0 && !reduceMotion();
+    if (!active) {
+      pulse.stop();
+      pulse.reset();
+      return;
+    }
+    void pulse.play({
+      keyframes: { scale: [1, 1.38], opacity: [0.5, 0] },
+      duration: 2200,
+      iterations: "infinite",
+      easing: "easeInOut",
+    });
+    return () => {
+      pulse.stop();
+    };
+  });
 
   return (
     <If when={player.queue().length > 0}>
@@ -608,6 +622,22 @@ export function AlbumAudioBar(props: { player: AlbumPlayerController }) {
 
         <If when={collapsed()}>
           <View style={{ position: "relative", alignSelf: "flex-start", width: 48, height: 48 }}>
+            <If when={player.status() === "playing" && !reduceMotion()}>
+              <View
+                style={{
+                  ...pulse.style,
+                  position: "absolute",
+                  left: 0,
+                  top: 0,
+                  right: 0,
+                  bottom: 0,
+                  borderRadius: 999,
+                  borderWidth: 2,
+                  borderColor: "rgba(116,103,199,0.34)",
+                  pointerEvents: "none",
+                }}
+              />
+            </If>
             <Button
               accessibilityLabel="album-audio-expand"
               onPress={() => collapsed.set(false)}
@@ -694,16 +724,34 @@ export function AlbumAudioBar(props: { player: AlbumPlayerController }) {
               />
             </View>
 
-            <Button
-              accessibilityLabel="album-audio-collapse"
-              onPress={() => collapsed.set(true)}
-              class={`items-center justify-center ${MOTION_SURFACE}`}
-              style={{ width: 36, height: 36, borderRadius: 18, backgroundColor: "#1c1a24", flexShrink: 0, padding: 0 }}
-            >
-              <View style={{ width: 26, height: 26, alignItems: "center", justifyContent: "center" }}>
-                <VinylLabel coverUrl={current()?.album.coverUrl || ""} diameter={26} spinning={() => player.status() === "playing"} borderWidth={1} borderColor="rgba(255,255,255,0.20)" />
-              </View>
-            </Button>
+            <View style={{ position: "relative", width: 36, height: 36, flexShrink: 0 }}>
+              <If when={player.status() === "playing" && !reduceMotion()}>
+                <View
+                  style={{
+                    ...pulse.style,
+                    position: "absolute",
+                    left: -1,
+                    top: -1,
+                    right: -1,
+                    bottom: -1,
+                    borderRadius: 999,
+                    borderWidth: 2,
+                    borderColor: "rgba(116,103,199,0.34)",
+                    pointerEvents: "none",
+                  }}
+                />
+              </If>
+              <Button
+                accessibilityLabel="album-audio-collapse"
+                onPress={() => collapsed.set(true)}
+                class={`items-center justify-center ${MOTION_SURFACE}`}
+                style={{ width: 36, height: 36, borderRadius: 18, backgroundColor: "#1c1a24", flexShrink: 0, padding: 0 }}
+              >
+                <View style={{ width: 26, height: 26, alignItems: "center", justifyContent: "center" }}>
+                  <VinylLabel coverUrl={current()?.album.coverUrl || ""} diameter={26} spinning={() => player.status() === "playing"} borderWidth={1} borderColor="rgba(255,255,255,0.20)" />
+                </View>
+              </Button>
+            </View>
 
             <Button
               accessibilityLabel="album-audio-info"

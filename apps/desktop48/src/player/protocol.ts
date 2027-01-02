@@ -23,7 +23,8 @@ export type PlayerMessage =
   | { kind: "float-task"; task: "record" | "download" }
   | { kind: "live-quality"; qn: number | null }
   | { kind: "danmaku-mode" }
-  | { kind: "danmaku-placement"; placement: "left" | "video" };
+  | { kind: "danmaku-placement"; placement: "left" | "video" }
+  | { kind: "danmaku-prefill"; text: string };
 
 export type LiveAction = "compose" | "danmaku" | "float" | "rank" | "controls";
 
@@ -53,6 +54,7 @@ const KNOWN_KINDS = new Set([
   "live-quality",
   "danmaku-mode",
   "danmaku-placement",
+  "danmaku-prefill",
 ]);
 
 function numberOr(value: unknown, fallback: number): number {
@@ -140,6 +142,11 @@ export function parsePlayerMessage(raw: string): PlayerMessageParse {
       const placement = record.placement;
       if (placement !== "left" && placement !== "video") return { ok: false, error: "invalid" };
       return { ok: true, message: { kind: "danmaku-placement", placement } };
+    }
+    case "danmaku-prefill": {
+      const text = textOr(record.text).trim();
+      if (text === "") return { ok: false, error: "invalid" };
+      return { ok: true, message: { kind: "danmaku-prefill", text } };
     }
     case "live-quality": {
       const raw = record.qn;

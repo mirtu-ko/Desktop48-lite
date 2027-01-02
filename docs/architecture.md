@@ -26,12 +26,12 @@ NSH 客户端（`apps/desktop48/`）与共享核心（`crates/desktop48-core/`�
 ┌───────────────────────────▼──────────────────────────────────┐
 │ crates/desktop48-core（共享领域核心，无 UI / 无 Tauri）        │
 │   data/        database / fsutil / legacy / production        │
-│   network/     api / diagnose / identity / net                │
+│   network/     api / circuit / diagnose / identity / net       │
 │   accounts/    account / bilibili / pocket_auth               │
-│   catalog/     albums / live / members / shows                │
-│   rooms/       nim* / room_* / unread / pocket_fanpai / message│
-│   streaming/   media / recording* / download_tasks / hls / rtmp│
-│   support/     clock / power / sha256                         │
+│   catalog/     albums / live / members / shows / videos       │
+│   rooms/       nim* / room_* / unread / room_alerts / pocket_* │
+│   streaming/   media / pocket_bubble_skin / *_effect / hls / rtmp│
+│   support/     clock / power / remote_config / sha256         │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -59,7 +59,8 @@ NSH 客户端（`apps/desktop48/`）与共享核心（`crates/desktop48-core/`�
 | `database` | `database.json` + `user-flags.json` 冷热双文件、旧库迁移、原子写、成员队伍样式一次扫描；`load_production` 的健康度、损坏另存、只读保护与写前外部修改检测 |
 | `identity` | 口袋48 客户端身份头、设备 ID、请求签名 |
 | `net` | 域名白名单、身份头注入、域名限流、重定向约束 |
-| `api` | `PocketApi`：带出口闸门的 `post_pocket` / `get_public`，JSON 取值工具与 `source_url` |
+| `api` / `circuit` | `PocketApi`、`CircuitBreaker`：带出口闸门与域名级熔断器的 `post_pocket` / `get_public` / `get_public_text`，JSON 取值工具与 `source_url` |
+| `remote_config` | `RemoteConfigStore`、`parse_remote_config`、`fetch_remote_config`：远程紧急开关（fail-open 默认全开、24h 过期兜底、周期刷新） |
 
 所有外网请求都经 `PocketApi`，因此必然经过 `net` 的闸门；领域模块不直接创建 HTTP 客户端。
 
@@ -69,12 +70,13 @@ NSH 客户端（`apps/desktop48/`）与共享核心（`crates/desktop48-core/`�
 | --- | --- | --- |
 | `live` | `fetch_live_feed` / `fetch_live_detail` / `fetch_live_stream` / `fetch_live_replay` | 直播列表、详情、受保护流地址、回放地址重写；详情里的流地址只折算成布尔 |
 | `shows` | `fetch_open_shows` / `fetch_open_show_page` / `fetch_open_show_live_stream` / `fetch_open_show_detail` | 公开公演排期（按 groupId + 开演时间游标分页）、进行中开放公演直播源（仅内部准备本地转流）与已结束公演 HTTPS 回放流选择 |
-| `albums` | `fetch_music_albums` | 曲库、专辑与曲目映射 |
+| `albums` / `videos` | `fetch_music_albums` / `fetch_official_videos` / `fetch_official_video_detail` / `fetch_official_site_videos` | 曲库专辑映射、官方视频分页与详情、SNH48 官网精选视频 JSONP 解析 |
 | `members` | `build_member_snapshot` / `merge_pocket_followed` | 成员档案快照与官网资料四轮匹配（含微博 `wbName` / `wbUid` 与按关注原序的 `followedIds`），复用 `Database::member_team_styles`；口袋关注拉取后按「只增不删」合并进本地名单 |
 | `account` | `AccountStore`、`apply_profile`、`sender_profile` | 数据目录内登录会话、刷新合并、发送者资料 |
-| `room_session` | `RoomSession`：`connect_realtime` / `poll_realtime` / `send_message` | QChat 实时接收缓冲与受控发送编排，依赖 `nim_qchat` / `room_read` / `room_send` |
-| `room_read` | `star_server_map` / `room_channel` / `room_overview` / `server_detail` / `room_channel_owner` / `room_permissions` / `room_question` / `room_gate` / `check_room_answer` / `room_last_messages` / `room_messages` / `followed_ids` | 房间只读接口：成员频道解析、频道元数据（服务器资料/封面/人数/访客天数 + 频道名与图标）与小房间门禁定性、发言权限与留言板状态（`room/info`）、暗号问题与校验、批量最新消息、消息分页与完整消息归一化（文字/图片/语音/视频/回复/翻牌/礼物/直播分享/系统通知，含 QChat 媒体类型与秒转毫秒）、关注列表 |
-| `unread` | `UnreadStore`：`tick` / `mark_read` / `snapshot` / `refresh_small_channel`、`ReadMark` | 关注成员房间未读检测（大房间 + 小房间/暗号频道）：60s 轮询、预览触发、按水位计数、小房间枚举与降频探测、已读对齐（`room`/`small` 分开清零）与 `pocket48-unread/<account>.json` 持久化 |
+| `room_session` | `RoomSession`：`connect_realtime_with_options` / `sync_background` / `drain_background_messages` / `poll_realtime` / `send_message` | 同账号复用单条 `NimQChatClient` 承载前台当前房间与最多 95 路后台订阅推送、受控发送编排 |
+| `room_read` | `inspect_room_channel` / `star_server_map` / `room_channel` / `room_overview` / `server_detail` / `room_channel_owner` / `room_permissions` / `room_question` / `room_gate` / `check_room_answer` / `room_last_messages` / `room_messages` / `followed_ids` | 房间只读接口：统一频道状态探针（`Ok` / `Gated` / `Missing` 5s 缓存与强制重探）、成员频道解析、服务器/频道元数据、发言权限与留言板关闭态、暗号校验、消息分页归一化与关注列表 |
+| `unread` / `room_alerts` | `UnreadStore`、`RoomAlertRuntime` | 关注成员大/小房间未读检测、按成员持久化提醒开关（`room` / `small` / `live`，支持同账号大/小号切换复用）、后台 QChat 房主发言 350ms 合并与前台静默缓冲、60s 个人开播新鲜度提醒及通知点击路由（含小房间权限复核降级）；`pocket_capture` 提供开发构建聊天室原始报文 NDJSON 抓包 |
+| `pocket_bubble_skin` / `pocket_entry_effect` / `pocket_gift_effect` | `PocketAssetCache`、`get_room_bubble_skin`、`MediaServer::register_pag_asset` | 口袋直播气泡皮肤 zip（Android `.9.png` `npTc` 九宫格 / iOS `config.json` 解析、落盘与内存缓存）、房间 QChat 气泡皮肤与四角/GIF 装饰解析、进场/全屏礼物 PAG 特效包下载校验，经本地 `MediaServer` `/pag/<token>.pag` 安全分发 |
 | `pocket_message` | `conversations` / `history`、`MessagePage` | 口袋48 私信会话与历史分页（20/10 条、`lastTime` 游标、高位 ID 字符串化） |
 | `pocket_fanpai` | `speak_permission` / `fanpai_permission` / `speak_permission_of` / `costs` / `submit` | 发言与翻牌门禁、翻牌价格表、最低鸡腿与防重提交 |
 | `recording_tasks` | `RecordingTasks`：`start` / `stop` / `list` / `delete` / `file_path` | 录制任务线程、任务清单持久化、文件名校验与删除 |
@@ -133,7 +135,7 @@ NSH 客户端（`apps/desktop48/`）与共享核心（`crates/desktop48-core/`�
 前端按业务域组织：
 - `src/features/<domain>/`：页面组件、功能模块与纯 `*-view.ts` view-model；
 - `src/shared/ui/`：按钮、图标、Toast、动效、刷新按钮与主题常量；
-- `src/shared/lib/`：布局计算、拼音排序、窗口几何、页面滚动控制与 Umami 匿名统计等跨域纯函数/基础设施（`umami.ts` 直接向 `/api/send` 上报，固定主机名 `Desktop48.lite`，开发构建不上报）；
+- `src/shared/lib/`：布局计算、拼音排序、窗口几何、页面滚动控制与 Umami 匿名统计等跨域纯函数/基础设施（`umami.ts` 直接向 `/api/send` 上报，固定主机名 `Desktop48.native`，开发构建不上报）；
 - `src/player/`：播放器孤岛；`src/assets/`：图标与静态资源。
 
 纯展示与规则计算放在各 `features/*/*-view.ts` 与 `shared/lib/` 的纯函数里，便于 `nsh test` 无头覆盖。
@@ -149,8 +151,9 @@ NSH 客户端（`apps/desktop48/`）与共享核心（`crates/desktop48-core/`�
   `readLiveFloatAspect` / `LivePage.acceptMessage` 都走这一份解析。
 - 浮窗共享 `shared/lib/umami.ts`，事件显式带 `/float` 页面路径；播放时长在 `features/live/play-duration.ts` 按窗口 id 分槽，避免多扇浮窗共享 JS 模块时互相覆盖。
 - 播放器运行时位于 `crates/desktop48-core/src/streaming/player_assets/`（mpegts.js 1.8.2、
-  hls.js 1.7.4），由 `MediaServer` 的 `/player/<file>` 路由提供，带不可变长期缓存头，不再进入
-  QuickJS/TSX bundle，也不随每个浮窗 HTML 复制；MP4 回放不加载 hls.js。
+  hls.js 1.7.4、libpag 4.5.106 JS + WASM），由 `MediaServer` 的 `/player/<file>` 路由提供，带不可变长期缓存头；PAG 动效文件经 `/pag/<token>.pag` 有界缓存提供（校验 `http://desktop48.invalid` Origin），不再进入
+  QuickJS/TSX bundle，也不随每个浮窗 HTML 复制；MP4 回放不加载 hls.js，`libpag` 仅在首次进场/全屏礼物特效触发时按需加载。
+- 直播与回放的 200/500 条常驻滚动弹幕流（含粉丝牌/名牌/勋章、CSS `border-image-slice` 九宫格气泡皮肤、悬停复制/`+1` 跟发预填/时间跳转、10s 自动回底、原地展开检索面板）及 WebGL PAG 进场横幅 / 全屏礼物特效统一在播放器孤岛 WebView 内渲染，天然规避 Windows WebView2 子窗口遮挡问题。
 - `PLAYER_BASE_URL` / `PLAYER_LIVE_BASE_URL`（`http://desktop48.invalid/`）：播放器页面的稳定 origin，
   用于 localStorage 等按来源隔离的状态，也让 HTTP 页面加载本机播放器运行时和 HTTP-FLV；HTTP 页面
   请求 HTTPS 媒体源不属于混合内容。不借用 Tauri 的 `http://tauri.localhost`。

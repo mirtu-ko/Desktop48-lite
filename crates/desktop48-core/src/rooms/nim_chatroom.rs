@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
+use crate::app_log::log_line;
 use crate::nim::{
     ChatMessage, IM_APP_KEY, build_chatroom_login_body, decode_properties, encode_frame,
     encode_properties, fetch_chatroom_address, normalize_message, text as property_text,
@@ -70,6 +71,20 @@ pub enum ChatroomEvent {
     Error { message: String },
 }
 
+/// 13/7 收包轨迹（抓包用）：在属性解析与 uuid 去重节点回调。
+#[derive(Clone, Debug)]
+pub struct ChatroomMessageTrace {
+    pub service_id: u8,
+    pub command_id: u8,
+    pub serial: i16,
+    pub result_code: i16,
+    pub body: Vec<u8>,
+    /// `decode-error` / `duplicate` / `accepted`
+    pub status: &'static str,
+    pub error: Option<String>,
+    pub message: Option<ChatMessage>,
+}
+
 #[derive(Clone)]
 pub struct ChatroomOptions {
     pub app_key: String,
@@ -89,6 +104,8 @@ pub struct NimChatroomClient {
     /// 当前已登录的 commonlink 会话；重连时新旧 client 共享同一个槽，
     /// 保证 `send_message` 总能拿到最新连接（`open()` 在循环结束后清空）。
     session: Arc<Mutex<Option<Arc<CommonlinkSession>>>>,
+    /// 原始收包轨迹回调（抓包诊断）；未设置时零开销跳过。
+    on_message_trace: Option<Arc<dyn Fn(ChatroomMessageTrace) + Send + Sync>>,
 }
 
 impl NimChatroomClient {
@@ -100,7 +117,25 @@ impl NimChatroomClient {
             connected: Arc::new(AtomicBool::new(false)),
             events,
             session: Arc::new(Mutex::new(None)),
+            on_message_trace: None,
         }
+    }
+
+    /// 设置 13/7 收包轨迹回调；重连后的新会话沿用同一回调。
+    pub fn with_message_trace<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(ChatroomMessageTrace) + Send + Sync + 'static,
+    {
+        self.on_message_trace = Some(Arc::new(callback));
+        self
+    }
+
+    fn report_trace(&self, trace: ChatroomMessageTrace) {
+        let Some(callback) = &self.on_message_trace else {
+            return;
+        };
+        // 诊断回调异常不能打断消息循环
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(trace)));
     }
 
     pub fn is_connected(&self) -> bool {
@@ -244,6 +279,12 @@ impl NimChatroomClient {
         }
         self.connected.store(true, Ordering::Relaxed);
         self.emit(ChatroomEvent::Connected);
+        log_line(&format!(
+            "[nim-chatroom] 聊天室 {} 已进入（账号 {}）",
+            self.options.room_id,
+            mask_account(&self.options.account)
+        ));
+
         let mut frames = session.subscribe();
         let mut seen: HashSet<String> = HashSet::new();
         let room_id = self.options.room_id.clone();
@@ -260,13 +301,37 @@ impl NimChatroomClient {
             if frame.service_id != SERVICE_CHATROOM || frame.command_id != CMD_CHATROOM_MESSAGE {
                 continue;
             }
-            let Ok(message) = normalize_message(&frame.body) else {
-                // 属性表解析失败不能静默：表现为「已进入但永远收不到消息」
-                self.report(format!("消息解析失败（{}B）", frame.body.len()));
-                continue;
+            let body_len = frame.body.len();
+            let message = match normalize_message(&frame.body) {
+                Ok(message) => message,
+                Err(error) => {
+                    self.report_trace(ChatroomMessageTrace {
+                        service_id: frame.service_id,
+                        command_id: frame.command_id,
+                        serial: frame.serial,
+                        result_code: frame.result_code,
+                        body: frame.body,
+                        status: "decode-error",
+                        error: Some(error),
+                        message: None,
+                    });
+                    // 属性表解析失败不能静默：表现为「已进入但永远收不到消息」
+                    self.report(format!("消息解析失败（{body_len}B）"));
+                    continue;
+                }
             };
             if !message.uuid.is_empty() {
                 if !seen.insert(message.uuid.clone()) {
+                    self.report_trace(ChatroomMessageTrace {
+                        service_id: frame.service_id,
+                        command_id: frame.command_id,
+                        serial: frame.serial,
+                        result_code: frame.result_code,
+                        body: frame.body,
+                        status: "duplicate",
+                        error: None,
+                        message: Some(message),
+                    });
                     continue;
                 }
                 if seen.len() > SEEN_LIMIT
@@ -275,6 +340,16 @@ impl NimChatroomClient {
                     seen.remove(&oldest);
                 }
             }
+            self.report_trace(ChatroomMessageTrace {
+                service_id: frame.service_id,
+                command_id: frame.command_id,
+                serial: frame.serial,
+                result_code: frame.result_code,
+                body: frame.body,
+                status: "accepted",
+                error: None,
+                message: Some(message.clone()),
+            });
             if message.needs_ack && !message.uuid.is_empty() {
                 session.send(
                     SERVICE_CHATROOM,
@@ -309,6 +384,7 @@ impl NimChatroomClient {
         let connected = self.connected.clone();
         let events = self.events.clone();
         let session = self.session.clone();
+        let on_message_trace = self.on_message_trace.clone();
         let options = ChatroomOptions {
             app_key: self.options.app_key.clone(),
             account: self.options.account.clone(),
@@ -338,6 +414,7 @@ impl NimChatroomClient {
                     connected: connected.clone(),
                     events: events.clone(),
                     session: session.clone(),
+                    on_message_trace: on_message_trace.clone(),
                 };
                 match client.open().await {
                     Ok(()) => return,
@@ -447,7 +524,6 @@ fn current_runtime() -> Option<tokio::runtime::Handle> {
 }
 
 /// 账号脱敏：日志里只留前 6 位。
-#[cfg(test)]
 fn mask_account(account: &str) -> String {
     if account.chars().count() <= 8 {
         return "***".to_string();

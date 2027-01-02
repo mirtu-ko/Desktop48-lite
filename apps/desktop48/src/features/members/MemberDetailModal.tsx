@@ -184,7 +184,6 @@ export function MemberDetailModal(props: {
     }
   }
 
-  const teamText = () => shortTeam(member()?.team || "") || member()?.group || "未分组";
   const subLine = () => {
     const current = member();
     if (!current) return "";

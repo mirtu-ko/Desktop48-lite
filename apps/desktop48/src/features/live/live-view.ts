@@ -308,12 +308,12 @@ export function liveTeamBadge(
 }
 
 export function liveBadgeLabel(item: LiveRecord): string {
-  if (item.liveType === 1) return item.liveMode === 1 ? "录屏" : "直播";
+  if (item.liveType === 1) return item.liveMode === 1 ? "录屏" : "视频";
   return "电台";
 }
 
 export function liveBadgeColor(item: LiveRecord): string {
-  if (item.liveType === 1) return item.liveMode === 1 ? "#a855f7" : "#f43f5e";
+  if (item.liveType === 1) return item.liveMode === 1 ? "#8846c9" : "#f43f5e";
   return "#10b981";
 }
 
@@ -369,6 +369,9 @@ export function formatFetchedClock(ms: number): string {
 
 /** 空列表待机时与原版一致，每 120 秒自动检查一次真实开播。 */
 export const LIVE_IDLE_REFRESH_MS = 120000;
+
+/** 直播列表非空且页面可见时，与原版 live-status store 一致每 180 秒自动刷新一次开播列表。 */
+export const LIVE_STATUS_POLL_MS = 180000;
 
 /** 游客在线人数补拉间隔（原版 useOnlinePoll：未登录拿不到 LIVEUPDATE，90 秒补拉一次详情）。 */
 export const LIVE_ONLINE_POLL_MS = 90000;
@@ -616,13 +619,18 @@ export function liveRowFillerCount(rowItemCount: number, columns: number): numbe
 /** 每个 liveId 一个稳定窗口 id；重复打开同一路直播时由 `Window.open` 聚焦复用。 */
 export const LIVE_FLOAT_WINDOW_PREFIX = "desktop48-live-float-";
 export const LIVE_PLAYBACK_FLOAT_WINDOW_PREFIX = "desktop48-replay-float-";
+export const LIVE_VIDEO_FLOAT_WINDOW_PREFIX = "desktop48-video-float-";
 
-/** 原版最多同时打开 6 个独立播放窗（直播与回放合计）。 */
+/** 原版最多同时打开 6 个独立播放窗（直播、回放与官方视频合计）。 */
 export const LIVE_FLOAT_MAX_WINDOWS = 6;
 export const LIVE_FLOAT_CASCADE_STEP = 28;
 export const LIVE_FLOAT_EDGE_MARGIN = 24;
-export const LIVE_FLOAT_BAR_HEIGHT = 36;
+export const LIVE_FLOAT_BAR_HEIGHT = 34;
+export const LIVE_FLOAT_BAR_WIDTH_START = 320;
+export const LIVE_FLOAT_BAR_WIDTH_END = 1200;
 export const LIVE_FLOAT_COMPACT_WIDTH = 420;
+
+export type LiveFloatWindowKind = "live" | "playback" | "video";
 
 export function liveFloatWindowId(liveId: string): string {
   const safe = String(liveId).trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
@@ -635,12 +643,22 @@ export function replayFloatWindowId(liveId: string): string {
   return `${LIVE_PLAYBACK_FLOAT_WINDOW_PREFIX}${safe || "unknown"}`;
 }
 
-export function liveFloatWindowIdFor(liveId: string, kind: "live" | "playback"): string {
-  return kind === "playback" ? replayFloatWindowId(liveId) : liveFloatWindowId(liveId);
+/** 官方视频浮窗使用独立前缀。 */
+export function videoFloatWindowId(videoId: string): string {
+  const safe = String(videoId).trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+  return `${LIVE_VIDEO_FLOAT_WINDOW_PREFIX}${safe || "unknown"}`;
+}
+
+export function liveFloatWindowIdFor(liveId: string, kind: LiveFloatWindowKind): string {
+  if (kind === "playback") return replayFloatWindowId(liveId);
+  if (kind === "video") return videoFloatWindowId(liveId);
+  return liveFloatWindowId(liveId);
 }
 
 export function isLiveFloatWindowId(id: string): boolean {
-  return id.startsWith(LIVE_FLOAT_WINDOW_PREFIX) || id.startsWith(LIVE_PLAYBACK_FLOAT_WINDOW_PREFIX);
+  return id.startsWith(LIVE_FLOAT_WINDOW_PREFIX)
+    || id.startsWith(LIVE_PLAYBACK_FLOAT_WINDOW_PREFIX)
+    || id.startsWith(LIVE_VIDEO_FLOAT_WINDOW_PREFIX);
 }
 
 /** 当前打开的所有独立播放窗数量；传入 windowId 时排除它本身。 */
@@ -660,9 +678,12 @@ export interface LiveFloatWorkArea {
   height: number;
 }
 
-/** 与主窗口标题栏共用的栏高曲线：窄窗 30px，宽窗回到 36px。 */
+/** 与主窗口标题栏共用的栏高曲线（对齐 v0.2.11）：窄窗 30px，1200px 宽窗回到 34px。 */
 export function liveFloatBarHeight(windowWidth: number): number {
-  const progress = Math.min(1, Math.max(0, (windowWidth - 320) / (900 - 320)));
+  const progress = Math.min(
+    1,
+    Math.max(0, (windowWidth - LIVE_FLOAT_BAR_WIDTH_START) / (LIVE_FLOAT_BAR_WIDTH_END - LIVE_FLOAT_BAR_WIDTH_START)),
+  );
   return Math.round(30 + (LIVE_FLOAT_BAR_HEIGHT - 30) * progress);
 }
 
@@ -750,7 +771,9 @@ export function liveFloatInitialAspect(
   source?: string,
   liveType?: number,
   liveMode: number = 0,
+  kind?: LiveFloatWindowKind,
 ): number {
+  if (kind === "video") return LIVE_FLOAT_LANDSCAPE_ASPECT;
   if (liveType === 2) return LIVE_FLOAT_RADIO_ASPECT;
   if (source === "open" || source === "bilibili" || liveMode === 1) return LIVE_FLOAT_LANDSCAPE_ASPECT;
   return LIVE_FLOAT_DEFAULT_ASPECT;
@@ -878,8 +901,9 @@ export function liveFloatGeometry(
   liveMode: number = 0,
   source?: string,
   workArea?: LiveFloatWorkArea,
+  kind?: LiveFloatWindowKind,
 ): LiveFloatGeometry {
-  const aspectRatio = liveFloatInitialAspect(source, liveType, liveMode);
+  const aspectRatio = liveFloatInitialAspect(source, liveType, liveMode, kind);
   const area = workArea ?? { x: 0, y: 0, width: 1440, height: 900 };
   return {
     aspectRatio,
@@ -922,15 +946,16 @@ export interface LiveFloatState {
   playing: boolean | null;
 }
 
-export function liveFloatInitialState(kind: "live" | "playback" = "live"): LiveFloatState {
-  return { status: kind === "playback" ? "正在连接真实回放…" : "正在连接真实直播…", error: "", ended: false, playing: null };
+export function liveFloatInitialState(kind: LiveFloatWindowKind = "live"): LiveFloatState {
+  const label = kind === "playback" ? "真实回放" : kind === "video" ? "官方视频" : "真实直播";
+  return { status: `正在连接${label}…`, error: "", ended: false, playing: null };
 }
 
 /** 把浮窗 WebView 的播放器回传转成标题栏下方可见的状态与错误。 */
 export function applyLiveFloatMessage(
   state: LiveFloatState,
   raw: string,
-  floatKind: "live" | "playback" = "live",
+  floatKind: LiveFloatWindowKind = "live",
 ): LiveFloatState {
   return applyLiveFloatEvent(state, parsePlayerMessage(raw), floatKind);
 }
@@ -939,13 +964,13 @@ export function applyLiveFloatMessage(
 export function applyLiveFloatEvent(
   state: LiveFloatState,
   parsed: PlayerMessageParse,
-  floatKind: "live" | "playback" = "live",
+  floatKind: LiveFloatWindowKind = "live",
 ): LiveFloatState {
   if (!parsed.ok) {
     return parsed.error === "invalid" ? { ...state, status: "浮窗收到无法解析的播放器消息" } : state;
   }
   const message: PlayerMessage = parsed.message;
-  const modeLabel = floatKind === "playback" ? "回放" : "直播";
+  const modeLabel = floatKind === "playback" ? "回放" : floatKind === "video" ? "视频" : "直播";
   switch (message.kind) {
     case "ready":
       return { status: "浮窗播放器已就绪，等待首帧", error: "", ended: false, playing: state.playing };

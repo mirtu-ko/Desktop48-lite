@@ -2,7 +2,7 @@
 //
 // 旧版由页面里的 Umami 脚本提供 `window.umami.track`；NSH 没有 DOM/脚本注入，
 // 这里直接按同一口径向 `https://log.v2ing.com/api/send` 发送同样的 payload：
-// - 固定 `hostname: "Desktop48.lite"`，与原版共用同一 website，看板按主机名区分 lite；
+// - 固定 `hostname: "Desktop48.native"`，与原版共用同一 website，看板按主机名区分版本；
 // - 计费口径：pageview、自定义事件、每条事件属性各算 1 条配额，因此不带数字 ID（撑爆维度）
 //   与恒定属性，高频事件只带低基数枚举 / 分桶；
 // - 带 starName（房主名 / 成员名）的事件只有这几类：player:error 与 live:stall 是低频排障；
@@ -16,8 +16,8 @@ import { appInfo, locale, windowSize } from "nsh";
 
 export const UMAMI_ENDPOINT = "https://log.v2ing.com/api/send";
 export const UMAMI_WEBSITE_ID = "fb9582f4-983a-46ef-87a8-8e7393766bb5";
-/** 页面走 file://，旧版把主机名固定成应用标识；与原版共用同一 website，lite 固定为 Desktop48.lite。 */
-export const REPORT_HOSTNAME = "Desktop48.lite";
+/** 页面走 file://，旧版把主机名固定成应用标识；与原版共用同一 website，Native 固定为 Desktop48.native。 */
+export const REPORT_HOSTNAME = "Desktop48.native";
 
 export interface UmamiPendingPayload {
   name?: string;
@@ -123,7 +123,7 @@ function analyticsMeta(): UmamiMeta {
   } catch {
     // 保持默认
   }
-  let title = "Desktop48 lite";
+  let title = "Desktop48 Native";
   try {
     title = appInfo().name || title;
   } catch {

@@ -16,13 +16,23 @@ use serde_json::{Value, json};
 use crate::identity;
 use crate::net::{self, NetGate, NetRequestOptions};
 
-const ORIGIN: &str = "https://pocketapi.48.cn";
+fn is_pocket_origin(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|parsed| {
+        parsed.scheme() == "https"
+            && parsed.host_str() == Some("pocketapi.48.cn")
+            && parsed.port().is_none()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+    })
+}
 const SMS_SEND_URL: &str = "https://pocketapi.48.cn/user/api/v2/sms/send_sms";
 const LOGIN_URL: &str = "https://pocketapi.48.cn/user/api/v2/login/app/app_login";
 const TOKEN_RELOAD_URL: &str = "https://pocketapi.48.cn/user/api/v1/user/info/reload";
 const USER_MONEY_URL: &str = "https://pocketapi.48.cn/user/api/v1/user/money";
 const CHECKIN_URL: &str = "https://pocketapi.48.cn/user/api/v1/checkin";
 const SWITCH_LINKED_ACCOUNT_URL: &str = "https://pocketapi.48.cn/user/api/v1/bigsmall/switch/user";
+/// 房间上下文生效装扮（头像框 + 气泡）：服务端按「房间专属 > 通用 > 默认」解析。
+const ROOM_DRESS_UP_USE_URL: &str = "https://pocketapi.48.cn/home/api/dress_up/v1/use";
 const PASSWORD_AES_KEY: &[u8; 16] = b"7yy4tjcw12aipo2c";
 const CAPTCHA_STATUS: i64 = 2001;
 const TOKEN_INVALID_STATUSES: [i64; 3] = [401003, 401004, 401005];
@@ -168,7 +178,7 @@ async fn post_with_headers(
     token: Option<&str>,
     extra: &[(&str, &str)],
 ) -> Result<Envelope, String> {
-    if !url.starts_with(ORIGIN) {
+    if !is_pocket_origin(url) {
         return Err("账号接口地址越界".to_string());
     }
     let mut header_map = HeaderMap::new();
@@ -231,6 +241,166 @@ async fn post_with_headers(
     }
     serde_json::from_str::<Envelope>(&response.body)
         .map_err(|err| format!("接口返回数据异常: {err}"))
+}
+
+/// 房间域 GET 请求（如气泡 DB 资源表）：带 App 身份头与 token，回写动态签名头并检测失效状态。
+pub(crate) async fn call_get_api(
+    client: &reqwest::Client,
+    gate: &NetGate,
+    device_id: &str,
+    token: &str,
+    url: &str,
+) -> Result<ApiEnvelope, String> {
+    if !is_pocket_origin(url) {
+        return Err("账号接口地址越界".to_string());
+    }
+    if token.trim().is_empty() {
+        return Err("尚未登录 Pocket 账号".to_string());
+    }
+    let mut header_map = HeaderMap::new();
+    for (name, value) in identity::identity_headers(device_id) {
+        insert_header(&mut header_map, name, value);
+    }
+    insert_header(&mut header_map, "token", token.to_string());
+    let mut headers = HashMap::new();
+    for (name, value) in header_map.iter() {
+        if name.as_str().eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        if let Ok(value) = value.to_str() {
+            headers.insert(name.as_str().to_string(), value.to_string());
+        }
+    }
+    let response = net::request(
+        client,
+        gate,
+        device_id,
+        &NetRequestOptions {
+            url: url.to_string(),
+            method: Some("GET".to_string()),
+            headers: Some(headers),
+            body: None,
+        },
+    )
+    .await?;
+    if let Some(raw) = response.headers.get("klbrsk") {
+        let _ = identity::update_post_key(raw);
+    }
+    if let Some(raw) = response.headers.get("klbrmk") {
+        let _ = identity::update_im_key(raw);
+    }
+    if !(200..300).contains(&response.status) {
+        let snippet: String = response
+            .body
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(300)
+            .collect();
+        return Err(if snippet.trim().is_empty() {
+            format!("接口异常（HTTP {}）", response.status)
+        } else {
+            format!("接口异常（HTTP {}）：{}", response.status, snippet.trim())
+        });
+    }
+    let envelope = serde_json::from_str::<Envelope>(&response.body)
+        .map_err(|err| format!("接口返回数据异常: {err}"))?;
+    let invalid_token = envelope.invalid_token() || envelope.status == Some(401);
+    Ok(ApiEnvelope {
+        status: envelope.status,
+        success: envelope.success,
+        message: envelope.message.unwrap_or_default(),
+        content: envelope.content,
+        invalid_token,
+    })
+}
+
+/// 房间上下文生效装扮（头像框地址 + 气泡 ID）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomEffectiveDressUp {
+    pub avatar_frame: String,
+    pub bubble_id: String,
+}
+
+/// 解析 `dress_up/use` 的 content（保留 19 位雪花 ID 精度，`'0'` / 空串归一为空串）。
+pub fn parse_room_effective_dress_up(content: &Value) -> RoomEffectiveDressUp {
+    let avatar_frame = content
+        .get("pictureFrame")
+        .and_then(|frame| frame.get("pfUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let raw_bubble = content
+        .get("roomBubble")
+        .and_then(|bubble| bubble.get("bubbleId"));
+    let bubble_text = match raw_bubble {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => String::new(),
+    };
+    RoomEffectiveDressUp {
+        avatar_frame,
+        bubble_id: if bubble_text.is_empty() || bubble_text == "0" {
+            String::new()
+        } else {
+            bubble_text
+        },
+    }
+}
+
+type DressUpCacheMap = HashMap<(String, i64), (std::time::Instant, RoomEffectiveDressUp)>;
+
+fn dress_up_cache() -> &'static std::sync::Mutex<DressUpCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<DressUpCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// 换号 / 退出登录时清空生效装扮短缓存。
+pub fn clear_dress_up_cache() {
+    if let Ok(mut guard) = dress_up_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// 查询当前账号在指定成员房间的生效头像框与气泡（60s 短缓存；失败返回 None 不阻断发言）。
+pub async fn fetch_room_effective_dress_up(
+    client: &reqwest::Client,
+    gate: &NetGate,
+    device_id: &str,
+    token: &str,
+    star_id: Option<i64>,
+) -> Option<RoomEffectiveDressUp> {
+    let id = star_id.filter(|id| *id > 0)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let key = (crate::sha256::hex(token.as_bytes()), id);
+    if let Ok(guard) = dress_up_cache().lock()
+        && let Some((at, value)) = guard.get(&key)
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return Some(value.clone());
+    }
+    let envelope = post(
+        client,
+        gate,
+        device_id,
+        ROOM_DRESS_UP_USE_URL,
+        &json!({ "sourceTypeList": [1, 2, 5], "starId": id }),
+        Some(token),
+    )
+    .await
+    .ok()?;
+    if envelope.success != Some(true) || envelope.invalid_token() || envelope.status == Some(401) {
+        return None;
+    }
+    let value = parse_room_effective_dress_up(&envelope.content.unwrap_or_else(|| json!({})));
+    if let Ok(mut guard) = dress_up_cache().lock() {
+        guard.insert(key, (std::time::Instant::now(), value.clone()));
+    }
+    Some(value)
 }
 
 fn envelope_token(envelope: &Envelope) -> String {
@@ -351,6 +521,68 @@ pub async fn call_api(
     call_api_detailed(client, gate, device_id, token, url, body, &[])
         .await
         .map_err(|(message, _)| message)
+}
+
+/// Raw Pocket business envelope for callers that need to cache/reason about
+/// business failures (room/info gate cache) without re-parsing JSON.
+#[derive(Debug, Clone)]
+pub(crate) struct ApiEnvelope {
+    pub status: Option<i64>,
+    pub success: Option<bool>,
+    pub message: String,
+    pub content: Option<Value>,
+    pub invalid_token: bool,
+}
+
+impl ApiEnvelope {
+    pub fn failed(&self) -> bool {
+        self.success == Some(false) || self.status.is_some_and(|status| status != 200)
+    }
+
+    pub fn message_or(&self, fallback: &str) -> String {
+        if self.message.trim().is_empty() {
+            fallback.to_string()
+        } else {
+            self.message.clone()
+        }
+    }
+}
+
+/// POST one Pocket API request with an explicit client and preserve the raw
+/// business envelope (used by gift one-shot requests and room/info caching).
+pub(crate) async fn post_api_envelope(
+    client: &reqwest::Client,
+    gate: &NetGate,
+    device_id: &str,
+    url: &str,
+    body: &Value,
+    token: Option<&str>,
+    extra: &[(&str, &str)],
+) -> Result<ApiEnvelope, String> {
+    let envelope = post_with_headers(client, gate, device_id, url, body, token, extra).await?;
+    let invalid_token = envelope.invalid_token() || envelope.status == Some(401);
+    Ok(ApiEnvelope {
+        status: envelope.status,
+        success: envelope.success,
+        message: envelope.message.unwrap_or_default(),
+        content: envelope.content,
+        invalid_token,
+    })
+}
+
+/// POST one Pocket API request and preserve its raw business envelope.
+pub(crate) async fn call_api_envelope(
+    client: &reqwest::Client,
+    gate: &NetGate,
+    device_id: &str,
+    token: &str,
+    url: &str,
+    body: &Value,
+) -> Result<ApiEnvelope, String> {
+    if token.trim().is_empty() {
+        return Err("尚未登录 Pocket 账号".to_string());
+    }
+    post_api_envelope(client, gate, device_id, url, body, Some(token), &[]).await
 }
 
 /// 业务失败且服务端未给 `message` 时的统一兜底文案。
@@ -643,6 +875,38 @@ pub async fn login_by_code(
     let token = envelope_token(&envelope);
     if !envelope.is_ok() || token.is_empty() {
         return Err(envelope.message_or("验证码错误或已过期"));
+    }
+    finalize_login(client, gate, device_id, token).await
+}
+
+/// 丝瓜账号 OAuth 登录：一次性 code 换口袋 token（与官方 App `loginType=SG` 同口径）。
+pub async fn login_by_sigua_code(
+    client: &reqwest::Client,
+    gate: &NetGate,
+    device_id: &str,
+    code: &str,
+) -> Result<PocketLoginOutcome, String> {
+    let code = code.trim();
+    if code.is_empty() {
+        return Err("丝瓜授权 code 为空，请重试".to_string());
+    }
+    let envelope = post(
+        client,
+        gate,
+        device_id,
+        LOGIN_URL,
+        &json!({
+            "loginType": "SG",
+            "loginSG": { "sgCode": code },
+            "intelligenceToken": "",
+            "deviceToken": "",
+        }),
+        None,
+    )
+    .await?;
+    let token = envelope_token(&envelope);
+    if !envelope.is_ok() || token.is_empty() {
+        return Err(envelope.message_or("丝瓜账号登录失败"));
     }
     finalize_login(client, gate, device_id, token).await
 }
@@ -1338,5 +1602,46 @@ mod tests {
         assert_eq!(full.pf_url, "https://p");
         assert_eq!(full.team_logo, "logo");
         assert_eq!(full.badge, vec!["7".to_string(), "SNH48".to_string()]);
+    }
+
+    #[test]
+    fn room_effective_dress_up_content_keeps_snowflake_precision() {
+        let parsed = parse_room_effective_dress_up(&json!({
+            "pictureFrame": { "pfUrl": " /frame.png " },
+            "roomBubble": { "bubbleId": 338785331586015244_i64 },
+        }));
+        assert_eq!(parsed.avatar_frame, "/frame.png");
+        assert_eq!(parsed.bubble_id, "338785331586015244");
+
+        let zero = parse_room_effective_dress_up(&json!({
+            "roomBubble": { "bubbleId": 0 },
+        }));
+        assert_eq!(zero.avatar_frame, "");
+        assert_eq!(zero.bubble_id, "");
+
+        let none = parse_room_effective_dress_up(&json!({}));
+        assert_eq!(none.avatar_frame, "");
+        assert_eq!(none.bubble_id, "");
+    }
+
+    #[test]
+    fn pocket_origin_check_rejects_prefix_spoofing() {
+        assert!(is_pocket_origin(CHECKIN_URL));
+        assert!(!is_pocket_origin(&format!(
+            "{}://pocketapi.48.cn.invalid/x",
+            "https"
+        )));
+        assert!(!is_pocket_origin(&format!(
+            "{}://pocketapi.48.cn@invalid/x",
+            "https"
+        )));
+        assert!(!is_pocket_origin(&format!(
+            "{}://pocketapi.48.cn/x",
+            "http"
+        )));
+        assert!(!is_pocket_origin(&format!(
+            "{}://pocketapi.48.cn:8443/x",
+            "https"
+        )));
     }
 }

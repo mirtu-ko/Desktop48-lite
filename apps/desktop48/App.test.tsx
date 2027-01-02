@@ -1,9 +1,9 @@
 // Headless proof: the POC shell navigates, the recycling list mounts, the
 // controlled native Input emits onChange, onSubmit and IME composition.
 import { expect, open, test } from "nsh/test";
-import { arrivalIdsAfter, buildRoomTabs, canDeleteRoomMessage, canReplyToRoomMessage, classifyRoomDateError, dateToNextTime, hasRoomMessageOnDay, isRoomDateQueryable, mergeRoomMessagePages, nextRoomPageCursor, resolveRoomArchiveStart, resolveRoomDateChannel, roomAlbumDownloadSummary, roomDateFullTime, roomLocalDateString, ROOM_ARCHIVE_START, compareRoomNickname, compareRoomSortKeys, dockUnreadText, isRoomPlaceholderText, isPocketFollowSource, isLocalFollowSource, showRoomLocalBadge, liveCardBadge, liveCardHint, liveShareTitle, mergeRealtimeMessages, readRoomDraft, roomClockTime, roomCompactClock, roomCopyTargets, roomCopyText, roomDraftKey, roomFollowSource, roomMemberDisplayName, ROOM_FONT_TIERS, roomMessageFontLabel, ROOM_LONG_TEXT_LIMIT, roomMessageFontSize, roomPreviewFromRawContent, roomPreviewOf, roomPreviewText, roomQuoteTone, roomReplyExcerpt, roomReplyTargetFromMessage, roomRoleLabel, roomSendDisabledReason, roomShortDateTime, roomTextPreview, roomTimeline, roomVideoBox, shouldAutoMarkSeen, shouldResortRoomUnread, shouldSkipRoomPoll, roomHistoryAnchoredOffset, shouldRearmRoomHistory, shouldTriggerRoomHistoryLoad, ROOM_HISTORY_LOAD_COOLDOWN_MS, isRoomClosed, pickClosureHints, resolveRoomClosure, smallRoomGateHint, smallRoomGateNotice, smallRoomRequiresAnswer, sortRoomEntries, unreadBadgeText, unreadChannelCountOf, unreadCountOf, unreadDividerBeforeId, unreadDividerIndex, unreadRoomOf, unreadTotal, writeRoomDraft, type RoomDraft } from "./src/features/rooms/rooms-view";
+import { arrivalIdsAfter, buildRoomTabs, canDeleteRoomMessage, canReplyToRoomMessage, classifyRoomDateError, dateToNextTime, hasRoomMessageOnDay, isRoomDateQueryable, mergeRoomMessagePages, nextRoomPageCursor, resolveRoomArchiveStart, resolveRoomDateChannel, roomAlbumDownloadSummary, roomAlertSummary, roomDateFullTime, roomLocalDateString, ROOM_ARCHIVE_START, compareRoomNickname, compareRoomSortKeys, dockUnreadText, isRoomPlaceholderText, isPocketFollowSource, isLocalFollowSource, showRoomLocalBadge, liveCardBadge, liveCardHint, liveShareTitle, webShareTitle, mergeRealtimeMessages, readRoomDraft, roomClockTime, roomCompactClock, roomCopyTargets, roomCopyText, roomDraftKey, roomFollowSource, roomMemberDisplayName, ROOM_FONT_TIERS, roomMessageFontLabel, ROOM_LONG_TEXT_LIMIT, roomMessageFontSize, roomPreviewFromRawContent, roomPreviewOf, roomPreviewText, roomQuoteTone, roomReplyExcerpt, roomReplyTargetFromMessage, roomRoleLabel, roomSendDisabledReason, roomShortDateTime, roomTextPreview, roomTimeline, roomVideoBox, shouldAutoMarkSeen, shouldResortRoomUnread, shouldSkipRoomPoll, roomHistoryAnchoredOffset, shouldRearmRoomHistory, shouldTriggerRoomHistoryLoad, ROOM_HISTORY_LOAD_COOLDOWN_MS, isRoomClosed, pickClosureHints, resolveRoomClosure, smallRoomGateHint, smallRoomGateNotice, smallRoomRequiresAnswer, sortRoomEntries, unreadBadgeText, unreadChannelCountOf, unreadCountOf, unreadDividerBeforeId, unreadDividerIndex, unreadRoomOf, unreadTotal, writeRoomDraft, type RoomDraft } from "./src/features/rooms/rooms-view";
 import { ALL_MEMBERS_FILTER, FOLLOWED_FILTER, filterMembers, formatBirthday, formatBirthdayCountdown, joinTimeKey, memberBlockActionLabel, memberDaysUntilBirthday, memberExperienceText, memberFilterOptions, memberFollowActionLabel, memberGroups, memberSourceLabel, memberTags, MEMBER_SORT_OPTIONS, sortMembers, MEMBER_TABS, MEMBER_TAB_LIBRARY, MEMBER_TAB_STATS, MEMBER_STATUS_ACTIVE, MEMBER_STATUS_HIATUS, MEMBER_STATUS_LEFT, memberMatchesTab, memberTabCounts, memberCountText, buildMemberSections, monthBirthdayEntries, birthdayTodayEntries, birthdayNextEntry, birthdayEntryCountdown, memberSearchSegments, filterStatsMembers, memberStatsOverview, memberDistribution, memberIsHonorary, memberWeiboLabel, memberWeiboUrl, type MemberRecord } from "./src/features/members/member-view";
-import { applyLiveFloatMessage, buildPlaybackFilterTree, describeLiveLoadFailure, filterLiveItems, fitLiveFloatBounds, fitLiveFloatSize, hasMoreLivePage, isNearLiveListBottom, mergeLiveFeed, formatIdleWait, formatLiveRelativeDate, formatLiveTimestamp, formatOnlineCount, formatRecordingBytes, formatRecordingElapsed, formatWatchDuration, isLiveFloatWindowId, isOngoingShow, liveBadgeLabel, liveDurationLabel, liveFilterOptions, liveTeamBadge, liveFloatBarHeight, liveFloatGeometry, liveFloatInitialState, liveFloatWindowId, liveFloatWindowIdFor, liveListFooter, liveRowFillerCount, liveRows, LIVE_FLOAT_MAX_WINDOWS, LIVE_IDLE_REFRESH_MS, LIVE_ONLINE_POLL_MS, nextLiveFloatTopmostPreference, normalizeLiveFloatTopmost, ongoingShows, openLiveFloatWindowCount, playbackFilterKey, playbackFilterOptions, playbackFilterRequest, previewPlaybacks, previewPlaybacksTitle, previewShows, previewShowsTitle, readLiveFloatAspect, recordingStateLabel, replayDatePrefix, replayFloatWindowId, resolveLiveFloatPosition, resolveLiveFloatTopmost, searchPlaybackFilterTree, shouldShowOngoingShowsInList, type LiveRecord } from "./src/features/live/live-view";
+import { applyLiveFloatMessage, buildPlaybackFilterTree, describeLiveLoadFailure, filterLiveItems, fitLiveFloatBounds, fitLiveFloatSize, hasMoreLivePage, isNearLiveListBottom, mergeLiveFeed, formatIdleWait, formatLiveRelativeDate, formatLiveTimestamp, formatOnlineCount, formatRecordingBytes, formatRecordingElapsed, formatWatchDuration, isLiveFloatWindowId, isOngoingShow, liveBadgeLabel, liveDurationLabel, liveFilterOptions, liveTeamBadge, liveFloatBarHeight, liveFloatGeometry, liveFloatInitialState, liveFloatWindowId, liveFloatWindowIdFor, liveListFooter, liveRowFillerCount, liveRows, LIVE_FLOAT_MAX_WINDOWS, LIVE_IDLE_REFRESH_MS, LIVE_ONLINE_POLL_MS, LIVE_STATUS_POLL_MS, nextLiveFloatTopmostPreference, normalizeLiveFloatTopmost, ongoingShows, openLiveFloatWindowCount, playbackFilterKey, playbackFilterOptions, playbackFilterRequest, previewPlaybacks, previewPlaybacksTitle, previewShows, previewShowsTitle, readLiveFloatAspect, recordingStateLabel, replayDatePrefix, replayFloatWindowId, resolveLiveFloatPosition, resolveLiveFloatTopmost, searchPlaybackFilterTree, shouldShowOngoingShowsInList, type LiveRecord } from "./src/features/live/live-view";
 import { buildLivePlayerHtml, buildVodPlayerHtml, normalizeCarouselIntervalMs, PLAYER_BASE_URL, PLAYER_LIVE_BASE_URL, playerBaseUrl, resolveLiveCarouselImages } from "./src/player/island";
 import { parsePlayerMessage } from "./src/player/protocol";
 import { SHOW_GROUP_TABS, formatShowCardTime, formatShowShortTime, isTodayShow, mergeShowPage, preferredReplayStream, shortTeamName, showCardAction, showCardPadding, showGridMetrics, showLockedHint, showPageNoMore, showPreviewClickAction, showStatusLabel, showTabbarOffsetTop, showTeamColor, showVerticalStep, sortHistoryShows, sortScheduleShows, type ShowDetail, type ShowRecord } from "./src/features/shows/show-view";
@@ -12,7 +12,11 @@ import { ALL_ELECTIONS, LATEST_ELECTION, electionAvatarUrl, electionHistoryChart
 import { dockReserve, gridColumnCount, memberGridColumnCount } from "./src/shared/lib/layout-view";
 import { EMPTY_ICON_STYLE, detailDrawerWidth } from "./src/shared/ui/chrome";
 import { applyRoomImagePinchZoom, applyRoomImageWheelZoom, buildRoomImagePreviewItems, clampRoomImageZoom, rotateRoomImage, roomImageDownloadStem, roomImagePreviewIndex, sanitizeRoomImageFileName, stepRoomImageIndex, stepRoomImageZoom } from "./src/features/rooms/room-image-preview";
-import { POCKET_DANMAKU_MAX_LENGTH, LIVE_BARRAGE_TTL_MS, activeLiveBubbles, appendLiveBubble, computeLiveDanmakuLayout, formatLiveMoney, isLiveSelfEcho, liveBubbleFromMessage, normalizeLiveChatMessage, splitDanmakuContent } from "./src/features/live/live-danmaku";
+import { POCKET_DANMAKU_MAX_LENGTH, LIVE_BARRAGE_TTL_MS, activeLiveBubbles, appendLiveBubble, computeLiveDanmakuLayout, formatLiveMoney, isLiveSelfEcho, liveBubbleFromMessage, normalizeLiveChatMessage, normalizePocketChatMessage, pocketSourceUrl as livePocketSourceUrl, splitDanmakuContent, extractCohostUsers } from "./src/features/live/live-danmaku";
+import { MAX_BIG_BADGES, MAX_GENERIC_BADGES, MAX_SPECIAL_BADGES, normalizeDanmakuColor, resolveDanmakuBadgePlan } from "./src/features/live/danmaku-decorations";
+import { buildDanmakuBubbleSkinStyle, createBubbleSkinStore, resolveBubbleSkinUrl, resolveGiftEffectUrl } from "./src/features/live/danmaku-bubble-skin";
+import { LIVE_DANMAKU_HARD_MAX_ITEMS, LIVE_DANMAKU_HISTORY_MAX_ITEMS, LIVE_DANMAKU_MAX_ITEMS, computeVodProgressAnchorIndex, createLiveDanmakuOverlay, createVodDanmakuOverlay, estimateDanmakuRowHeight, filterExpandedDanmakuEntries, resolveDanmakuAnchorIndex } from "./src/features/live/danmaku-stream";
+import { createEntryEffectQueue, createGiftEffectQueue } from "./src/features/live/gift-effect-queue";
 import { normalizePocketFollowIds, pocketFollowStatus, replayPocketFollowChanges } from "./src/features/account/pocket-follow";
 import { PLAYBACK_DANMAKU_DISPLAY_SECONDS, PLAYBACK_DANMAKU_MAX_VISIBLE, activePlaybackDanmaku, filterPlaybackDanmaku, formatPlaybackDanmakuDate, parsePlaybackBarrage, parsePlaybackBarrageTime } from "./src/features/live/playback-danmaku";
 import { BILIBILI_QN_LABELS, formatBilibiliOnline, formatBilibiliQnLabel, normalizeBilibiliQualities, normalizeRoomText, pickBilibiliRoom } from "./src/features/live/bilibili-room";
@@ -24,6 +28,13 @@ import { advanceMessageCursors, conversationTimeLabel, formatRelativeDate, isOut
 import { FANPAI_PREF_STORAGE_KEY, fanpaiAvailableAnswers, fanpaiClientError, fanpaiConfirmMessage, fanpaiDialogHeight, fanpaiInitialChoice, fanpaiMinimum, parseFanpaiPreference, serializeFanpaiPreference } from "./src/features/rooms/fanpai-view";
 import { buildUmamiBody, countBucket, durationBucket, REPORT_HOSTNAME, sanitizePagePath, UMAMI_WEBSITE_ID } from "./src/shared/lib/umami";
 import { resetRoomEnterTrackerForTest, shouldTrackRoomEnter } from "./src/features/rooms/room-enter-tracker";
+import { defaultRemoteConfig, isRemoteConfigExpired, parseRemoteConfig, REMOTE_CONFIG_MAX_STALE_MS, resolveMediaConfig } from "./src/features/albums/remote-config";
+import { acquireCircuit, CIRCUIT_BASE_COOLDOWN_MS, CIRCUIT_FAILURE_THRESHOLD, CIRCUIT_MAX_COOLDOWN_MS, CircuitOpenError, reportCircuitFailure, reportCircuitSuccess, resetCircuitBreaker } from "./src/shared/lib/net-circuit";
+import { parseCachedAlbums, parseCachedOfficialSiteVideos, parseCachedOfficialVideos } from "./src/features/albums/media-cache";
+import { formatPlayCount, formatVideoDate, mergeOfficialVideoTypes, normalizeOfficialVideoTypes, officialVideoGroupColor, officialVideoGroupLabel, officialVideoPage, officialVideoSubtitle, officialVideoTypeLabel, resolveOfficialVideoUrl } from "./src/features/albums/official-video";
+import { formatOfficialSiteVideoDate, officialSiteVideoCategoryKey, officialSiteVideoCategoryLabel, officialSiteVideoGroupColor, officialSiteVideoGroupLabel, officialSiteVideoPlatform, resolveOfficialSiteImage, sortOfficialSiteVideos } from "./src/features/albums/official-site-video";
+import { resolveRoomBackground, resolveRoomBackgroundValue, roomBackgroundPositionForSize } from "./src/features/rooms/room-background";
+import { buildRoomBubbleDecorations, buildRoomBubbleSkinStyle, createRoomBubbleSkinStore, getRoomBubbleSide, resolveRoomBubbleLayout } from "./src/features/rooms/room-bubble-skin";
 
 test("navigates the main product areas and settings groups", async () => {
   const app = await open("./App.tsx", { width: 1360, height: 860, platform: "macos" });
@@ -168,7 +179,8 @@ test("writes validated real settings through the typed backend", async () => {
   expect(app.shows("settings-nav-media")).toBe(true);
   expect(app.shows("settings-nav-app")).toBe(true);
   await app.press("settings-nav-content");
-  // 未登录时按原版隐藏消息字号，只保留屏蔽成员卡。
+  // 未登录时按原版隐藏房间消息设置卡，只保留屏蔽成员卡。
+  expect(app.shows("settings-room-message-card")).toBe(false);
   expect(app.shows("settings-messageFontSize-large")).toBe(false);
   expect(app.texts().join("")).toContain("尚未屏蔽任何成员，点击「屏蔽成员」前往成员页操作");
   expect(app.shows("settings-open-members")).toBe(true);
@@ -359,10 +371,10 @@ test("live idle recommendations, ongoing shows and footers follow original rules
   expect(shouldShowOngoingShowsInList(5, true)).toBe(false);
 
   const playbacks: LiveRecord[] = [
-    { liveId: "p2", title: "全站最新", anchorName: "乙", userId: "202", coverUrl: "", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: 0, ctimeMs: 300, duration: "", status: 4 },
-    { liveId: "p1", title: "关注回放", anchorName: "甲", userId: "201", coverUrl: "", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: 0, ctimeMs: 200, duration: "", status: 4 },
-    { liveId: "p3", title: "较旧全站", anchorName: "丙", userId: "203", coverUrl: "", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: 0, ctimeMs: 100, duration: "", status: 4 },
-    { liveId: "p1", title: "重复项", anchorName: "甲", userId: "201", coverUrl: "", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: 0, ctimeMs: 50, duration: "", status: 4 },
+    { liveId: "p2", title: "全站最新", anchorName: "乙", userId: "202", coverUrl: "", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: 0, ctimeMs: 300, duration: "", inMicrophoneConnection: false, inMicrophonePkConnection: false, status: 4 },
+    { liveId: "p1", title: "关注回放", anchorName: "甲", userId: "201", coverUrl: "", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: 0, ctimeMs: 200, duration: "", inMicrophoneConnection: false, inMicrophonePkConnection: false, status: 4 },
+    { liveId: "p3", title: "较旧全站", anchorName: "丙", userId: "203", coverUrl: "", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: 0, ctimeMs: 100, duration: "", inMicrophoneConnection: false, inMicrophonePkConnection: false, status: 4 },
+    { liveId: "p1", title: "重复项", anchorName: "甲", userId: "201", coverUrl: "", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: 0, ctimeMs: 50, duration: "", inMicrophoneConnection: false, inMicrophonePkConnection: false, status: 4 },
   ];
   const followedIds = new Set([201]);
   expect(previewPlaybacks(playbacks, followedIds, 2).map((item) => item.liveId)).toEqual(["p1", "p2"]);
@@ -445,9 +457,9 @@ test("live replay tab opens the standalone playback list instead of the public s
 
 test("live view-model filters real record shapes and formats counts", () => {
   const sample: LiveRecord[] = [
-    { liveId: "a", title: "视频直播", anchorName: "甲", userId: "101", coverUrl: "https://source.48.cn/a.jpg", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: 12345, ctimeMs: 1797513943361, duration: "1:02:05", status: 2 },
-    { liveId: "b", title: "电台", anchorName: "乙", userId: "102", coverUrl: "https://source.48.cn/b.jpg", avatarUrl: "", liveType: 2, liveMode: 0, onlineUserNum: 999, ctimeMs: 1797513862732, duration: "", status: 2 },
-    { liveId: "c", title: "录屏", anchorName: "丙", userId: "103", coverUrl: "https://source.48.cn/c.jpg", avatarUrl: "", liveType: 1, liveMode: 1, onlineUserNum: 20001, ctimeMs: 1797514463450, duration: "00:12:34", status: 2 },
+    { liveId: "a", title: "视频直播", anchorName: "甲", userId: "101", coverUrl: "https://source.48.cn/a.jpg", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: 12345, ctimeMs: 1797513943361, duration: "1:02:05", inMicrophoneConnection: false, inMicrophonePkConnection: false, status: 2 },
+    { liveId: "b", title: "电台", anchorName: "乙", userId: "102", coverUrl: "https://source.48.cn/b.jpg", avatarUrl: "", liveType: 2, liveMode: 0, onlineUserNum: 999, ctimeMs: 1797513862732, duration: "", inMicrophoneConnection: false, inMicrophonePkConnection: false, status: 2 },
+    { liveId: "c", title: "录屏", anchorName: "丙", userId: "103", coverUrl: "https://source.48.cn/c.jpg", avatarUrl: "", liveType: 1, liveMode: 1, onlineUserNum: 20001, ctimeMs: 1797514463450, duration: "00:12:34", inMicrophoneConnection: false, inMicrophonePkConnection: false, status: 2 },
   ];
   const followed = new Set([101, 103]);
   expect(filterLiveItems(sample, "all", followed).map((item) => item.liveId)).toEqual(["a", "c", "b"]);
@@ -463,7 +475,7 @@ test("live view-model filters real record shapes and formats counts", () => {
   expect(formatIdleWait(0)).toBe("0 秒");
   expect(formatIdleWait(65000)).toBe("1 分 5 秒");
   expect(formatIdleWait(3720000)).toBe("1 小时 2 分");
-  expect(liveBadgeLabel(sample[0])).toBe("直播");
+  expect(liveBadgeLabel(sample[0])).toBe("视频");
   expect(liveBadgeLabel(sample[1])).toBe("电台");
   expect(liveBadgeLabel(sample[2])).toBe("录屏");
   // 回放卡片沿用原版完整时间戳；直播页空态回放推荐使用相对日期。
@@ -636,8 +648,9 @@ test("opens the real albums page with search, centered detail, queue and native 
   expect(app.shows("albums-refresh")).toBe(true);
   expect(app.shows("albums-toggle-search")).toBe(true);
   expect(app.shows("albums-random")).toBe(true);
-  expect(app.shows("albums-year-all")).toBe(true);
-  expect(app.shows("albums-tag-all")).toBe(false);
+  expect(app.texts()).toContain("专辑");
+  expect(app.texts()).toContain("官方视频");
+  expect(app.texts()).toContain("官网精选");
   expect(app.shows("id:albums-search")).toBe(false);
   expect(app.shows("id:album-detail-panel")).toBe(false);
   await app.wait(1000);
@@ -651,6 +664,7 @@ test("opens the real albums page with search, centered detail, queue and native 
   const settled = app.shows("id:albums-list") || app.shows("id:album-page-error");
   expect(settled).toBe(true);
   if (app.shows("id:albums-list")) {
+    expect(app.shows("albums-filter-p-all")).toBe(true);
     const joined = app.texts().join("");
     expect(joined).toContain("共 ");
     expect(joined).toContain("张");
@@ -956,8 +970,8 @@ test("replicates original Desktop48 app shell: title bar and bottom dock order",
   expect(app.shows("titlebar-maximize")).toBe(true);
   expect(app.shows("titlebar-close")).toBe(true);
   expect(app.shows("downloads-entry")).toBe(true);
-  expect(app.texts().join("")).toContain("Desktop48 lite");
-  // 原版标题栏没有预览名称胶囊；应用名旁只保留 48 图标与 Desktop48 lite。
+  expect(app.texts().join("")).toContain("Desktop48 Native");
+  // 原版标题栏没有预览名称胶囊；应用名旁只保留 48 图标与 Desktop48 Native。
   expect(app.texts().join("")).not.toContain("NSH Preview");
   for (const id of ["live", "room", "shows", "albums", "members", "elections", "settings"]) {
     expect(app.shows(`nav-${id}`)).toBe(true);
@@ -999,10 +1013,24 @@ test("macOS closing the main window hides it and Dock reopen shows it again", as
   expect(app.shows("settings-login")).toBe(true);
 });
 
-test("Windows closing the main window quits the app", async () => {
+test("Windows closing the main window hides it to the system tray and explicit quit exits", async () => {
   const app = await open("./App.tsx", { width: 1360, height: 860, platform: "windows" });
+  await app.press("nav-settings");
+  expect(app.shows("settings-login")).toBe(true);
+
   await app.press("titlebar-close");
-  await app.waitUntil(() => app.window("main").state() === null);
+  await app.waitUntil(() => app.window("main").state()?.visible === false);
+  expect(app.quit()).toBe(false);
+
+  await app.reopen();
+  await app.waitUntil(() => app.window("main").state()?.visible === true);
+  expect(app.shows("settings-login")).toBe(true);
+
+  await app.window("main").pressClose();
+  await app.waitUntil(() => app.window("main").state()?.visible === false);
+  expect(app.quit()).toBe(false);
+
+  await app.quitRequest();
   expect(app.quit()).toBe(true);
 });
 
@@ -1145,16 +1173,16 @@ test("live float windows reuse per-live ids, match stream geometry and surface p
   // 电台 7:10 优先，公演/录屏 16:9，其余（个人直播/回放）9:16 兜底；尺寸含动态标题栏。
   const radio = liveFloatGeometry(2, 0);
   expect(radio.aspectRatio).toBe(7 / 10);
-  expect(radio.defaultSize).toEqual({ width: 368, height: 557 });
+  expect(radio.defaultSize).toEqual({ width: 369, height: 556 });
   expect(radio.minSize).toEqual({ width: 240, height: 160 });
   expect(liveFloatGeometry(2, 1, "open").aspectRatio).toBe(7 / 10);
   const screen = liveFloatGeometry(1, 1);
   expect(screen.aspectRatio).toBe(16 / 9);
-  expect(screen.defaultSize).toEqual({ width: 734, height: 447 });
+  expect(screen.defaultSize).toEqual({ width: 734, height: 445 });
   expect(screen.minSize).toEqual({ width: 240, height: 160 });
   const show = liveFloatGeometry(1, 0, "open");
   expect(show.aspectRatio).toBe(16 / 9);
-  expect(show.defaultSize).toEqual({ width: 734, height: 447 });
+  expect(show.defaultSize).toEqual({ width: 734, height: 445 });
   const portrait = liveFloatGeometry(1, 0);
   expect(portrait.aspectRatio).toBe(9 / 16);
   expect(portrait.defaultSize).toEqual({ width: 370, height: 688 });
@@ -1308,10 +1336,10 @@ test("live and vod players share in-player state layers, retries, keyboard and v
   expect(vod).toContain('"快退 5s"');
   expect(vod).toContain('"快进 5s"');
   expect(vod).toContain('class="controls player-capsule"');
-  expect(vod).toContain('--fp-step:calc((100vw - 320px)/580)');
-  expect(vod).toContain('--fp-btn:clamp(28px,calc(28px + 12 * var(--fp-step)),44.8px)');
-  expect(vod).toContain('--fp-icon:clamp(14px,calc(14px + 6 * var(--fp-step)),22.4px)');
-  expect(vod).toContain('--fp-font:clamp(11px,calc(11px + 2.5 * var(--fp-step)),14.5px)');
+  expect(vod).toContain('--fp-step:calc((100vw - 320px)/880)');
+  expect(vod).toContain('--fp-btn:clamp(28px,calc(28px + 12 * var(--fp-step)),43.6px)');
+  expect(vod).toContain('--fp-icon:clamp(14px,calc(14px + 6 * var(--fp-step)),21.8px)');
+  expect(vod).toContain('--fp-font:clamp(11px,calc(11px + 2.5 * var(--fp-step)),14.25px)');
   expect(vod).toContain('top:var(--fp-inset);right:calc(var(--fp-inset) + 38px)');
   expect(vod).toContain('background:rgba(18,16,28,0.82)');
   expect(vod).toContain('id="ctrlPlayIcon"');
@@ -1430,26 +1458,28 @@ test("live float window manager: six window cap, cascade placement, aspect fit a
   expect(openLiveFloatWindowCount(ids)).toBe(6);
   expect(openLiveFloatWindowCount(ids, liveFloatWindowId("1"))).toBe(5);
   expect(openLiveFloatWindowCount(["main", replayFloatWindowId("9")])).toBe(1);
-  // 标题栏随宽度从 30→36 收敛。
+  // 标题栏随宽度从 30→34 收敛（宽度终点延后至 1200）。
   expect(liveFloatBarHeight(320)).toBe(30);
-  expect(liveFloatBarHeight(900)).toBe(36);
-  expect(liveFloatBarHeight(610)).toBe(33);
+  expect(liveFloatBarHeight(760)).toBe(32);
+  expect(liveFloatBarHeight(980)).toBe(33);
+  expect(liveFloatBarHeight(1200)).toBe(34);
+  expect(liveFloatBarHeight(1400)).toBe(34);
   // 工作区右上角锚点，后续窗口按 28px 左下错开并回绕。
   const area = { x: 0, y: 0, width: 1440, height: 900 };
   expect(resolveLiveFloatPosition(area, { width: 360, height: 640 }, 0)).toEqual({ x: 1056, y: 24 });
   expect(resolveLiveFloatPosition(area, { width: 360, height: 640 }, 1)).toEqual({ x: 1028, y: 52 });
   expect(resolveLiveFloatPosition(area, { width: 360, height: 640 }, 8)).toEqual({ x: 1056, y: 24 });
   // 真实视频比例：按工作区整体重算，视频区严格贴合比例，标题栏高度参与固定点收敛。
-  expect(fitLiveFloatSize(16 / 9, { width: 370, height: 688 }, area)).toEqual({ width: 734, height: 447 });
-  expect(fitLiveFloatSize(9 / 16, { width: 734, height: 447 }, area)).toEqual({ width: 370, height: 688 });
-  expect(fitLiveFloatSize(16 / 9, { width: 640, height: 360 }, { x: 0, y: 0, width: 600, height: 400 }, 36)).toEqual({ width: 552, height: 343 });
+  expect(fitLiveFloatSize(16 / 9, { width: 370, height: 688 }, area)).toEqual({ width: 734, height: 445 });
+  expect(fitLiveFloatSize(9 / 16, { width: 734, height: 445 }, area)).toEqual({ width: 370, height: 688 });
+  expect(fitLiveFloatSize(16 / 9, { width: 640, height: 360 }, { x: 0, y: 0, width: 600, height: 400 }, 36)).toEqual({ width: 552, height: 342 });
   expect(fitLiveFloatSize(0, { width: 640, height: 360 }, area)).toBe(null);
   // 竖屏切横屏时保持右上角不动并夹进工作区，变宽向左扩而不是伸出右边屏幕。
   expect(fitLiveFloatBounds(
     area,
     { origin: { x: 1046, y: 24 }, size: { width: 370, height: 688 } },
-    { width: 734, height: 447 },
-  )).toEqual({ origin: { x: 682, y: 24 }, size: { width: 734, height: 447 } });
+    { width: 734, height: 445 },
+  )).toEqual({ origin: { x: 682, y: 24 }, size: { width: 734, height: 445 } });
   // 只接受合法 meta，不把其它消息误判为比例上报。
   expect(Math.abs((readLiveFloatAspect(JSON.stringify({ kind: "meta", aspect: 16 / 9 })) ?? 0) - 16 / 9) < 0.00001).toBe(true);
   expect(readLiveFloatAspect(JSON.stringify({ kind: "playing", aspect: 16 / 9 }))).toBe(null);
@@ -1614,7 +1644,7 @@ test("room view helpers mirror old previews, quote tones, copy targets and live 
   expect(roomCopyTargets({ kind: "image", text: "[图片消息]", imageUrl: "https://img" }).map((item) => item.key)).toEqual(["image"]);
   expect(roomCopyTargets({ kind: "gift", text: "[礼物] 荧光棒 x2" })).toEqual([]);
   expect(liveShareTitle("[直播分享] 今晚直播")).toBe("今晚直播");
-  expect(liveCardBadge({ liveType: 1, liveMode: 0 }, true)).toEqual({ text: "直播", type: "live" });
+  expect(liveCardBadge({ liveType: 1, liveMode: 0 }, true)).toEqual({ text: "视频", type: "live" });
   expect(liveCardBadge({ liveType: 1, liveMode: 1 }, true)).toEqual({ text: "录屏", type: "screen" });
   expect(liveCardBadge({ liveType: 2 }, true)).toEqual({ text: "电台", type: "radio" });
   expect(liveCardBadge({ liveType: 1 }, false)).toEqual({ text: "回放", type: "playback" });
@@ -1783,7 +1813,7 @@ test("live paging helpers normalize cursors, merge pages and detect list bottom"
   expect(hasMoreLivePage("  ")).toBe(false);
   expect(hasMoreLivePage("1340834416630239232")).toBe(true);
   const page = (ids: string[], next: string, count: number): import("./src/features/live/live-view").LiveFeed => ({
-    items: ids.map((liveId) => ({ liveId, title: liveId, anchorName: "甲", userId: "1", coverUrl: "", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: count, ctimeMs: 1, duration: "", status: 4 })),
+    items: ids.map((liveId) => ({ liveId, title: liveId, anchorName: "甲", userId: "1", coverUrl: "", avatarUrl: "", liveType: 1, liveMode: 0, onlineUserNum: count, ctimeMs: 1, duration: "", status: 4, inMicrophoneConnection: false, inMicrophonePkConnection: false })),
     videoLiveCount: count,
     screenLiveCount: 0,
     radioCount: 0,
@@ -2716,9 +2746,9 @@ test("followed member rail builds ordered entries and collapses inactive members
 });
 
 
-test("umami analytics helper keeps lite hostname, payload shape and low-cardinality buckets", () => {
+test("umami analytics helper keeps native hostname, payload shape and low-cardinality buckets", () => {
   expect(UMAMI_WEBSITE_ID).toBe("fb9582f4-983a-46ef-87a8-8e7393766bb5");
-  expect(REPORT_HOSTNAME).toBe("Desktop48.lite");
+  expect(REPORT_HOSTNAME).toBe("Desktop48.native");
   expect(sanitizePagePath("/lives/playbacks?member=123&kind=video&star=abc")).toBe("/lives/playbacks?kind=video");
   expect(sanitizePagePath("/lives?foo=bar")).toBe("/lives");
   expect(sanitizePagePath("/lives")).toBe("/lives");
@@ -2740,7 +2770,7 @@ test("umami analytics helper keeps lite hostname, payload shape and low-cardinal
   expect(durationBucket(300)).toBe("5-15m");
   expect(durationBucket(900)).toBe("15m+");
 
-  const meta = { language: "zh-CN", title: "Desktop48 lite", screen: "1280x800" };
+  const meta = { language: "zh-CN", title: "Desktop48 Native", screen: "1280x800" };
   expect(buildUmamiBody({
     url: "/#/float",
     referrer: "",
@@ -2752,8 +2782,8 @@ test("umami analytics helper keeps lite hostname, payload shape and low-cardinal
       website: UMAMI_WEBSITE_ID,
       screen: "1280x800",
       language: "zh-CN",
-      title: "Desktop48 lite",
-      hostname: "Desktop48.lite",
+      title: "Desktop48 Native",
+      hostname: "Desktop48.native",
       url: "/#/float",
       referrer: "",
       name: "live:play",
@@ -2777,4 +2807,603 @@ test("room enter analytics reports each room once per local day", () => {
   expect(shouldTrackRoomEnter(12, "", day1)).toBe(false);
   expect(shouldTrackRoomEnter(10, "成员甲", day2)).toBe(true);
   expect(shouldTrackRoomEnter(10, "成员甲", day2)).toBe(false);
+});
+
+
+test("web share messages expose http(s) links and copy targets", () => {
+  expect(webShareTitle("[分享] 新歌预告")).toBe("新歌预告");
+  expect(webShareTitle("[分享] ")).toBe("");
+  const targets = roomCopyTargets({
+    kind: "share",
+    text: "[分享] 新歌预告",
+    shareUrl: "https://h5.48.cn/page?id=1",
+  });
+  expect(targets).toEqual([{ key: "share", label: "复制网页链接", text: "https://h5.48.cn/page?id=1" }]);
+  expect(roomCopyTargets({ kind: "share", text: "[分享] 无链接" })).toEqual([]);
+});
+
+test("live announcement and cohost messages normalize from chat packets", () => {
+  const base = {
+    kind: "custom",
+    uuid: "u1",
+    msgType: 100,
+    attach: "",
+    custom: JSON.stringify({
+      messageType: "LIVE_ANNOUNCE",
+      text: "今晚八点开播",
+    }),
+    text: "",
+    fromNick: "主播",
+    fromAvatar: "",
+    from: "1",
+    time: 1700000000000,
+  };
+  const announcement = normalizeLiveChatMessage(base as never, "123");
+  expect(announcement?.announcement?.text).toBe("今晚八点开播");
+  expect(announcement?.announcement?.time).toBe(1700000000000);
+  const cleared = normalizeLiveChatMessage({
+    ...base,
+    uuid: "u2",
+    custom: JSON.stringify({ messageType: "LIVE_ANNOUNCE", text: "  " }),
+    time: 1700000001000,
+  } as never, "123");
+  expect(cleared?.announcement?.text).toBe("");
+
+  const cohost = normalizeLiveChatMessage({
+    ...base,
+    uuid: "u3",
+    custom: JSON.stringify({
+      messageType: "MICROPHONE_CONNECTION_SCORE",
+      multiMicUserInfoList: [
+        { userId: 11, nickname: "甲", score: 10 },
+        { userId: 12, nickname: "乙", score: 30 },
+      ],
+    }),
+  } as never, "123");
+  expect(cohost?.kind).toBe("cohost");
+  expect(cohost?.cohostUsers?.map((user) => user.userName)).toEqual(["乙", "甲"]);
+  expect(extractCohostUsers({ multiMicUserInfoList: [{ userId: 1, nickname: "丙", score: "9" }] })[0]?.score).toBe(9);
+});
+
+test("room alert summaries and closed room tabs match upstream room rules", () => {
+  expect(LIVE_STATUS_POLL_MS).toBe(180000);
+  expect(roomAlertSummary(undefined)).toBe("");
+  expect(roomAlertSummary({ room: false, small: false, live: false })).toBe("");
+  expect(roomAlertSummary({ room: true, live: false })).toBe("已开启大房间消息通知");
+  expect(roomAlertSummary({ room: true, small: true, live: true })).toBe("已开启大房间消息、小房间消息、开播通知");
+
+  const tabs = buildRoomTabs({
+    roomName: "大房间",
+    roomIcon: "",
+    bigUnread: 2,
+    roomClosed: true,
+    small: { name: "加密小房间", icon: "", unread: 0, locked: false, closed: true },
+  });
+  expect(tabs[0]?.closed).toBe(true);
+  expect(tabs[1]?.closed).toBe(true);
+});
+
+test("pocket chat normalization extracts decorations, entry banners, fullscreen gift effects and snowflake IDs", () => {
+  expect(livePocketSourceUrl("/mediasource/badge/a.png")).toBe("https://source.48.cn/mediasource/badge/a.png");
+  expect(livePocketSourceUrl("https://source.48.cn//mediasource/a.zip")).toBe("https://source.48.cn/mediasource/a.zip");
+  expect(resolveBubbleSkinUrl("mediasource/skin.zip")).toBe("https://source.48.cn/mediasource/skin.zip");
+  expect(resolveGiftEffectUrl("/gift/effect.zip")).toBe("https://source.48.cn/gift/effect.zip");
+
+  // 19 位雪花 ID 在 JSON 字符串中不被精度截断，普通弹幕带 liveIntoPrompt* 也不误判为进场横幅
+  const rawBarrage = {
+    kind: "custom",
+    uuid: "m-barrage",
+    msgType: 100,
+    attach: "",
+    custom: "",
+    text: "",
+    fromNick: "",
+    fromAvatar: "",
+    from: "",
+    time: 1700000002000,
+    rawJson: `{"uuid":"m-barrage","type":"custom","custom":"{\\"messageType\\":\\"BARRAGE_NORMAL\\",\\"sourceId\\":\\"999\\",\\"liveId\\":\\"888\\",\\"text\\":\\"晚上好\\",\\"liveBubbleId\\":1987654321098765432,\\"liveBubbleAndroidUrl\\":\\"/skin/android.zip\\",\\"liveBubbleIosUrl\\":\\"/skin/ios.zip\\",\\"liveIntoPromptDescribe\\":\\"不应触发进场\\",\\"inTop\\":true,\\"liveRank\\":1,\\"specialBadge\\":[\\"/sp.png\\"],\\"monthCardBadge\\":{\\"setText\\":\\"小偶像\\",\\"level\\":18,\\"img\\":\\"/fan.png\\",\\"levelColor\\":\\"7A6AE4\\",\\"textColor\\":\\"ffffff\\"},\\"user\\":{\\"userId\\":42,\\"nickName\\":\\"聚聚\\",\\"level\\":25,\\"userAvatar\\":\\"/av.jpg\\",\\"pfUrl\\":\\"/frame.png\\",\\"vip\\":true,\\"badge\\":[\\"/b1.png\\"],\\"seineBadge\\":[\\"/b1.png\\",\\"/b2.png\\"]}}"}`,
+  };
+  const barrage = normalizeLiveChatMessage(rawBarrage as never, "999");
+  expect(barrage?.kind).toBe("barrage");
+  expect(barrage?.entry).toBeUndefined();
+  expect(barrage?.decorations?.bubble?.id).toBe("1987654321098765432");
+  expect(barrage?.decorations?.liveRank).toBe(1);
+  expect(barrage?.decorations?.fanBadge?.level).toBe(18);
+  expect(barrage?.decorations?.avatarFrame).toBe("/frame.png");
+
+  // VIP 进场横幅（缺文案兜底「进入了房间」）
+  const vipEnter = normalizePocketChatMessage({
+    uuid: "m-enter",
+    type: "custom",
+    custom: JSON.stringify({
+      messageType: "EVENT_VIP_ENTER",
+      liveIntoPromptId: "1888888888888888888",
+      liveIntoPromptIosUrl: "/entry/vip.zip",
+      liveIntoPromptNameTextColor: "#FFE3AC",
+      liveIntoPromptDescribeTextColor: "ffffff",
+      user: { userId: 7, nickName: "榜一大哥", level: 30, userAvatar: "/u7.png" },
+    }),
+  });
+  expect(vipEnter?.kind).toBe("system");
+  expect(vipEnter?.text).toBe("进入了房间");
+  expect(vipEnter?.entry).toEqual({
+    id: "1888888888888888888",
+    iosUrl: "/entry/vip.zip",
+    nameColor: "#FFE3AC",
+    describeColor: "ffffff",
+  });
+
+  // 全屏礼物特效 PRESENT_FULLSCREEN_TWO
+  const gift = normalizePocketChatMessage({
+    uuid: "m-gift",
+    type: "custom",
+    custom: JSON.stringify({
+      messageType: "PRESENT_FULLSCREEN_TWO",
+      user: { userId: 8, nickName: "送礼人", level: 12 },
+      giftInfo: {
+        giftName: "心锁",
+        giftNum: 1,
+        picPath: "/gift/icon.png",
+        zipPath: "/gift/heartlock.zip",
+        zipMd5: "abc123",
+        playTime: 7,
+        acceptUser: { starName: "小偶像" },
+      },
+    }),
+  });
+  expect(gift?.kind).toBe("gift");
+  expect(gift?.giftEffect).toEqual({
+    giftName: "心锁",
+    num: 1,
+    icon: "/gift/icon.png",
+    zipPath: "/gift/heartlock.zip",
+    zipMd5: "abc123",
+    playTime: 7,
+    acceptName: "小偶像",
+  });
+
+  // BARRAGE_NOTIFY 富文本剥离 HTML 并清空重复昵称
+  const notify = normalizePocketChatMessage({
+    uuid: "m-notify",
+    type: "custom",
+    custom: JSON.stringify({
+      messageType: "BARRAGE_NOTIFY_2023",
+      text: "<div><span>恭喜</span>&nbsp;<b>聚聚</b>&amp;主播</div>",
+      user: { userId: 9, nickName: "聚聚" },
+    }),
+  });
+  expect(notify?.kind).toBe("system");
+  expect(notify?.nick).toBe("");
+  expect(notify?.text).toBe("恭喜 聚聚&主播");
+});
+
+test("danmaku badge plan deduplicates dual-client badges and bubble skin style handles 9-patch slices", async () => {
+  expect(MAX_SPECIAL_BADGES).toBe(1);
+  expect(MAX_GENERIC_BADGES).toBe(2);
+  expect(MAX_BIG_BADGES).toBe(2);
+  expect(normalizeDanmakuColor("7A6AE4", "#000000")).toBe("#7A6AE4");
+  expect(normalizeDanmakuColor("#fff", "#000000")).toBe("#fff");
+  expect(normalizeDanmakuColor("javascript:alert(1)", "#123456")).toBe("#123456");
+
+  // 同时存在 monthCardBadge 与 nameplateList(cat2) 时优先 monthCardBadge，通用徽章收窄到 1 枚；普通弹幕 showSpecial=false 屏蔽专属徽章
+  const decorations = {
+    badges: ["/g1.png", "/g2.png"],
+    seineBadges: ["/g1.png", "/g3.png"],
+    specialBadges: ["/sp1.png"],
+    fanBadge: { text: "偶像", level: 20, img: "/fan.png", levelColor: "7A6AE4", textColor: "ffffff" },
+    nameplates: [
+      { starId: "1", text: "偶像", level: 20, img: "/cat2.png", categoryId: 2 },
+      { starId: "1", text: "专属", level: 0, img: "/cat1.png", categoryId: 1 },
+    ],
+    inTop: true,
+    liveRank: 2,
+  };
+  const plainBarragePlan = resolveDanmakuBadgePlan(decorations, { showSpecial: false });
+  expect(plainBarragePlan?.rankLabel).toBe("榜2");
+  expect(plainBarragePlan?.fanBadge?.text).toBe("偶像");
+  expect(plainBarragePlan?.nameplate).toBeUndefined();
+  expect(plainBarragePlan?.imageBadges).toEqual([{ url: "/g1.png", kind: "generic" }]);
+
+  const giftPlan = resolveDanmakuBadgePlan(decorations, { showSpecial: true });
+  expect(giftPlan?.imageBadges).toEqual([
+    { url: "/sp1.png", kind: "special" },
+    { url: "/g1.png", kind: "generic" },
+  ]);
+
+  // 缺失 monthCardBadge 与 specialBadge 时回落到 nameplateList(cat2 + cat1)
+  const fallbackPlan = resolveDanmakuBadgePlan({
+    badges: ["/g1.png", "/g2.png"],
+    seineBadges: [],
+    specialBadges: [],
+    nameplates: [
+      { starId: "1", text: "名牌等级", level: 9, img: "/cat2.png", categoryId: 2 },
+      { starId: "1", text: "图片名牌", level: 0, img: "/cat1.png", categoryId: 1 },
+    ],
+  });
+  expect(fallbackPlan?.nameplate?.categoryId).toBe(2);
+  expect(fallbackPlan?.imageBadges).toEqual([
+    { url: "/cat1.png", kind: "special" },
+    { url: "/g1.png", kind: "generic" },
+  ]);
+
+  // 9-patch 气泡皮肤样式（含切片超图片尺寸时的中心防塌陷收敛）
+  expect(buildDanmakuBubbleSkinStyle({ isDefault: true, scale: 2 } as never)).toBeUndefined();
+  const slicedStyle = buildDanmakuBubbleSkinStyle({
+    isDefault: false,
+    image: "data:image/png;base64,AAAA",
+    imageSize: { width: 100, height: 40 },
+    minSize: { width: 40, height: 24 },
+    insets: { top: 6, right: 16, bottom: 6, left: 18 },
+    slice: { top: 24, right: 30, bottom: 24, left: 30 },
+    scale: 2,
+    textColor: "FFE3AC",
+    nickColor: "#ffffff",
+  }, { insetScale: 0.85, horizontalPaddingScale: 0.7, minHorizontalPadding: 8, minVerticalPadding: 4 });
+  expect(slicedStyle?.["--dm-skin-text"]).toBe("#FFE3AC");
+  expect(slicedStyle?.borderImageSlice).toBe("19 30 19 30 fill");
+  expect(slicedStyle?.borderImageRepeat).toBe("stretch");
+
+  // 皮肤缓存：Android 包失败后自动回退 iOS 包
+  const requested: string[] = [];
+  const store = createBubbleSkinStore(async (url) => {
+    requested.push(url);
+    if (url.endsWith("android.zip")) return null;
+    return {
+      isDefault: false,
+      image: "data:image/png;base64,BBBB",
+      scale: 2,
+    } as never;
+  });
+  store.ensure("/skin/android.zip", "/skin/ios.zip");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(requested).toEqual([
+    "https://source.48.cn/skin/android.zip",
+    "https://source.48.cn/skin/ios.zip",
+  ]);
+  expect(store.resolveForItem({
+    decorations: {
+      badges: [],
+      seineBadges: [],
+      specialBadges: [],
+      nameplates: [],
+      bubble: { id: "1", androidUrl: "/skin/android.zip", iosUrl: "/skin/ios.zip" },
+    },
+  })?.skin.image).toBe("data:image/png;base64,BBBB");
+});
+
+test("persistent danmaku stream, expanded window helpers and PAG effect queues preserve bounds and ordering", async () => {
+  expect(LIVE_DANMAKU_MAX_ITEMS).toBe(200);
+  expect(LIVE_DANMAKU_HARD_MAX_ITEMS).toBe(500);
+  expect(LIVE_DANMAKU_HISTORY_MAX_ITEMS).toBe(3000);
+
+  let canTrim = false;
+  const entries = Array.from({ length: 260 }, (_, idx) => ({
+    seconds: idx + 1,
+    username: `u${idx}`,
+    content: `msg-${idx}`,
+  }));
+  const vod = createVodDanmakuOverlay({ getEntries: () => entries, canTrim: () => canTrim });
+  expect(vod.advanceTo(250)).toHaveLength(250);
+  canTrim = true;
+  expect(vod.trim()).toHaveLength(200);
+  expect(vod.seekTo(10).map((item) => item.seconds)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+  expect(resolveDanmakuAnchorIndex(entries, 5.5)).toBe(4);
+  expect(computeVodProgressAnchorIndex(entries, 5.5, "")).toBe(4);
+  expect(computeVodProgressAnchorIndex(entries, 5.5, "msg")).toBe(-1);
+  expect(estimateDanmakuRowHeight({ username: "甲", content: "短句" })).toBe(28);
+  expect(filterExpandedDanmakuEntries(entries, "MSG-259")).toHaveLength(1);
+
+  let liveTrim = false;
+  const live = createLiveDanmakuOverlay({ canTrim: () => liveTrim });
+  for (let i = 0; i < 240; i++) {
+    live.push(`text-${i}`, `user-${i}`, 0);
+  }
+  live.tick(0);
+  expect(live.getItems()).toHaveLength(240);
+  expect(live.getHistory()).toHaveLength(240);
+  liveTrim = true;
+  expect(live.trim()).toHaveLength(200);
+  expect(live.getHistory()).toHaveLength(240);
+
+  // 礼物特效队列：串行 FIFO、超 maxQueue 淘汰最旧、失败自动跳过
+  const played: string[] = [];
+  const stopped: string[] = [];
+  const queue = createGiftEffectQueue({
+    maxQueue: 2,
+    requestAsset: async (eff) => {
+      if (eff.giftName === "bad") throw new Error("download failed");
+      return { pagUrl: `http://127.0.0.1:9/pag/${eff.giftName}.pag`, playTime: 0.01, giftName: eff.giftName };
+    },
+    startPlayback: async (eff) => {
+      played.push(eff.giftName);
+      return { stop: () => stopped.push(eff.giftName) };
+    },
+  });
+  queue.enqueue({ giftName: "bad", num: 1, icon: "", zipPath: "/bad.zip", playTime: 1, acceptName: "" });
+  queue.enqueue({ giftName: "g1", num: 1, icon: "", zipPath: "/1.zip", playTime: 1, acceptName: "" });
+  queue.enqueue({ giftName: "g2", num: 1, icon: "", zipPath: "/2.zip", playTime: 1, acceptName: "" });
+  queue.enqueue({ giftName: "g3", num: 1, icon: "", zipPath: "/3.zip", playTime: 1, acceptName: "" });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  expect(played[0]).toBe("g2");
+  queue.clear();
+  queue.dispose();
+  expect(stopped).toContain("g2");
+
+  // 进场特效队列：无特效 URL 不入队，clear 立即停止
+  const entryPlayed: string[] = [];
+  const entryQueue = createEntryEffectQueue({
+    defaultDurationMs: 20,
+    exitTransitionMs: 5,
+    requestPagUrl: async () => "http://127.0.0.1:9/pag/entry.pag",
+    startPlayback: async (ev) => {
+      entryPlayed.push(ev.nick);
+      return { durationMs: 20, stop: () => {} };
+    },
+  });
+  entryQueue.enqueue({ nick: "无特效", text: "进入了房间", entry: {} });
+  entryQueue.enqueue({ nick: "VIP", text: "进入了房间", entry: { iosUrl: "/vip.zip" } });
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  expect(entryPlayed).toEqual(["VIP"]);
+  entryQueue.dispose();
+
+  // 协议与播放器孤岛：支持 danmaku-prefill、常驻直播弹幕流与 libpag 特效层
+  expect(parsePlayerMessage(JSON.stringify({ kind: "danmaku-prefill", text: "  +1  " }))).toEqual({
+    ok: true,
+    message: { kind: "danmaku-prefill", text: "+1" },
+  });
+  expect(parsePlayerMessage(JSON.stringify({ kind: "danmaku-prefill", text: "   " }))).toEqual({
+    ok: false,
+    error: "invalid",
+  });
+  const liveHtml = buildLivePlayerHtml("http://127.0.0.1/live.flv", "测试直播", "", 1, [], 5000, false, {
+    chatroom: true,
+    danmakuShowBadges: true,
+    danmakuShowSkins: true,
+  });
+  expect(liveHtml).toContain('id="liveDanmaku"');
+  expect(liveHtml).toContain('id="entryEffect"');
+  expect(liveHtml).toContain('id="giftEffect"');
+  expect(liveHtml).toContain("libpag-4.5.106.wasm");
+  expect(liveHtml).toContain("window.__pushLiveDanmaku=function");
+  expect(liveHtml).toContain("window.__playGiftPag=function");
+  expect(liveHtml).toContain("window.__playEntryBanner=function");
+});
+
+test("remote config parses safely, checks expiry, and fails open", () => {
+  expect(resolveMediaConfig(null)).toEqual({
+    visible: true,
+    reason: "",
+    tabs: { albums: true, videos: true, site: true },
+  });
+  expect(parseRemoteConfig({ version: 2, entries: {} })).toBeNull();
+  expect(parseRemoteConfig({ version: 1, expiresAt: "bad-date" })).toBeNull();
+  expect(parseRemoteConfig({ version: 1, entries: { media: { visible: "no" } } })).toBeNull();
+
+  const parsed = parseRemoteConfig({
+    version: 1,
+    expiresAt: 10_000,
+    unknownTop: "ignored",
+    entries: {
+      unknownEntry: true,
+      media: {
+        visible: true,
+        reason: "  维护中  ",
+        tabs: { videos: false, extraTab: false },
+      },
+    },
+  });
+  expect(parsed).toEqual({
+    version: 1,
+    expiresAt: 10_000,
+    entries: {
+      media: { visible: true, reason: "维护中", tabs: { albums: true, videos: false, site: true } },
+    },
+  });
+  expect(resolveMediaConfig({ config: parsed, fetchedAt: 1_000 }, 5_000)).toEqual({
+    visible: true,
+    reason: "维护中",
+    tabs: { albums: true, videos: false, site: true },
+  });
+  // 过期或无 fetchedAt 时回退全开
+  expect(isRemoteConfigExpired(parsed!, 1_000, 10_000)).toBe(true);
+  expect(resolveMediaConfig({ config: parsed, fetchedAt: 1_000 }, 10_000).tabs.videos).toBe(true);
+  expect(isRemoteConfigExpired(defaultRemoteConfig(), 1_000, 1_000 + REMOTE_CONFIG_MAX_STALE_MS)).toBe(true);
+  expect(isRemoteConfigExpired(defaultRemoteConfig(), 0, 1_000)).toBe(true);
+});
+
+test("domain circuit breaker trips after threshold, backs off half-open, and resets on success", () => {
+  resetCircuitBreaker();
+  const url = "https://pocketapi.48.cn/live/api/v1/live/getLiveList";
+  const other = "https://api.snh48.com/video/list";
+  const t0 = 1_000_000;
+  for (let i = 0; i < CIRCUIT_FAILURE_THRESHOLD - 1; i++) {
+    reportCircuitFailure(url, t0);
+    expect(() => acquireCircuit(url, t0)).not.toThrow();
+  }
+  reportCircuitFailure(url, t0);
+  // 已打开：目标域名拒请求，其他域名不受影响
+  let tripped: unknown = null;
+  try {
+    acquireCircuit(url, t0 + 1000);
+  } catch (err) {
+    tripped = err;
+  }
+  expect(tripped instanceof CircuitOpenError).toBe(true);
+  expect(() => acquireCircuit(other, t0 + 1000)).not.toThrow();
+  // 冷却到期：仅放行一个半开探针
+  acquireCircuit(url, t0 + CIRCUIT_BASE_COOLDOWN_MS);
+  expect(() => acquireCircuit(url, t0 + CIRCUIT_BASE_COOLDOWN_MS + 100)).toThrow();
+  // 探针失败：冷却翻倍（封顶 maxCooldown）
+  reportCircuitFailure(url, t0 + CIRCUIT_BASE_COOLDOWN_MS);
+  expect(() => acquireCircuit(url, t0 + CIRCUIT_BASE_COOLDOWN_MS * 2)).toThrow();
+  expect(() => acquireCircuit(url, t0 + CIRCUIT_BASE_COOLDOWN_MS * 3)).not.toThrow();
+  reportCircuitSuccess(url);
+  expect(CIRCUIT_MAX_COOLDOWN_MS).toBe(5 * 60_000);
+  resetCircuitBreaker();
+});
+
+test("media cache parsers validate snapshots and discard corrupt entries", () => {
+  expect(parseCachedAlbums(null)).toBeNull();
+  expect(parseCachedAlbums("not-json")).toBeNull();
+  expect(parseCachedAlbums(JSON.stringify({ savedAt: 0, data: { albums: [] } }))).toBeNull();
+  const albums = parseCachedAlbums(JSON.stringify({
+    savedAt: 12345,
+    data: { fetchedAtMs: 12345, albums: [{ sid: "a1", title: "测试专辑", songs: [] }] },
+  }));
+  expect(albums?.data.albums).toHaveLength(1);
+
+  const videos = parseCachedOfficialVideos(JSON.stringify({
+    savedAt: 12345,
+    data: {
+      next: "99",
+      items: [
+        { videoId: 1, ctime: 99, title: "有效" },
+        { videoId: "bad", ctime: 100, title: "无效" },
+      ],
+    },
+  }));
+  expect(videos?.data.items).toHaveLength(1);
+  expect(videos?.data.next).toBe("99");
+
+  const site = parseCachedOfficialSiteVideos(JSON.stringify({
+    savedAt: 12345,
+    data: {
+      snh: {
+        gid: 1,
+        groupKey: "snh",
+        items: [
+          { id: "10", title: "MV", image: "https://www.snh48.com/a.jpg", href: "https://www.bilibili.com/video/BV1", groupKey: "snh", gid: 1, addTime: 100, catname: "官方MV", categoryKey: "mv" },
+          { id: "11", title: "坏协议", image: "", href: "javascript:alert(1)", groupKey: "snh", gid: 1, addTime: 100, catname: "官方MV", categoryKey: "mv" },
+        ],
+      },
+    },
+  }));
+  expect(site?.data.snh.items).toHaveLength(1);
+  expect(site?.data.snh.items[0].id).toBe("10");
+});
+
+test("official video and official site video helpers normalize URLs, types, sorting, and labels", () => {
+  expect(resolveOfficialVideoUrl("/video/a.mp4")).toBe("https://mp4.48.cn/video/a.mp4");
+  expect(resolveOfficialVideoUrl("//cdn.example.com/a.mp4")).toBe("https://cdn.example.com/a.mp4");
+  expect(resolveOfficialVideoUrl("https://mp4.48.cn/b.mp4")).toBe("https://mp4.48.cn/b.mp4");
+  expect(resolveOfficialVideoUrl("")).toBe("");
+  expect(normalizeOfficialVideoTypes([{ typeId: 2, typeName: "公演" }, { typeId: 2, typeName: "重复" }])).toEqual([
+    { typeId: 0, typeName: "全部" },
+    { typeId: 2, typeName: "公演" },
+  ]);
+  expect(mergeOfficialVideoTypes([{ typeId: 0, typeName: "全部" }, { typeId: 2, typeName: "公演" }], [{ typeId: 3, typeName: "MV" }])).toEqual([
+    { typeId: 0, typeName: "全部" },
+    { typeId: 2, typeName: "公演" },
+    { typeId: 3, typeName: "MV" },
+  ]);
+  expect(officialVideoGroupLabel("10")).toBe("SNH48");
+  expect(officialVideoGroupColor("10")).toBe("#91cced");
+  expect(officialVideoGroupColor("0")).toBe("#909399");
+  expect(officialVideoTypeLabel({ typeId: 9, typeName: "" })).toBe("分类 9");
+  expect(officialVideoSubtitle({ title: "同名", subTitle: "同名" })).toBe("");
+  expect(officialVideoSubtitle({ title: "主标题", subTitle: "副标题" })).toBe("副标题");
+  expect(formatPlayCount(15200)).toBe("1.5万");
+  expect(formatPlayCount(200000000)).toBe("2亿");
+  expect(formatVideoDate(new Date(2026, 11, 20).getTime())).toBe("2026-12-20");
+  expect(officialVideoPage([{ ctime: 200 }, { ctime: 100 }], 2).next).toBe("100");
+  expect(officialVideoPage([{ ctime: 200 }], 2).next).toBe("0");
+
+  expect(resolveOfficialSiteImage("/images/a.jpg")).toBe("https://www.snh48.com/images/a.jpg");
+  expect(officialSiteVideoCategoryKey("snh_more")).toBe("more");
+  expect(officialSiteVideoCategoryKey("mv")).toBe("mv");
+  expect(officialSiteVideoCategoryLabel("more")).toBe("其他");
+  expect(officialSiteVideoPlatform("https://www.bilibili.com/video/BV1xx")).toBe("哔哩哔哩");
+  expect(officialSiteVideoPlatform("https://v.qq.com/x/page/abc.html")).toBe("腾讯视频");
+  expect(officialSiteVideoPlatform("https://t.cn/abc")).toBe("微博");
+  expect(officialSiteVideoPlatform("https://example.com/v")).toBe("外部链接");
+  expect(officialSiteVideoGroupLabel("snh")).toBe("SNH48");
+  expect(officialSiteVideoGroupColor("bej")).toBe("#ff2471");
+  expect(formatOfficialSiteVideoDate(Math.floor(new Date(2026, 11, 20).getTime() / 1000))).toBe("2026-12-20");
+  const sorted = sortOfficialSiteVideos([
+    { id: "1", title: "旧", image: "", href: "https://example.com", groupKey: "snh", gid: 1, addTime: 100, catname: "", categoryKey: "mv" },
+    { id: "3", title: "新2", image: "", href: "https://example.com", groupKey: "snh", gid: 1, addTime: 200, catname: "", categoryKey: "mv" },
+    { id: "2", title: "新1", image: "", href: "https://example.com", groupKey: "snh", gid: 1, addTime: 200, catname: "", categoryKey: "mv" },
+  ]);
+  expect(sorted.map((item) => item.id)).toEqual(["3", "2", "1"]);
+});
+
+test("room background resolves priority, Android hex byte order, luminance tone, and focal point", () => {
+  expect(resolveRoomBackgroundValue({ userChatConfigBgImg: "default", roomBgImg: "#112233" })).toBe("");
+  expect(resolveRoomBackgroundValue({ userChatConfigBgImg: "#ffffff", roomBgImg: "#000000" })).toBe("#ffffff");
+  expect(resolveRoomBackground("#112233")).toEqual({ kind: "color", color: "#112233", tone: "dark" });
+  expect(resolveRoomBackground("#fefefe")).toEqual({ kind: "color", color: "#fefefe", tone: "light" });
+  // Android #AARRGGBB 与 #ARGB
+  expect(resolveRoomBackground("#80ff0000")).toEqual({ kind: "color", color: "rgba(255,0,0,0.502)", tone: "dark" });
+  expect(resolveRoomBackground("#00ff0000")).toBeNull();
+  expect(resolveRoomBackground("#8fff")).toEqual({ kind: "color", color: "rgba(255,255,255,0.5333)", tone: "light" });
+  expect(resolveRoomBackground("/mediasource/room/bg.jpg")).toEqual({
+    kind: "image",
+    url: "https://source.48.cn/mediasource/room/bg.jpg",
+    tone: "dark",
+  });
+  expect(roomBackgroundPositionForSize(800, 1200)).toBe("center 20%");
+  expect(roomBackgroundPositionForSize(1000, 1000)).toBe("center 20%");
+  expect(roomBackgroundPositionForSize(1920, 1080)).toBe("center");
+  expect(roomBackgroundPositionForSize(0, 0)).toBe("center");
+});
+
+test("room bubble skin builds styles, layouts, decorations, and caches with dedupe/reset", async () => {
+  const skin = {
+    bubbleId: "88",
+    isDefault: false,
+    left: {
+      image: "data:image/png;base64,AAA",
+      scale: 3,
+      textColor: "#222222",
+      nickColor: "#555555",
+      insets: { top: 8, right: 10, bottom: 8, left: 14 },
+      slice: { top: 10, right: 12, bottom: 10, left: 12 },
+      imageSize: { width: 60, height: 48 },
+      minSize: { width: 20, height: 20 },
+      corners: [{ type: 1, image: "data:image/png;base64,C1", marginTop: -4, marginEnd: -6, marginBottom: 0, marginStart: 0, width: 0, height: 0, naturalWidth: 36, naturalHeight: 30 }],
+      gifCorners: { topLeft: "data:image/gif;base64,G1" },
+      gifCornerSizes: { topLeft: { width: 45, height: 45 } },
+      gifMargins: { topLeft: [-3, -5, 0, 0] },
+    },
+  };
+  expect(getRoomBubbleSide(skin, "right")?.image).toBe("data:image/png;base64,AAA");
+  expect(getRoomBubbleSide({ bubbleId: "1", isDefault: true }, "left")).toBeUndefined();
+
+  const style = buildRoomBubbleSkinStyle(skin, "left", { fontScale: 1.25 });
+  expect(style?.["--room-skin-text"]).toBe("#222222");
+  expect(style?.backgroundColor).toBe("transparent");
+  expect(style?.borderRadius).toBe("0");
+
+  const layout = resolveRoomBubbleLayout(skin, "left", { fontScale: 1.5 });
+  expect(layout?.paddingLeft).toBe(21);
+  expect(layout?.paddingRight).toBe(18);
+  expect(layout?.paddingTop).toBe(12);
+  expect(layout?.slice).toEqual({ top: 10, right: 12, bottom: 10, left: 12 });
+
+  const decos = buildRoomBubbleDecorations(skin, "left");
+  expect(decos).toEqual([
+    { key: "corner-1-0", image: "data:image/png;base64,C1", top: -4, right: -6, width: 12, height: 10 },
+    { key: "gif-topLeft", image: "data:image/gif;base64,G1", top: -5, left: -3, width: 15, height: 15 },
+  ]);
+
+  let calls = 0;
+  const bubbleStore = createRoomBubbleSkinStore(async (id) => {
+    calls += 1;
+    return id === "88" ? skin : null;
+  });
+  bubbleStore.ensure("88");
+  bubbleStore.ensure("88");
+  bubbleStore.ensure("0");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(calls).toBe(1);
+  expect(bubbleStore.get("88")?.bubbleId).toBe("88");
+  bubbleStore.ensure("999");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(calls).toBe(2);
+  bubbleStore.ensure("999");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(calls).toBe(2);
+  bubbleStore.reset();
+  expect(bubbleStore.get("88")).toBeNull();
 });

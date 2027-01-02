@@ -29,7 +29,8 @@ impl PocketApi {
 
     /// POST 一个口袋 JSON 接口，校验 `success == true` 后返回 `content`。
     pub async fn post_pocket(&self, url: &str, body: Value) -> Result<Value, String> {
-        let response = net::request(
+        let permit = crate::circuit::global_circuit().acquire_permit(url)?;
+        let response = match net::request(
             &self.client,
             &self.gate,
             &self.device_id,
@@ -43,7 +44,19 @@ impl PocketApi {
                 body: Some(body.to_string()),
             },
         )
-        .await?;
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                permit.report_failure();
+                return Err(error);
+            }
+        };
+        if crate::circuit::CircuitBreaker::should_trip_status(response.status) {
+            permit.report_failure();
+        } else {
+            permit.report_success();
+        }
         if !(200..300).contains(&response.status) {
             return Err(format!("接口返回 HTTP {}（{url}）", response.status));
         }
@@ -61,25 +74,47 @@ impl PocketApi {
         Ok(envelope.get("content").cloned().unwrap_or(Value::Null))
     }
 
-    /// GET 一个公开 JSON 接口（无 `success` 信封）。
-    pub async fn get_public(&self, url: &str) -> Result<Value, String> {
-        let response = net::request(
+    /// GET 一个公开文本接口（如 JSONP），带自定义请求头与域名级熔断。
+    pub async fn get_public_text(
+        &self,
+        url: &str,
+        extra_headers: HashMap<String, String>,
+    ) -> Result<String, String> {
+        let permit = crate::circuit::global_circuit().acquire_permit(url)?;
+        let response = match net::request(
             &self.client,
             &self.gate,
             &self.device_id,
             &net::NetRequestOptions {
                 url: url.to_string(),
                 method: Some("GET".to_string()),
-                headers: Some(HashMap::new()),
+                headers: Some(extra_headers),
                 body: None,
             },
         )
-        .await?;
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                permit.report_failure();
+                return Err(error);
+            }
+        };
+        if crate::circuit::CircuitBreaker::should_trip_status(response.status) {
+            permit.report_failure();
+        } else {
+            permit.report_success();
+        }
         if !(200..300).contains(&response.status) {
             return Err(format!("公开接口返回 HTTP {}（{url}）", response.status));
         }
-        serde_json::from_str(&response.body)
-            .map_err(|error| format!("公开接口 JSON 解析失败：{error}"))
+        Ok(response.body)
+    }
+
+    /// GET 一个公开 JSON 接口（无 `success` 信封）。
+    pub async fn get_public(&self, url: &str) -> Result<Value, String> {
+        let body = self.get_public_text(url, HashMap::new()).await?;
+        serde_json::from_str(&body).map_err(|error| format!("公开接口 JSON 解析失败：{error}"))
     }
 }
 

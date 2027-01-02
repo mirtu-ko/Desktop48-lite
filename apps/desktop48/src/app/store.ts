@@ -4,7 +4,7 @@
  * 页面只拿 `AppStore`：共享状态（snapshot / account / 准备过的直播地址 / 房间草稿）
  * 都在这里，唯一写入口是这里的命令；页面不直接接触 `Desktop48Backend` 或共享 signal。
  */
-import { Storage, signal } from "nsh";
+import { Notifications, Storage, appInfo, signal } from "nsh";
 import type {
   DownloadedImage,
   Account,
@@ -19,12 +19,23 @@ import type {
   BilibiliRoomInfo,
   CheckInResult,
   CreateBilibiliLiveStreamResult,
+  DevChatroomSession,
+  DevCopyTokenResult,
+  DevDanmakuCaptureState,
+  DevInjectRawResult,
   DiagnoseItem,
   LinkedAccountList,
   VerifyResult,
   Desktop48Backend,
   FollowSyncResult,
+  GiftPendingReview,
+  GiftQuantities,
+  GiftSendResult,
   LiveChatroomBatch,
+  LiveGiftCatalog,
+  LiveGiftOrder,
+  RoomGiftCatalog,
+  RoomGiftOrder,
   LiveChatroomSendResult,
   LiveDetail,
   LiveFeed,
@@ -34,16 +45,29 @@ import type {
   LiveReplayBundle,
   LiveResult,
   MediaTask,
+  OfficialSiteVideoGroupDataDto,
+  OfficialVideoDetailDto,
+  OfficialVideoPageDto,
+  PocketBubbleSkinDto,
   PocketFanpaiCost,
   PocketFanpaiQuestionInput,
   PocketFanpaiResult,
+  PocketGiftEffectAssetDto,
   PocketMessagePage,
+  PocketRoomBubbleSkinDto,
   Recording,
+  RemoteConfigSnapshotDto,
   RoomAlbumDownloadProgress,
   RoomAlbumDownloadResult,
   RoomAlbumDownloadSource,
+  RoomAlertClickRoute,
+  RoomAlertMember,
+  RoomAlertNotice,
+  RoomAlertPrefs,
+  RoomAlertTickResult,
   RoomAnswerResult,
   RoomChannelRef,
+  RoomChannelStateDto,
   RoomGate,
   RoomMapEntry,
   RoomMessages,
@@ -69,6 +93,79 @@ import type {
 import type { RoomDraft } from "../features/rooms/rooms-view";
 import { normalizePocketFollowIds, pocketFollowStatus, replayPocketFollowChanges } from "../features/account/pocket-follow";
 import { toConversationPage } from "../features/messages/messages-view";
+
+export type DanmakuDisplayKey =
+  | "danmakuShowBadges"
+  | "danmakuShowSkins"
+  | "danmakuShowEntryEffects"
+  | "danmakuShowGiftEffects";
+
+export interface DanmakuDisplayState {
+  danmakuShowBadges: boolean;
+  danmakuShowSkins: boolean;
+  danmakuShowEntryEffects: boolean;
+  danmakuShowGiftEffects: boolean;
+}
+
+export const DANMAKU_DISPLAY_OPTIONS: ReadonlyArray<{
+  key: DanmakuDisplayKey;
+  label: string;
+  description: string;
+}> = [
+  {
+    key: "danmakuShowBadges",
+    label: "徽章",
+    description: "粉丝牌、名牌、榜单标与各类头衔徽章",
+  },
+  {
+    key: "danmakuShowSkins",
+    label: "气泡皮肤",
+    description: "自定义弹幕气泡底板与配色（关闭后统一用默认气泡）",
+  },
+  {
+    key: "danmakuShowEntryEffects",
+    label: "进场特效",
+    description: "高阶用户进场时的顶部横幅动效",
+  },
+  {
+    key: "danmakuShowGiftEffects",
+    label: "礼物特效",
+    description: "高价值礼物的全屏动画特效",
+  },
+];
+
+export type RoomMessageDisplayKey =
+  | "roomMessageShowAvatarFrames"
+  | "roomMessageShowBubbleSkins"
+  | "roomMessageShowBackground";
+
+export interface RoomMessageDisplayState {
+  roomMessageShowAvatarFrames: boolean;
+  roomMessageShowBubbleSkins: boolean;
+  roomMessageShowBackground: boolean;
+}
+
+export const ROOM_MESSAGE_DISPLAY_OPTIONS: ReadonlyArray<{
+  key: RoomMessageDisplayKey;
+  label: string;
+  description: string;
+}> = [
+  {
+    key: "roomMessageShowAvatarFrames",
+    label: "头像框",
+    description: "消息发送者佩戴的口袋头像框装饰",
+  },
+  {
+    key: "roomMessageShowBubbleSkins",
+    label: "气泡皮肤",
+    description: "纯文字消息的定制九宫格气泡与角标",
+  },
+  {
+    key: "roomMessageShowBackground",
+    label: "房间背景",
+    description: "成员或你为当前房间设置的聊天背景",
+  },
+];
 
 export type WriteResult = { ok: true } | { ok: false; error: string };
 
@@ -121,6 +218,8 @@ export function createAppStore(backend: Desktop48Backend) {
   let lastSnapshotSignature = JSON.stringify(initialSnapshot);
   const accountSignal = signal<Account>(backend.accountSnapshot());
   const unreadSignal = signal<UnreadBatch>(backend.unreadSnapshot());
+  const remoteConfigSignal = signal<RemoteConfigSnapshotDto>(backend.remoteConfigSnapshot());
+  let lastRemoteConfigSignature = JSON.stringify(remoteConfigSignal());
   const mediaTasksSignal = signal<MediaTask[]>([]);
   const unreadMessagesSignal = signal(false);
   let lastMediaTasksSignature = "[]";
@@ -162,6 +261,20 @@ export function createAppStore(backend: Desktop48Backend) {
   /** 未读快照刷新（唯一写入口；轮询与标记已读后都从这里刷新）。 */
   function refreshUnread() {
     unreadSignal.set(backend.unreadSnapshot());
+  }
+
+  function refreshRemoteConfig(): RemoteConfigSnapshotDto {
+    try {
+      const next = backend.remoteConfigSnapshot();
+      const signature = JSON.stringify(next);
+      if (signature !== lastRemoteConfigSignature) {
+        lastRemoteConfigSignature = signature;
+        remoteConfigSignal.set(next);
+      }
+      return next;
+    } catch {
+      return remoteConfigSignal();
+    }
   }
 
   /** 下载 / 录制任务快照刷新（任务中心与播放器按钮共用）。 */
@@ -483,21 +596,30 @@ export function createAppStore(backend: Desktop48Backend) {
 
   let unreadTicking = false;
 
-  /** 本进程内已验证通过暗号的小房间频道；不落盘，换账号 / 退出时清空。 */
-  const unlockedSmallChannels = new Set<string>();
+  /** 本进程内已验证通过暗号的小房间频道（按 channelId 及可选 questionId 绑定）；不落盘，换账号 / 退出时清空。 */
+  const unlockedSmallChannels = new Map<string, string>();
   const unlockVersion = signal(0);
   function clearSmallRoomUnlocks() {
     if (unlockedSmallChannels.size === 0) return;
     unlockedSmallChannels.clear();
     unlockVersion.set(unlockVersion() + 1);
   }
-  function isSmallRoomUnlocked(channelId: string): boolean {
+  function isSmallRoomUnlocked(channelId: string, questionId?: string): boolean {
     unlockVersion();
-    return channelId !== "" && unlockedSmallChannels.has(channelId);
+    if (!channelId || !unlockedSmallChannels.has(channelId)) return false;
+    const savedQuestion = unlockedSmallChannels.get(channelId) ?? "";
+    if (questionId && savedQuestion && savedQuestion !== questionId) return false;
+    return true;
   }
-  function markSmallRoomUnlocked(channelId: string) {
-    if (channelId === "" || unlockedSmallChannels.has(channelId)) return;
-    unlockedSmallChannels.add(channelId);
+  function markSmallRoomUnlocked(channelId: string, questionId = "") {
+    if (!channelId) return;
+    if (unlockedSmallChannels.get(channelId) === questionId && unlockedSmallChannels.has(channelId)) return;
+    unlockedSmallChannels.set(channelId, questionId);
+    unlockVersion.set(unlockVersion() + 1);
+  }
+  function forgetSmallRoomUnlock(channelId: string) {
+    if (!channelId || !unlockedSmallChannels.has(channelId)) return;
+    unlockedSmallChannels.delete(channelId);
     unlockVersion.set(unlockVersion() + 1);
   }
 
@@ -630,6 +752,7 @@ export function createAppStore(backend: Desktop48Backend) {
     followSyncedAt = 0;
     clearPocketFollowed();
     clearMessagesUnread();
+    if (!next.loggedIn) void Notifications.closeAll().catch(() => {});
     accountSignal.set(next);
     refreshUnread();
     if (next.loggedIn) void syncFollows().catch(() => {});
@@ -657,7 +780,48 @@ export function createAppStore(backend: Desktop48Backend) {
     snapshot: (): Snapshot => snapshotSignal(),
     membersSnapshot: (): MembersSnapshot => membersSignal(),
     settingsSnapshot: (): Snapshot["settings"] => settingsSignal(),
+    danmakuDisplay(): DanmakuDisplayState {
+      const entries = settingsSignal();
+      const isOn = (key: DanmakuDisplayKey) =>
+        entries.find((item) => item.key === key)?.value !== "off";
+      return {
+        danmakuShowBadges: isOn("danmakuShowBadges"),
+        danmakuShowSkins: isOn("danmakuShowSkins"),
+        danmakuShowEntryEffects: isOn("danmakuShowEntryEffects"),
+        danmakuShowGiftEffects: isOn("danmakuShowGiftEffects"),
+      };
+    },
+    roomMessageDisplay(): RoomMessageDisplayState {
+      const entries = settingsSignal();
+      const isOn = (key: RoomMessageDisplayKey) =>
+        entries.find((item) => item.key === key)?.value === "on";
+      return {
+        roomMessageShowAvatarFrames: isOn("roomMessageShowAvatarFrames"),
+        roomMessageShowBubbleSkins: isOn("roomMessageShowBubbleSkins"),
+        roomMessageShowBackground: isOn("roomMessageShowBackground"),
+      };
+    },
+    remoteConfig: {
+      snapshot(): RemoteConfigSnapshotDto {
+        return remoteConfigSignal();
+      },
+      refresh: refreshRemoteConfig,
+      async refreshRemote(): Promise<RemoteConfigSnapshotDto> {
+        try {
+          const next = await backend.refreshRemoteConfig();
+          const signature = JSON.stringify(next);
+          if (signature !== lastRemoteConfigSignature) {
+            lastRemoteConfigSignature = signature;
+            remoteConfigSignal.set(next);
+          }
+          return next;
+        } catch {
+          return remoteConfigSignal();
+        }
+      },
+    },
     account: (): Account => accountSignal(),
+    accountKey,
     accountSessionKey,
     reload,
     setConfig,
@@ -677,6 +841,11 @@ export function createAppStore(backend: Desktop48Backend) {
       },
       async loginWithPassword(mobile: string, password: string): Promise<Account> {
         const next = await backend.loginWithPassword(mobile, password);
+        adoptAccount(next);
+        return next;
+      },
+      async loginWithSiguaCode(code: string): Promise<Account> {
+        const next = await backend.loginWithSiguaCode(code);
         adoptAccount(next);
         return next;
       },
@@ -733,6 +902,7 @@ export function createAppStore(backend: Desktop48Backend) {
         followSyncedAt = 0;
         clearPocketFollowed();
         clearMessagesUnread();
+        void Notifications.closeAll().catch(() => {});
         accountSignal.set(next);
         refreshUnread();
         return next;
@@ -811,6 +981,41 @@ export function createAppStore(backend: Desktop48Backend) {
       },
       danmakuStop(roomId: number, subscriber: string): void {
         backend.bilibiliDanmakuStop(roomId, subscriber);
+      },
+    },
+    gifts: {
+      liveCatalog(liveId: string): Promise<LiveGiftCatalog> {
+        return backend.pocketGetLiveGifts(liveId);
+      },
+      liveBalance(account: string): Promise<number | null> {
+        return backend.pocketGetLiveGiftBalance(account);
+      },
+      liveQuantities(giftId: string): Promise<GiftQuantities> {
+        return backend.pocketGetLiveGiftQuantities(giftId);
+      },
+      sendLive(order: LiveGiftOrder): Promise<GiftSendResult> {
+        return backend.pocketSendLiveGift(order);
+      },
+      roomCatalog(channelId: string): Promise<RoomGiftCatalog> {
+        return backend.pocketGetRoomGifts(channelId);
+      },
+      roomQuantities(giftId: string): Promise<GiftQuantities> {
+        return backend.pocketGetRoomGiftQuantities(giftId);
+      },
+      sendRoom(order: RoomGiftOrder): Promise<GiftSendResult> {
+        return backend.pocketSendRoomGift(order);
+      },
+      review(account: string): Promise<GiftPendingReview | null> {
+        return backend.pocketGetLiveGiftReview(account);
+      },
+      clearReview(account: string, reviewId: string): Promise<void> {
+        return backend.pocketClearLiveGiftReview(account, reviewId);
+      },
+      consumeReminder(account: string): Promise<string | null> {
+        return backend.pocketCheckGiftConsumeReminder(account);
+      },
+      rememberConsumeReminder(account: string): Promise<void> {
+        return backend.pocketRememberGiftConsumeReminder(account);
       },
     },
     diagnose(): Promise<DiagnoseItem[]> {
@@ -951,6 +1156,25 @@ export function createAppStore(backend: Desktop48Backend) {
       setPreventSleep(owner: string, enabled: boolean): boolean {
         return backend.setPreventSleep(owner, enabled);
       },
+      bubbleSkin(url: string): Promise<PocketBubbleSkinDto | null> {
+        return backend.pocketBubbleSkin(url);
+      },
+      entryEffect(url: string): Promise<string | null> {
+        return backend.pocketEntryEffect(url);
+      },
+      giftEffect(
+        zipPath: string,
+        zipMd5?: string | null,
+        playTime?: number | null,
+        giftName?: string | null,
+      ): Promise<PocketGiftEffectAssetDto | null> {
+        return backend.pocketGiftEffect(
+          zipPath,
+          zipMd5 ?? null,
+          playTime ?? null,
+          giftName ?? null,
+        );
+      },
     },
     shows: {
       fetchOpenShows(): Promise<ShowFeed> {
@@ -970,14 +1194,81 @@ export function createAppStore(backend: Desktop48Backend) {
       fetchCatalog(): Promise<AlbumCatalog> {
         return backend.fetchMusicAlbums();
       },
+      fetchOfficialVideos(
+        ctime: number = 0,
+        typeId: number = 0,
+        groupId: number = 0,
+        limit: number = 30,
+      ): Promise<OfficialVideoPageDto> {
+        return backend.fetchOfficialVideos(ctime, typeId, groupId, limit);
+      },
+      fetchOfficialVideoDetail(resId: string | number): Promise<OfficialVideoDetailDto> {
+        return backend.fetchOfficialVideoDetail(String(resId));
+      },
+      fetchOfficialSiteVideos(gid: number): Promise<OfficialSiteVideoGroupDataDto> {
+        return backend.fetchOfficialSiteVideos(gid);
+      },
     },
     unread: {
       snapshot(): UnreadBatch {
         return unreadSignal();
       },
+      alertsMap(): Record<number, { room: boolean; small?: boolean; live: boolean }> {
+        const list = unreadSignal().alerts ?? [];
+        const out: Record<number, { room: boolean; small?: boolean; live: boolean }> = {};
+        for (const entry of list) {
+          const uid = Number(entry.userId);
+          if (!Number.isFinite(uid) || uid <= 0) continue;
+          if (!entry.room && !entry.live && entry.small !== true) continue;
+          out[uid] = {
+            room: Boolean(entry.room),
+            ...(entry.small !== undefined ? { small: Boolean(entry.small) } : {}),
+            live: Boolean(entry.live),
+          };
+        }
+        return out;
+      },
+      alertsFor(userId: number): { room: boolean; small?: boolean; live: boolean } {
+        const list = unreadSignal().alerts ?? [];
+        const found = list.find((entry) => Number(entry.userId) === userId);
+        if (!found) return { room: false, live: false };
+        return {
+          room: Boolean(found.room),
+          ...(found.small !== undefined ? { small: Boolean(found.small) } : {}),
+          live: Boolean(found.live),
+        };
+      },
+      async setAlerts(userId: number, prefs: RoomAlertPrefs): Promise<void> {
+        await backend.setRoomAlerts(accountKey(), userId, prefs);
+        refreshUnread();
+      },
+      alertMembers(): RoomAlertMember[] {
+        try {
+          return backend.roomAlertMembers();
+        } catch {
+          return [];
+        }
+      },
+      setViewing(userId: number | null, kind: "room" | "small" = "room"): void {
+        try {
+          if (backend.setRoomViewing(userId, kind)) refreshUnread();
+        } catch {
+          // 观看态标记失败不影响浏览
+        }
+      },
+      invalidateSmallChannel(userId: number): boolean {
+        try {
+          return backend.invalidateSmallChannel(userId);
+        } catch {
+          return false;
+        }
+      },
       refresh: refreshUnread,
       tick: runUnreadTick,
       markRead: markRoomRead,
+      markAllRead(): Promise<{ rooms: number; channels: number }> {
+        return backend.markAllRead();
+      },
       /** 查询 / 按需发现某成员的小房间频道；未发现返回 null。 */
       async refreshSmallChannel(userId: number, force = false): Promise<RoomSmallChannel | null> {
         try {
@@ -985,6 +1276,51 @@ export function createAppStore(backend: Desktop48Backend) {
         } catch {
           return null;
         }
+      },
+    },
+    alerts: {
+      async tick(mainWindowFocused: boolean): Promise<RoomAlertTickResult> {
+        const res = await backend.tickRoomAlerts(mainWindowFocused);
+        if (res.unreadChanged) refreshUnread();
+        return res;
+      },
+      resolveClick(notificationId: string): Promise<RoomAlertClickRoute | null> {
+        return backend.resolveRoomAlertClick(notificationId);
+      },
+      sendTest(userId: number, kind: "room" | "small" = "room", name = ""): RoomAlertNotice {
+        return backend.sendTestRoomAlert(userId, kind, name || null);
+      },
+    },
+    dev: {
+      isDebug(): boolean {
+        try {
+          return Boolean(appInfo().development) || backend.isDebugBuild();
+        } catch {
+          return Boolean(appInfo().development);
+        }
+      },
+      copyPocketToken(): DevCopyTokenResult {
+        return backend.devCopyPocketToken();
+      },
+      listChatrooms(): DevChatroomSession[] {
+        try {
+          return backend.devListPocketChatrooms();
+        } catch {
+          return [];
+        }
+      },
+      injectRaw(rawJson: string, chatroomId?: string): DevInjectRawResult {
+        return backend.devInjectPocketRaw(rawJson, chatroomId || null);
+      },
+      getDanmakuCapture(): DevDanmakuCaptureState {
+        try {
+          return backend.devGetPocketDanmakuCapture();
+        } catch {
+          return { enabled: false, file: "" };
+        }
+      },
+      setDanmakuCapture(enabled: boolean): DevDanmakuCaptureState {
+        return backend.devSetPocketDanmakuCapture(enabled);
       },
     },
     messages: {
@@ -1053,11 +1389,27 @@ export function createAppStore(backend: Desktop48Backend) {
       fetchPermissions(channelId: string): Promise<RoomPermission | null> {
         return backend.roomPermissions(channelId);
       },
+      async inspectChannel(channelId: string, force = false): Promise<RoomChannelStateDto> {
+        const state = await backend.inspectRoomChannel(channelId, force);
+        refreshUnread();
+        return state;
+      },
       downloadImage(url: string, stem: string): Promise<DownloadedImage> {
         return backend.downloadImage(url, stem);
       },
       fetchMessages(channelId: string, serverId: string, scope: string, nextTime: number): Promise<RoomMessages> {
         return backend.fetchRoomMessages(channelId, serverId, scope, nextTime);
+      },
+      fetchQChatHistory(
+        serverId: string,
+        channelId: string,
+        beginTime: number,
+        endTime: number,
+        excludeMsgId: string,
+        limit: number,
+        reverse: boolean,
+      ): Promise<import("desktop48-native").RoomQChatHistoryPage> {
+        return backend.pocketRoomQchatHistory(serverId, channelId, beginTime, endTime, excludeMsgId, limit, reverse);
       },
       fetchQuestion(channelId: string): Promise<RoomQuestion | null> {
         return backend.roomQuestion(channelId);
@@ -1068,11 +1420,14 @@ export function createAppStore(backend: Desktop48Backend) {
       checkAnswer(channelId: string, questionId: string, answer: string): Promise<RoomAnswerResult> {
         return backend.checkRoomAnswer(channelId, questionId, answer);
       },
-      isUnlocked(channelId: string): boolean {
-        return isSmallRoomUnlocked(channelId);
+      isUnlocked(channelId: string, questionId?: string): boolean {
+        return isSmallRoomUnlocked(channelId, questionId);
       },
-      unlock(channelId: string) {
-        markSmallRoomUnlocked(channelId);
+      unlock(channelId: string, questionId = "") {
+        markSmallRoomUnlocked(channelId, questionId);
+      },
+      forgetUnlock(channelId: string) {
+        forgetSmallRoomUnlock(channelId);
       },
       sendMessage(
         serverId: string,
@@ -1082,14 +1437,22 @@ export function createAppStore(backend: Desktop48Backend) {
       ): Promise<RoomSendResult> {
         return backend.sendRoomMessage(serverId, channelId, text, reply);
       },
-      connectRealtime(serverId: string, channelId: string): Promise<RoomRealtimeStatus> {
-        return backend.connectRoomRealtime(serverId, channelId);
+      connectRealtime(
+        serverId: string,
+        channelId: string,
+        readOnly = false,
+        forceReconnect = false,
+      ): Promise<RoomRealtimeStatus> {
+        return backend.connectRoomRealtime(serverId, channelId, readOnly, forceReconnect);
       },
       pollRealtime(): RoomRealtimeBatch {
         return backend.pollRoomRealtime();
       },
       disconnectRealtime(): RoomRealtimeStatus {
         return backend.disconnectRoomRealtime();
+      },
+      fetchBubbleSkin(bubbleId: string): Promise<PocketRoomBubbleSkinDto | null> {
+        return backend.pocketRoomBubbleSkin(bubbleId);
       },
     },
   };

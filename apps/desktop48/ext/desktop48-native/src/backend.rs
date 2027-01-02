@@ -1,4 +1,4 @@
-//! Desktop48 lite 的 NSH 原生后端：只做 nshm 适配与数据目录装配，领域逻辑全部在 `desktop48-core`。
+//! Desktop48 Native 的 NSH 原生后端：只做 nshm 适配与数据目录装配，领域逻辑全部在 `desktop48-core`。
 //!
 //! - `open_state` 走 `desktop48_core::production::open`：数据目录权限、独占锁、首次接管备份、
 //!   损坏保护与外部修改检测都在 core；
@@ -31,12 +31,16 @@ use desktop48_core::pocket_auth::PocketActionError;
 use desktop48_core::power;
 use desktop48_core::production::{self, ProductionData, Takeover};
 use desktop48_core::recording_tasks::RecordingTasks;
+use desktop48_core::remote_config::{self, RemoteConfigStore};
+use desktop48_core::room_alerts::RoomAlertRuntime;
 use desktop48_core::room_read::RoomCache;
 use desktop48_core::room_send;
 use desktop48_core::room_session::{RoomSession, SentRoomMessage};
-use desktop48_core::unread::UnreadStore;
+use desktop48_core::unread::{PocketRoomAlerts, UnreadStore};
 use desktop48_core::{
-    albums, identity, live, members, net, pocket_fanpai, pocket_message, room_read, shows,
+    albums, identity, live, members, net, pocket_bubble_skin, pocket_capture, pocket_entry_effect,
+    pocket_fanpai, pocket_gift, pocket_gift_effect, pocket_message, room_qchat_dev, room_read,
+    shows, videos,
 };
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -45,8 +49,10 @@ use crate::dto::*;
 use crate::paths;
 
 struct LiveChatRoom {
+    live_id: String,
     client: Arc<NimChatroomClient>,
     events: tokio::sync::mpsc::UnboundedReceiver<ChatroomEvent>,
+    injected: Vec<LiveChatMessage>,
     status: String,
     connected: bool,
     notices: Vec<String>,
@@ -87,6 +93,9 @@ struct BackendState {
 
 /// 口袋私信/翻牌请求材料：API 客户端、账号存储与请求开始时 token。
 type PocketAuthWithAccount = (Arc<PocketApi>, Arc<Mutex<AccountStore>>, String);
+
+/// 口袋送礼请求材料：API 客户端、账号存储、数据目录与请求开始时 token。
+type GiftParts = (Arc<PocketApi>, Arc<Mutex<AccountStore>>, String, String);
 
 impl Drop for BackendState {
     fn drop(&mut self) {
@@ -273,7 +282,7 @@ impl ServerIconCache {
     }
 }
 
-/// Typed native backend for the Desktop48 lite NSH app.
+/// Typed native backend for the Desktop48 Native NSH app.
 #[class]
 pub struct Desktop48Backend {
     data_dir: String,
@@ -285,6 +294,9 @@ pub struct Desktop48Backend {
     rooms: Arc<RoomSession>,
     room_cache: Arc<RoomCache>,
     unread: Arc<UnreadStore>,
+    room_alerts: Arc<RoomAlertRuntime>,
+    remote_config: Arc<RemoteConfigStore>,
+    allow_remote_config_fetch: bool,
     live_chats: Arc<Mutex<LiveChatRooms>>,
     server_icons: Arc<ServerIconCache>,
     bilibili_http: reqwest::Client,
@@ -414,6 +426,11 @@ impl Desktop48Backend {
     /// 播放期间按 owner 持有防休眠租约（平台实现见 `desktop48_core::power`）。
     pub fn set_prevent_sleep(&self, owner: String, enabled: bool) -> Result<bool, String> {
         power::set_prevent_sleep(&owner, enabled)
+    }
+
+    /// 当前原生扩展是否为调试构建（用于控制开发设置分组与调试快捷键）。
+    pub fn is_debug_build(&self) -> bool {
+        cfg!(debug_assertions)
     }
 
     /// Fetch one real Pocket live-list page (public endpoint, no account token).
@@ -798,15 +815,17 @@ impl Desktop48Backend {
         code: String,
         area: String,
     ) -> Result<Account, String> {
-        let (api, store, unread, room_cache) = this.with(|backend| -> Result<_, String> {
-            backend.state.as_ref().map_err(|error| error.clone())?;
-            Ok((
-                backend.api()?,
-                backend.account.clone(),
-                backend.unread.clone(),
-                backend.room_cache.clone(),
-            ))
-        })?;
+        let (api, store, unread, room_cache, room_alerts) =
+            this.with(|backend| -> Result<_, String> {
+                backend.state.as_ref().map_err(|error| error.clone())?;
+                Ok((
+                    backend.api()?,
+                    backend.account.clone(),
+                    backend.unread.clone(),
+                    backend.room_cache.clone(),
+                    backend.room_alerts.clone(),
+                ))
+            })?;
         let outcome = pocket_auth::login_by_code(
             &api.client,
             &api.gate,
@@ -825,14 +844,15 @@ impl Desktop48Backend {
             ..Default::default()
         };
         account::apply_profile(&mut session, &outcome.profile);
-        let key = {
+        let (key, identity) = {
             let mut store = store
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             store.set_login(session)?;
-            account_unread_key(&store)
+            (account_unread_key(&store), account_user_identity(&store))
         };
-        unread.set_active_account(key);
+        room_alerts.reset();
+        unread.set_active_account_with_identity(key, identity);
         room_cache.clear_account_caches();
         let store = store
             .lock()
@@ -867,7 +887,7 @@ impl Desktop48Backend {
             .await
         {
             Ok(profile) => {
-                let (account, key) = {
+                let (account, key, identity) = {
                     let mut state = store
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -875,9 +895,10 @@ impl Desktop48Backend {
                     (
                         account_from_store(&state, "登录状态已通过服务器校验".to_string()),
                         account_unread_key(&state),
+                        account_user_identity(&state),
                     )
                 };
-                unread.set_active_account(key);
+                unread.set_active_account_with_identity(key, identity);
                 Ok(account)
             }
             Err(pocket_auth::ProfileReloadError::Invalid(message)) => {
@@ -889,6 +910,7 @@ impl Desktop48Backend {
                 identity::clear_im_key();
                 rooms.reset();
                 this.with(|backend| {
+                    backend.room_alerts.reset();
                     backend
                         .live_chats
                         .lock()
@@ -896,7 +918,7 @@ impl Desktop48Backend {
                         .disconnect_all();
                 });
                 room_cache.clear_account_caches();
-                unread.set_active_account(None);
+                unread.set_active_account_with_identity(None, None);
                 Err(message)
             }
             Err(pocket_auth::ProfileReloadError::Transport(message)) => {
@@ -911,15 +933,8 @@ impl Desktop48Backend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .logout_active()?;
-        identity::clear_post_key();
-        identity::clear_im_key();
-        self.rooms.reset();
-        self.live_chats
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .disconnect_all();
-        self.room_cache.clear_account_caches();
-        self.unread.set_active_account(None);
+        self.after_account_changed();
+        self.unread.set_active_account_with_identity(None, None);
         let store = self
             .account
             .lock()
@@ -945,7 +960,7 @@ impl Desktop48Backend {
 
     /// Switch to another saved account. Keeps the previous account saved.
     pub fn switch_account(&mut self, id: String) -> Result<Account, String> {
-        let (account, key) = {
+        let (account, key, identity) = {
             let mut store = self
                 .account
                 .lock()
@@ -954,10 +969,11 @@ impl Desktop48Backend {
             (
                 account_from_store(&store, String::new()),
                 account_unread_key(&store),
+                account_user_identity(&store),
             )
         };
         self.after_account_changed();
-        self.unread.set_active_account(key);
+        self.unread.set_active_account_with_identity(key, identity);
         Ok(account)
     }
 
@@ -971,7 +987,7 @@ impl Desktop48Backend {
             store.switch_to_guest()?;
         }
         self.after_account_changed();
-        self.unread.set_active_account(None);
+        self.unread.set_active_account_with_identity(None, None);
         let store = self
             .account
             .lock()
@@ -981,23 +997,34 @@ impl Desktop48Backend {
 
     /// Remove one saved account; removing the active account also clears the session.
     pub fn remove_account(&mut self, id: String) -> Result<Account, String> {
-        let (account, key) = {
+        let (account, key, identity, removed_unread_key) = {
             let mut store = self
                 .account
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let removed_key = store
+                .list_accounts()
+                .into_iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| entry.user_id.trim().to_string())
+                .filter(|uid| !uid.is_empty());
             store.remove_account(&id)?;
             (
                 account_from_store(&store, String::new()),
                 account_unread_key(&store),
+                account_user_identity(&store),
+                removed_key,
             )
         };
+        if let Some(removed_key) = removed_unread_key {
+            self.unread.remove_account_unread(&removed_key);
+        }
         if key.is_none() {
             self.after_account_changed();
         } else {
             self.room_cache.clear_account_caches();
         }
-        self.unread.set_active_account(key);
+        self.unread.set_active_account_with_identity(key, identity);
         Ok(account)
     }
 
@@ -1007,15 +1034,17 @@ impl Desktop48Backend {
         mobile: String,
         password: String,
     ) -> Result<Account, String> {
-        let (api, store, unread, room_cache) = this.with(|backend| -> Result<_, String> {
-            backend.state.as_ref().map_err(|error| error.clone())?;
-            Ok((
-                backend.api()?,
-                backend.account.clone(),
-                backend.unread.clone(),
-                backend.room_cache.clone(),
-            ))
-        })?;
+        let (api, store, unread, room_cache, room_alerts) =
+            this.with(|backend| -> Result<_, String> {
+                backend.state.as_ref().map_err(|error| error.clone())?;
+                Ok((
+                    backend.api()?,
+                    backend.account.clone(),
+                    backend.unread.clone(),
+                    backend.room_cache.clone(),
+                    backend.room_alerts.clone(),
+                ))
+            })?;
         let outcome = pocket_auth::login_by_password(
             &api.client,
             &api.gate,
@@ -1033,14 +1062,58 @@ impl Desktop48Backend {
             ..Default::default()
         };
         account::apply_profile(&mut session, &outcome.profile);
-        let key = {
+        let (key, identity) = {
             let mut store = store
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             store.set_login(session)?;
-            account_unread_key(&store)
+            (account_unread_key(&store), account_user_identity(&store))
         };
-        unread.set_active_account(key);
+        room_alerts.reset();
+        unread.set_active_account_with_identity(key, identity);
+        room_cache.clear_account_caches();
+        let store = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(account_from_store(&store, String::new()))
+    }
+
+    /// 丝瓜账号 OAuth code 登录（code 来自官方授权页，密码只在官方页面内输入）。
+    pub async fn login_with_sigua_code(
+        this: Instance<Desktop48Backend>,
+        code: String,
+    ) -> Result<Account, String> {
+        let (api, store, unread, room_cache, room_alerts) =
+            this.with(|backend| -> Result<_, String> {
+                backend.state.as_ref().map_err(|error| error.clone())?;
+                Ok((
+                    backend.api()?,
+                    backend.account.clone(),
+                    backend.unread.clone(),
+                    backend.room_cache.clone(),
+                    backend.room_alerts.clone(),
+                ))
+            })?;
+        let outcome =
+            pocket_auth::login_by_sigua_code(&api.client, &api.gate, &api.device_id, &code).await?;
+        let mut session = StoredSession {
+            token: outcome.token,
+            mobile: String::new(),
+            area: "86".to_string(),
+            profile: "pocket48".to_string(),
+            saved_at_ms: now_ms(),
+            ..Default::default()
+        };
+        account::apply_profile(&mut session, &outcome.profile);
+        let (key, identity) = {
+            let mut store = store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.set_login(session)?;
+            (account_unread_key(&store), account_user_identity(&store))
+        };
+        room_alerts.reset();
+        unread.set_active_account_with_identity(key, identity);
         room_cache.clear_account_caches();
         let store = store
             .lock()
@@ -1054,15 +1127,17 @@ impl Desktop48Backend {
         token: String,
         mobile: Option<String>,
     ) -> Result<Account, String> {
-        let (api, store, unread, room_cache) = this.with(|backend| -> Result<_, String> {
-            backend.state.as_ref().map_err(|error| error.clone())?;
-            Ok((
-                backend.api()?,
-                backend.account.clone(),
-                backend.unread.clone(),
-                backend.room_cache.clone(),
-            ))
-        })?;
+        let (api, store, unread, room_cache, room_alerts) =
+            this.with(|backend| -> Result<_, String> {
+                backend.state.as_ref().map_err(|error| error.clone())?;
+                Ok((
+                    backend.api()?,
+                    backend.account.clone(),
+                    backend.unread.clone(),
+                    backend.room_cache.clone(),
+                    backend.room_alerts.clone(),
+                ))
+            })?;
         let outcome =
             pocket_auth::login_by_token(&api.client, &api.gate, &api.device_id, &token).await?;
         let mut session = StoredSession {
@@ -1074,14 +1149,15 @@ impl Desktop48Backend {
             ..Default::default()
         };
         account::apply_profile(&mut session, &outcome.profile);
-        let key = {
+        let (key, identity) = {
             let mut store = store
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             store.set_login(session)?;
-            account_unread_key(&store)
+            (account_unread_key(&store), account_user_identity(&store))
         };
-        unread.set_active_account(key);
+        room_alerts.reset();
+        unread.set_active_account_with_identity(key, identity);
         room_cache.clear_account_caches();
         let store = store
             .lock()
@@ -1127,6 +1203,9 @@ impl Desktop48Backend {
                     };
                     if let Ok(mut state) = store.lock() {
                         let _ = state.apply_refresh(&existing, &profile);
+                        let key = account_unread_key(&state);
+                        let id = account_user_identity(&state);
+                        unread.set_active_account_with_identity(key, id);
                     }
                 }
                 Ok(result.into())
@@ -1140,6 +1219,7 @@ impl Desktop48Backend {
                 identity::clear_im_key();
                 rooms.reset();
                 this.with(|backend| {
+                    backend.room_alerts.reset();
                     backend
                         .live_chats
                         .lock()
@@ -1147,7 +1227,7 @@ impl Desktop48Backend {
                         .disconnect_all();
                 });
                 room_cache.clear_account_caches();
-                unread.set_active_account(None);
+                unread.set_active_account_with_identity(None, None);
                 Ok(VerifyResult {
                     valid: false,
                     message,
@@ -1188,6 +1268,7 @@ impl Desktop48Backend {
                 identity::clear_im_key();
                 rooms.reset();
                 this.with(|backend| {
+                    backend.room_alerts.reset();
                     backend
                         .live_chats
                         .lock()
@@ -1195,7 +1276,7 @@ impl Desktop48Backend {
                         .disconnect_all();
                 });
                 room_cache.clear_account_caches();
-                unread.set_active_account(None);
+                unread.set_active_account_with_identity(None, None);
                 Err(message)
             }
             Err(PocketActionError::Failed(message)) => Err(message),
@@ -1245,6 +1326,7 @@ impl Desktop48Backend {
                 identity::clear_im_key();
                 rooms.reset();
                 this.with(|backend| {
+                    backend.room_alerts.reset();
                     backend
                         .live_chats
                         .lock()
@@ -1252,7 +1334,7 @@ impl Desktop48Backend {
                         .disconnect_all();
                 });
                 room_cache.clear_account_caches();
-                unread.set_active_account(None);
+                unread.set_active_account_with_identity(None, None);
                 Err(message)
             }
             Err(PocketActionError::Failed(message)) => Err(message),
@@ -1303,6 +1385,7 @@ impl Desktop48Backend {
                 identity::clear_im_key();
                 rooms.reset();
                 this.with(|backend| {
+                    backend.room_alerts.reset();
                     backend
                         .live_chats
                         .lock()
@@ -1310,7 +1393,7 @@ impl Desktop48Backend {
                         .disconnect_all();
                 });
                 room_cache.clear_account_caches();
-                unread.set_active_account(None);
+                unread.set_active_account_with_identity(None, None);
                 return Err(message);
             }
             Err(PocketActionError::Failed(message)) => return Err(message),
@@ -1364,7 +1447,7 @@ impl Desktop48Backend {
                 if next.nickname.trim().is_empty() {
                     next.nickname = target.nickname.clone();
                 }
-                let (account, key) = {
+                let (account, key, identity) = {
                     let mut store = store
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1372,12 +1455,14 @@ impl Desktop48Backend {
                     (
                         account_from_store(&store, String::new()),
                         account_unread_key(&store),
+                        account_user_identity(&store),
                     )
                 };
                 identity::clear_post_key();
                 identity::clear_im_key();
                 rooms.reset();
                 this.with(|backend| {
+                    backend.room_alerts.reset();
                     backend
                         .live_chats
                         .lock()
@@ -1385,7 +1470,7 @@ impl Desktop48Backend {
                         .disconnect_all();
                 });
                 room_cache.clear_account_caches();
-                unread.set_active_account(key);
+                unread.set_active_account_with_identity(key, identity);
                 Ok(account)
             }
             Err(PocketActionError::Invalid(message)) => {
@@ -1397,6 +1482,7 @@ impl Desktop48Backend {
                 identity::clear_im_key();
                 rooms.reset();
                 this.with(|backend| {
+                    backend.room_alerts.reset();
                     backend
                         .live_chats
                         .lock()
@@ -1404,7 +1490,7 @@ impl Desktop48Backend {
                         .disconnect_all();
                 });
                 room_cache.clear_account_caches();
-                unread.set_active_account(None);
+                unread.set_active_account_with_identity(None, None);
                 Err(message)
             }
             Err(PocketActionError::Failed(message)) => Err(message),
@@ -1713,11 +1799,14 @@ impl Desktop48Backend {
         Ok(items.into_iter().map(DiagnoseItem::from).collect())
     }
 
-    /// Clear room/unread/live-chat state after the active account changed.
+    /// Clear room/unread/live-chat/dress-up state after the active account changed.
     fn after_account_changed(&mut self) {
         identity::clear_post_key();
         identity::clear_im_key();
+        pocket_auth::clear_dress_up_cache();
+        pocket_bubble_skin::reset_room_bubble_skin_cache();
         self.rooms.reset();
+        self.room_alerts.reset();
         self.live_chats
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1866,7 +1955,14 @@ impl Desktop48Backend {
         server_id: String,
         force: Option<bool>,
     ) -> Result<RoomServerDetail, String> {
-        let auth = Self::room_auth_with_icons(this)?;
+        let (auth, account, unread, room_alerts) = this.with(|backend| -> Result<_, String> {
+            Ok((
+                Self::room_auth_with_icons(this.clone())?,
+                backend.account.clone(),
+                backend.unread.clone(),
+                backend.room_alerts.clone(),
+            ))
+        })?;
         let detail = auth
             .cache
             .detail(
@@ -1878,6 +1974,9 @@ impl Desktop48Backend {
                 force.unwrap_or(false),
             )
             .await?;
+        if !pocket_token_unchanged(&account, &auth.token) {
+            return Err("登录状态已变更，请重试".to_string());
+        }
         // server/detail 拿到的图标一并进落盘缓存：左列头像不必等分区列表回包。
         // serverIcon 缺失时按旧版口径回退 serverDefaultIcon。
         let icon_server = if detail.server_id.is_empty() {
@@ -1891,6 +1990,15 @@ impl Desktop48Backend {
             detail.server_icon.as_str()
         };
         auth.icons.remember(icon_server, icon, now_ms());
+        let mut names_updated = false;
+        for ch in &detail.channels {
+            if unread.remember_channel_name(&ch.channel_id, &ch.channel_name) {
+                names_updated = true;
+            }
+        }
+        if names_updated {
+            room_alerts.refresh_notify_flags(&unread.push_targets());
+        }
         Ok(detail.into())
     }
 
@@ -1986,16 +2094,76 @@ impl Desktop48Backend {
         Ok(found)
     }
 
+    /// 统一房间频道状态查询（`room/info`）：单出口返回 `ok` / `gated` / `missing`，并同步未读与小房间解锁态。
+    pub async fn inspect_room_channel(
+        this: Instance<Desktop48Backend>,
+        channel_id: String,
+        force: Option<bool>,
+    ) -> Result<RoomChannelStateDto, String> {
+        let (api, token, cache, account, unread, room_alerts) =
+            this.with(|backend| -> Result<_, String> {
+                let (api, token, cache) = Self::room_auth_with_cache(this.clone())?;
+                Ok((
+                    api,
+                    token,
+                    cache,
+                    backend.account.clone(),
+                    backend.unread.clone(),
+                    backend.room_alerts.clone(),
+                ))
+            })?;
+        let state = cache
+            .inspect_room_channel(
+                &api.client,
+                &api.gate,
+                &api.device_id,
+                &token,
+                &channel_id,
+                force.unwrap_or(false),
+            )
+            .await?;
+        if !pocket_token_unchanged(&account, &token) {
+            return Err("登录状态已变更，请重试".to_string());
+        }
+        sync_inspected_channel_state(&unread, &room_alerts, &channel_id, &state);
+        Ok(state.into())
+    }
+
     /// Current account's room permissions and message-board state (`room/info`).
     pub async fn room_permissions(
         this: Instance<Desktop48Backend>,
         channel_id: String,
     ) -> Result<Option<RoomPermission>, String> {
-        let (api, token, cache) = Self::room_auth_with_cache(this)?;
-        Ok(cache
-            .permissions(&api.client, &api.gate, &api.device_id, &token, &channel_id)
-            .await?
-            .map(RoomPermission::from))
+        let (api, token, cache, account, unread, room_alerts) =
+            this.with(|backend| -> Result<_, String> {
+                let (api, token, cache) = Self::room_auth_with_cache(this.clone())?;
+                Ok((
+                    api,
+                    token,
+                    cache,
+                    backend.account.clone(),
+                    backend.unread.clone(),
+                    backend.room_alerts.clone(),
+                ))
+            })?;
+        let state = cache
+            .inspect_room_channel(
+                &api.client,
+                &api.gate,
+                &api.device_id,
+                &token,
+                &channel_id,
+                false,
+            )
+            .await?;
+        if !pocket_token_unchanged(&account, &token) {
+            return Err("登录状态已变更，请重试".to_string());
+        }
+        sync_inspected_channel_state(&unread, &room_alerts, &channel_id, &state);
+        Ok(match state {
+            room_read::RoomChannelState::Ok { permission, .. } => Some(permission.into()),
+            _ => None,
+        })
     }
 
     /// Read one page of real room messages.
@@ -2049,7 +2217,7 @@ impl Desktop48Backend {
         msg_id_client: String,
         msg_time: i64,
     ) -> Result<(), String> {
-        let (api, token) = Self::room_auth(this)?;
+        let (api, token, cache) = Self::room_auth_with_cache(this)?;
         room_read::delete_room_message(
             &api.client,
             &api.gate,
@@ -2059,7 +2227,9 @@ impl Desktop48Backend {
             &msg_id_client,
             msg_time,
         )
-        .await
+        .await?;
+        cache.invalidate_room_info(Some(&channel_id));
+        Ok(())
     }
 
     /// Open an explicit QChat connection for one room channel (receive-only).
@@ -2067,6 +2237,8 @@ impl Desktop48Backend {
         this: Instance<Desktop48Backend>,
         server_id: String,
         channel_id: String,
+        read_only: bool,
+        force_reconnect: Option<bool>,
     ) -> Result<RoomRealtimeStatus, String> {
         if server_id.trim().is_empty() || channel_id.trim().is_empty() {
             return Err("缺少房间服务器或频道 ID".to_string());
@@ -2074,7 +2246,14 @@ impl Desktop48Backend {
         let rooms = this.with(|backend| backend.rooms.clone());
         let (api, token) = Self::room_auth(this)?;
         Ok(rooms
-            .connect_realtime(&api, &token, &server_id, &channel_id)
+            .connect_realtime_with_options(
+                &api,
+                &token,
+                &server_id,
+                &channel_id,
+                read_only,
+                force_reconnect.unwrap_or(false),
+            )
             .await?
             .into())
     }
@@ -2115,13 +2294,20 @@ impl Desktop48Backend {
                 backend.rooms.clone(),
             ))
         })?;
-        let cooldown_ms = cache
+        let permission = cache
             .permissions(&api.client, &api.gate, &api.device_id, &token, &channel_id)
             .await
             .ok()
-            .flatten()
-            .map(|permission| permission.cd_time.max(0) as u64)
+            .flatten();
+        let cooldown_ms = permission
+            .as_ref()
+            .map(|p| p.cd_time.max(0) as u64)
             .unwrap_or(0);
+        let owner_id = permission.as_ref().map(|p| p.owner_id).filter(|id| *id > 0);
+        let meta_bubble_id = permission
+            .as_ref()
+            .map(|p| p.bubble_id.clone())
+            .unwrap_or_default();
         let reply = reply.map(|target| {
             let gift_name = target.gift_name.trim().to_string();
             room_send::ReplyTarget {
@@ -2147,9 +2333,213 @@ impl Desktop48Backend {
                 &text,
                 reply,
                 cooldown_ms,
+                owner_id,
+                &meta_bubble_id,
             )
             .await?;
         Ok(send_result(sent))
+    }
+
+    fn gift_parts(this: Instance<Desktop48Backend>) -> Result<GiftParts, String> {
+        let (api, account, data_dir) = this.with(|backend| -> Result<_, String> {
+            backend.state.as_ref().map_err(|error| error.clone())?;
+            Ok((
+                backend.api()?,
+                backend.account.clone(),
+                backend.data_dir.clone(),
+            ))
+        })?;
+        let token = {
+            let store = account
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store
+                .session()
+                .map(|session| session.token.clone())
+                .ok_or_else(|| "尚未登录账号".to_string())?
+        };
+        Ok((api, account, data_dir, token))
+    }
+
+    /// 直播礼物目录。
+    pub async fn pocket_get_live_gifts(
+        this: Instance<Desktop48Backend>,
+        live_id: String,
+    ) -> Result<LiveGiftCatalog, String> {
+        let (api, account, data_dir, token) = Self::gift_parts(this.clone())?;
+        let result = {
+            let pocket = pocket_gift::GiftPocket::new(&api, &account, Path::new(&data_dir));
+            pocket_gift::get_live_gifts(&pocket, &live_id).await
+        };
+        Ok(settle_pocket_result(this, &account, &token, result)?.into())
+    }
+
+    /// 当前账号钱包余额（鸡腿）。
+    pub async fn pocket_get_live_gift_balance(
+        this: Instance<Desktop48Backend>,
+        account_key: String,
+    ) -> Result<Option<f64>, String> {
+        let (api, account, data_dir, token) = Self::gift_parts(this.clone())?;
+        let result = {
+            let pocket = pocket_gift::GiftPocket::new(&api, &account, Path::new(&data_dir));
+            pocket_gift::get_live_gift_balance(&pocket, &account_key).await
+        };
+        settle_pocket_result(this, &account, &token, result)
+    }
+
+    /// 直播礼物数量规则。
+    pub async fn pocket_get_live_gift_quantities(
+        this: Instance<Desktop48Backend>,
+        gift_id: String,
+    ) -> Result<GiftQuantities, String> {
+        let (api, account, data_dir, token) = Self::gift_parts(this.clone())?;
+        let result = {
+            let pocket = pocket_gift::GiftPocket::new(&api, &account, Path::new(&data_dir));
+            pocket_gift::get_live_gift_quantities(&pocket, &gift_id).await
+        };
+        Ok(settle_pocket_result(this, &account, &token, result)?.into())
+    }
+
+    /// 直播送礼（结果不明时返回待核对记录并锁定本账号后续赠送）。
+    pub async fn pocket_send_live_gift(
+        this: Instance<Desktop48Backend>,
+        order: LiveGiftOrder,
+    ) -> Result<GiftSendResult, String> {
+        let (api, account, data_dir, token) = Self::gift_parts(this.clone())?;
+        let result = {
+            let pocket = pocket_gift::GiftPocket::new(&api, &account, Path::new(&data_dir));
+            pocket_gift::send_live_gift(&pocket, order.into()).await
+        };
+        let value = settle_pocket_result(this, &account, &token, result)?;
+        Ok(gift_send_result(value))
+    }
+
+    /// 房间礼物目录（按 room/info 的房主与 sendGift 权限过滤）。
+    pub async fn pocket_get_room_gifts(
+        this: Instance<Desktop48Backend>,
+        channel_id: String,
+    ) -> Result<RoomGiftCatalog, String> {
+        let (api, account, data_dir, token) = Self::gift_parts(this.clone())?;
+        let cache = this.with(|backend| -> Result<_, String> { Ok(backend.room_cache.clone()) })?;
+        let result = {
+            let pocket = pocket_gift::GiftPocket::new(&api, &account, Path::new(&data_dir));
+            pocket_gift::get_room_gifts(&cache, &pocket, &channel_id).await
+        };
+        Ok(settle_pocket_result(this, &account, &token, result)?.into())
+    }
+
+    /// 房间礼物数量档位。
+    pub async fn pocket_get_room_gift_quantities(
+        this: Instance<Desktop48Backend>,
+        gift_id: String,
+    ) -> Result<GiftQuantities, String> {
+        let _ = this;
+        Ok(pocket_gift::get_room_gift_quantities(&gift_id)?.into())
+    }
+
+    /// 房间送礼。
+    pub async fn pocket_send_room_gift(
+        this: Instance<Desktop48Backend>,
+        order: RoomGiftOrder,
+    ) -> Result<GiftSendResult, String> {
+        let (api, account, data_dir, token) = Self::gift_parts(this.clone())?;
+        let cache = this.with(|backend| -> Result<_, String> { Ok(backend.room_cache.clone()) })?;
+        let result = {
+            let pocket = pocket_gift::GiftPocket::new(&api, &account, Path::new(&data_dir));
+            pocket_gift::send_room_gift(&cache, &pocket, order.into()).await
+        };
+        let value = settle_pocket_result(this, &account, &token, result)?;
+        Ok(gift_send_result(value))
+    }
+
+    /// 待核对的赠送记录（不存在返回 null）。
+    pub async fn pocket_get_live_gift_review(
+        this: Instance<Desktop48Backend>,
+        account_key: String,
+    ) -> Result<Option<GiftPendingReview>, String> {
+        let (api, account, data_dir, token) = Self::gift_parts(this.clone())?;
+        let result = {
+            let pocket = pocket_gift::GiftPocket::new(&api, &account, Path::new(&data_dir));
+            pocket_gift::get_live_gift_review(&pocket, &account_key)
+        };
+        let settled = settle_pocket_result(this, &account, &token, result)?;
+        Ok(settled.as_ref().map(GiftPendingReview::from))
+    }
+
+    /// 用户核对后显式解除待确认锁定。
+    pub async fn pocket_clear_live_gift_review(
+        this: Instance<Desktop48Backend>,
+        account_key: String,
+        review_id: String,
+    ) -> Result<(), String> {
+        let (api, account, data_dir, token) = Self::gift_parts(this.clone())?;
+        let result = {
+            let pocket = pocket_gift::GiftPocket::new(&api, &account, Path::new(&data_dir));
+            pocket_gift::clear_live_gift_review(&pocket, &account_key, &review_id)
+        };
+        settle_pocket_result(this, &account, &token, result)
+    }
+
+    /// 理性消费提醒：返回文案表示需确认，null 表示可直接赠送。
+    pub async fn pocket_check_gift_consume_reminder(
+        this: Instance<Desktop48Backend>,
+        account_key: String,
+    ) -> Result<Option<String>, String> {
+        let (api, account, data_dir, token) = Self::gift_parts(this.clone())?;
+        let result = {
+            let pocket = pocket_gift::GiftPocket::new(&api, &account, Path::new(&data_dir));
+            pocket_gift::get_gift_consume_reminder(&pocket, &account_key).await
+        };
+        settle_pocket_result(this, &account, &token, result)
+    }
+
+    /// 用户勾选今日不再提醒。
+    pub async fn pocket_remember_gift_consume_reminder(
+        this: Instance<Desktop48Backend>,
+        account_key: String,
+    ) -> Result<(), String> {
+        let (api, account, data_dir, token) = Self::gift_parts(this.clone())?;
+        let result = {
+            let pocket = pocket_gift::GiftPocket::new(&api, &account, Path::new(&data_dir));
+            pocket_gift::remember_gift_consume_reminder(&pocket, &account_key)
+        };
+        settle_pocket_result(this, &account, &token, result)
+    }
+
+    /// QChat 24/16 历史消息（只读预览）：直接建立一次性只读连接读取，不订阅推送、不解除门禁。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pocket_room_qchat_history(
+        this: Instance<Desktop48Backend>,
+        server_id: String,
+        channel_id: String,
+        begin_time: i64,
+        end_time: i64,
+        exclude_msg_id: String,
+        limit: i64,
+        reverse: bool,
+    ) -> Result<RoomQChatHistoryPage, String> {
+        let rooms = this.with(|backend| backend.rooms.clone());
+        let (api, token) = Self::room_auth(this)?;
+        let query = serde_json::json!({
+            "serverId": server_id,
+            "channelId": channel_id,
+            "beginTime": begin_time.max(0) as u64,
+            "endTime": end_time.max(0) as u64,
+            "excludeMsgId": exclude_msg_id,
+            "limit": limit.max(1) as u64,
+            "reverse": reverse,
+        });
+        let client = rooms.shared_client(&api, &token).await?;
+        let page = room_qchat_dev::fetch_history(&client, query).await?;
+        Ok(RoomQChatHistoryPage {
+            messages: page
+                .messages
+                .iter()
+                .map(|raw| RoomMessage::from(room_read::message_from_qchat(raw)))
+                .collect(),
+            has_more: page.has_more,
+            next_time: page.next_time,
+        })
     }
 
     /// 当前激活账号的未读快照（rooms 只含未读 > 0 的关注成员；previews 为各频道最新一条）。
@@ -2234,6 +2624,22 @@ impl Desktop48Backend {
         })
     }
 
+    /// 一键清空当前账号全部房间未读并逐频道对齐水位。
+    pub async fn mark_all_read(
+        this: Instance<Desktop48Backend>,
+    ) -> Result<MarkAllReadResult, String> {
+        let (api, account, token) = Self::pocket_auth_with_account(this.clone())?;
+        let (unread, followed) = this.with(|backend| -> Result<_, String> {
+            backend.state.as_ref().map_err(|error| error.clone())?;
+            Ok((backend.unread.clone(), backend.rooms.clone()))
+        })?;
+        let _ = followed;
+        let result = unread
+            .mark_all_read(&api.client, &api.gate, &api.device_id, &token)
+            .await;
+        Ok(settle_pocket_result(this.clone(), &account, &token, result)?.into())
+    }
+
     /// 查询 / 按需发现某成员的小房间频道（暗号或门禁频道）；未发现返回 `null`。
     /// `force = true` 用于旧频道失效后的立刻重新枚举，否则走 server 级 30 分钟间隔。
     pub async fn refresh_small_channel(
@@ -2271,26 +2677,230 @@ impl Desktop48Backend {
         }))
     }
 
-    /// 小房间暗号问题；正常回包 / 无暗号返回 `null`。
-    pub async fn room_question(
+    /// 作废成员的小房间缓存归属（频道刚失效时供前端主动清理并重探）。
+    pub fn invalidate_small_channel(&self, user_id: i64) -> bool {
+        self.unread.invalidate_small_channel(user_id)
+    }
+
+    /// 设置某成员的大房间 / 小房间 / 个人开播提醒偏好（首次开启小房间提醒会强制复核服务端解锁态）。
+    pub async fn set_room_alerts(
         this: Instance<Desktop48Backend>,
-        channel_id: String,
-    ) -> Result<Option<RoomQuestion>, String> {
-        let (api, account) = this.with(|backend| -> Result<_, String> {
+        account_key: String,
+        user_id: i64,
+        prefs: RoomAlertPrefs,
+    ) -> Result<(), String> {
+        let (api, account, unread, cache, room_alerts) =
+            this.with(|backend| -> Result<_, String> {
+                backend.state.as_ref().map_err(|error| error.clone())?;
+                Ok((
+                    backend.api()?,
+                    backend.account.clone(),
+                    backend.unread.clone(),
+                    backend.room_cache.clone(),
+                    backend.room_alerts.clone(),
+                ))
+            })?;
+        let token = {
+            let store = account
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !account_key.trim().is_empty() {
+                check_pocket_owner(&store, Some(account_key.trim()))?;
+            }
+            store.token()?
+        };
+        let already_enabled = unread
+            .room_alert_preferences(user_id)
+            .and_then(|old| old.small)
+            .unwrap_or(false);
+        if prefs.small == Some(true) && !already_enabled {
+            let Some((server_id, channel_id)) = unread.small_alert_channel(user_id) else {
+                return Err("请先解锁该成员的小房间".to_string());
+            };
+            let state = cache
+                .inspect_room_channel(
+                    &api.client,
+                    &api.gate,
+                    &api.device_id,
+                    &token,
+                    &channel_id,
+                    true,
+                )
+                .await?;
+            if !pocket_token_unchanged(&account, &token) {
+                return Err("登录状态已变更，请重试".to_string());
+            }
+            sync_inspected_channel_state(&unread, &room_alerts, &channel_id, &state);
+            let unlocked = matches!(
+                &state,
+                room_read::RoomChannelState::Ok {
+                    permission,
+                    closed: false
+                } if (permission.server_id.is_empty() || permission.server_id == server_id)
+                    && (permission.owner_id <= 0 || permission.owner_id == user_id)
+            );
+            if !unlocked {
+                return Err("请先解锁该成员的小房间".to_string());
+            }
+        }
+        unread.set_room_alerts(
+            user_id,
+            PocketRoomAlerts {
+                room: prefs.room,
+                small: prefs.small,
+                live: prefs.live,
+            },
+        )?;
+        room_alerts.refresh_notify_flags(&unread.push_targets());
+        Ok(())
+    }
+
+    /// 获取当前已开启至少一项通知的成员列表（含成员姓名与小房间解锁态）。
+    pub fn room_alert_members(&self) -> Vec<RoomAlertMember> {
+        let db = self.state.as_ref().ok().map(|s| s.production.database());
+        self.unread
+            .room_alert_members()
+            .into_iter()
+            .map(|entry| {
+                let name = if !entry.name.trim().is_empty() {
+                    entry.name
+                } else {
+                    db.and_then(|database| database.member_display_name(entry.user_id))
+                        .unwrap_or_else(|| format!("成员 {}", entry.user_id))
+                };
+                RoomAlertMember {
+                    user_id: entry.user_id,
+                    name,
+                    small_unlocked: entry.small_unlocked,
+                }
+            })
+            .collect()
+    }
+
+    /// 标记当前正在浏览并贴底的房间（`user_id = None` 表示离开房间）；返回是否有缓冲落入未读。
+    pub fn set_room_viewing(&self, user_id: Option<i64>, kind: Option<String>) -> bool {
+        self.unread
+            .set_viewing(user_id, kind.as_deref().unwrap_or("room"))
+    }
+
+    /// 周期性推进后台 QChat 提醒订阅、消息合并队列与个人开播检测。
+    pub async fn tick_room_alerts(
+        this: Instance<Desktop48Backend>,
+        main_window_focused: bool,
+    ) -> Result<RoomAlertTickResult, String> {
+        let (api, account, unread, cache, rooms, room_alerts, member_names) =
+            this.with(|backend| -> Result<_, String> {
+                let state = backend.state.as_ref().map_err(|error| error.clone())?;
+                let db = state.production.database();
+                let mut names = HashMap::new();
+                for target in backend.unread.push_targets() {
+                    if let Some(name) = db.member_display_name(target.user_id) {
+                        names.insert(target.user_id, name);
+                    }
+                }
+                Ok((
+                    backend.api()?,
+                    backend.account.clone(),
+                    backend.unread.clone(),
+                    backend.room_cache.clone(),
+                    backend.rooms.clone(),
+                    backend.room_alerts.clone(),
+                    names,
+                ))
+            })?;
+        let token = {
+            let store = account
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.session().map(|s| s.token.clone()).unwrap_or_default()
+        };
+        if token.trim().is_empty() {
+            return Ok(RoomAlertTickResult::default());
+        }
+        let (notices, unread_changed) = room_alerts
+            .tick(
+                &api,
+                &token,
+                &member_names,
+                &cache,
+                &unread,
+                &rooms,
+                main_window_focused,
+            )
+            .await;
+        if !pocket_token_unchanged(&account, &token) {
+            // 旧 tick 可能刚用旧 token 建回共享会话；只清理仍属于旧 token 的连接，不碰新账号。
+            rooms.reset_if_token(&token);
+            cache.clear_account_caches();
+            return Ok(RoomAlertTickResult::default());
+        }
+        Ok(RoomAlertTickResult {
+            notices: notices.into_iter().map(RoomAlertNotice::from).collect(),
+            unread_changed,
+        })
+    }
+
+    /// 用户点击系统通知后解析跳转目标（小房间通知强制复核门禁与关闭态）。
+    pub async fn resolve_room_alert_click(
+        this: Instance<Desktop48Backend>,
+        notification_id: String,
+    ) -> Result<Option<RoomAlertClickRoute>, String> {
+        let (api, account, cache, room_alerts) = this.with(|backend| -> Result<_, String> {
             backend.state.as_ref().map_err(|error| error.clone())?;
-            Ok((backend.api()?, backend.account.clone()))
+            Ok((
+                backend.api()?,
+                backend.account.clone(),
+                backend.room_cache.clone(),
+                backend.room_alerts.clone(),
+            ))
         })?;
         let token = {
             let store = account
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            store.token()?
+            store.session().map(|s| s.token.clone())
         };
-        Ok(
-            room_read::room_question(&api.client, &api.gate, &api.device_id, &token, &channel_id)
-                .await?
-                .map(RoomQuestion::from),
-        )
+        let resolved = room_alerts
+            .resolve_click(&notification_id, Some(&api), token.as_deref(), &cache)
+            .await;
+        Ok(resolved.map(RoomAlertClickRoute::from))
+    }
+
+    /// 生成一条开发验证用测试通知。
+    pub fn send_test_room_alert(
+        &self,
+        user_id: i64,
+        kind: Option<String>,
+        name: Option<String>,
+    ) -> Result<RoomAlertNotice, String> {
+        let db = self.state.as_ref().ok().map(|s| s.production.database());
+        let notice = self.room_alerts.build_test_notification(
+            &self.unread,
+            &self.room_cache,
+            db,
+            user_id,
+            kind.as_deref().unwrap_or("room"),
+            name.as_deref().unwrap_or(""),
+        );
+        Ok(notice.into())
+    }
+    /// 小房间暗号问题；正常回包 / 无暗号返回 `null`。
+    pub async fn room_question(
+        this: Instance<Desktop48Backend>,
+        channel_id: String,
+    ) -> Result<Option<RoomQuestion>, String> {
+        let (api, token, cache) = Self::room_auth_with_cache(this)?;
+        Ok(cache
+            .inspect_question(
+                &api.client,
+                &api.gate,
+                &api.device_id,
+                &token,
+                &channel_id,
+                false,
+            )
+            .await?
+            .map(RoomQuestion::from))
     }
 
     /// 小房间门禁定性；无门禁返回 `null`。
@@ -2298,21 +2908,18 @@ impl Desktop48Backend {
         this: Instance<Desktop48Backend>,
         channel_id: String,
     ) -> Result<Option<RoomGate>, String> {
-        let (api, account) = this.with(|backend| -> Result<_, String> {
-            backend.state.as_ref().map_err(|error| error.clone())?;
-            Ok((backend.api()?, backend.account.clone()))
-        })?;
-        let token = {
-            let store = account
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            store.token()?
-        };
-        Ok(
-            room_read::room_gate(&api.client, &api.gate, &api.device_id, &token, &channel_id)
-                .await?
-                .map(RoomGate::from),
-        )
+        let (api, token, cache) = Self::room_auth_with_cache(this)?;
+        Ok(cache
+            .inspect_gate(
+                &api.client,
+                &api.gate,
+                &api.device_id,
+                &token,
+                &channel_id,
+                false,
+            )
+            .await?
+            .map(RoomGate::from))
     }
 
     /// 提交小房间暗号；服务端校验通过才返回 `ok = true`。
@@ -2322,18 +2929,8 @@ impl Desktop48Backend {
         question_id: String,
         answer: String,
     ) -> Result<RoomAnswerResult, String> {
-        let _ = channel_id;
-        let (api, account) = this.with(|backend| -> Result<_, String> {
-            backend.state.as_ref().map_err(|error| error.clone())?;
-            Ok((backend.api()?, backend.account.clone()))
-        })?;
-        let token = {
-            let store = account
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            store.token()?
-        };
-        Ok(room_read::check_room_answer(
+        let (api, token, cache) = Self::room_auth_with_cache(this)?;
+        let result = room_read::check_room_answer(
             &api.client,
             &api.gate,
             &api.device_id,
@@ -2341,8 +2938,11 @@ impl Desktop48Backend {
             &question_id,
             &answer,
         )
-        .await?
-        .into())
+        .await?;
+        if result.ok {
+            cache.invalidate_room_info(Some(&channel_id));
+        }
+        Ok(result.into())
     }
 
     /// 私信会话第一页 / 下一页；`last_time` 省略 = 第一页。
@@ -2580,6 +3180,71 @@ impl Desktop48Backend {
         Ok(albums::fetch_music_albums(&api).await?.into())
     }
 
+    /// 读取当前生效的远程紧急开关配置快照（fail-open）。
+    pub fn remote_config_snapshot(&self) -> RemoteConfigSnapshotDto {
+        self.remote_config.snapshot().into()
+    }
+
+    /// 异步拉取最新远程配置并写回本地缓存（临时/测试目录跳过外网请求）。
+    pub async fn refresh_remote_config(
+        this: Instance<Desktop48Backend>,
+    ) -> RemoteConfigSnapshotDto {
+        let (store, allow_fetch) = this.with(|backend| {
+            (
+                backend.remote_config.clone(),
+                backend.allow_remote_config_fetch,
+            )
+        });
+        if !allow_fetch {
+            return store.snapshot().into();
+        }
+        let client = match reqwest::Client::builder()
+            .timeout(remote_config::REMOTE_CONFIG_TIMEOUT)
+            .user_agent(format!("Desktop48/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+        {
+            Ok(client) => client,
+            Err(_) => return store.snapshot().into(),
+        };
+        store.refresh(&client).await.into()
+    }
+
+    /// 拉取口袋48 官方视频列表（免登录公开只读）。
+    pub async fn fetch_official_videos(
+        this: Instance<Desktop48Backend>,
+        ctime: i64,
+        type_id: i64,
+        group_id: i64,
+        limit: i64,
+    ) -> Result<OfficialVideoPageDto, String> {
+        let api = this.with(|backend| backend.api())?;
+        Ok(
+            videos::fetch_official_videos(&api, ctime, type_id, group_id, limit)
+                .await?
+                .into(),
+        )
+    }
+
+    /// 拉取口袋48 官方视频详情（含直连 MP4 地址）。
+    pub async fn fetch_official_video_detail(
+        this: Instance<Desktop48Backend>,
+        res_id: String,
+    ) -> Result<OfficialVideoDetailDto, String> {
+        let api = this.with(|backend| backend.api())?;
+        Ok(videos::fetch_official_video_detail(&api, &res_id)
+            .await?
+            .into())
+    }
+
+    /// 拉取 SNH48 官网精选视频列表（JSONP，外部浏览器播放）。
+    pub async fn fetch_official_site_videos(
+        this: Instance<Desktop48Backend>,
+        gid: i64,
+    ) -> Result<OfficialSiteVideoGroupDataDto, String> {
+        let api = this.with(|backend| backend.api())?;
+        Ok(videos::fetch_official_site_videos(&api, gid).await?.into())
+    }
+
     /// 下载一张房间/相册远程图片到系统下载目录（或设置里的 downloadDirectory）。
     pub async fn download_image(
         this: Instance<Desktop48Backend>,
@@ -2616,7 +3281,7 @@ impl Desktop48Backend {
             .map_err(|error| format!("图片下载失败：{error}"))?;
         let response = client
             .get(&url)
-            .header("User-Agent", "Desktop48-lite/0.3.0")
+            .header("User-Agent", "Desktop48-Native/0.3.0")
             .send()
             .await
             .map_err(|error| format!("图片下载失败：{error}"))?;
@@ -2781,10 +3446,11 @@ impl Desktop48Backend {
     /// 建立（或替换）一个直播聊天室连接；非阻塞，状态由 poll 返回。
     pub async fn connect_live_chatroom(
         this: Instance<Desktop48Backend>,
-        _live_id: String,
+        live_id: String,
         chatroom_id: String,
     ) -> Result<LiveChatroomBatch, String> {
         let chatroom_id = chatroom_id.trim().to_string();
+        let live_id_trimmed = live_id.trim().to_string();
         if chatroom_id.is_empty()
             || chatroom_id.len() > 32
             || !chatroom_id.chars().all(|ch| ch.is_ascii_digit())
@@ -2814,7 +3480,13 @@ impl Desktop48Backend {
             package_name: "com.pocket.snh48.activity".to_string(),
         };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let client = Arc::new(NimChatroomClient::new(options, tx.clone()));
+        let trace_room = chatroom_id.clone();
+        let trace_live = live_id_trimmed.clone();
+        let client = Arc::new(
+            NimChatroomClient::new(options, tx.clone()).with_message_trace(move |trace| {
+                pocket_capture::capture_message_trace(&trace_room, &trace_live, &trace);
+            }),
+        );
         let task_client = client.clone();
         let task_tx = tx.clone();
         tokio::spawn(async move {
@@ -2830,8 +3502,10 @@ impl Desktop48Backend {
         guard.rooms.insert(
             chatroom_id,
             LiveChatRoom {
+                live_id: live_id_trimmed,
                 client,
                 events: rx,
+                injected: Vec::new(),
                 status: "connecting".to_string(),
                 connected: false,
                 notices: Vec::new(),
@@ -2860,7 +3534,7 @@ impl Desktop48Backend {
                 notices: Vec::new(),
             });
         };
-        let mut messages = Vec::new();
+        let mut messages = std::mem::take(&mut room.injected);
         let mut notices = std::mem::take(&mut room.notices);
         while let Ok(event) = room.events.try_recv() {
             match event {
@@ -2990,6 +3664,214 @@ impl Desktop48Backend {
             .disconnect(chatroom_id.trim());
         Ok(())
     }
+
+    /// 下载并解包直播弹幕气泡皮肤（Rust LRU 缓存 + data URL）。
+    pub async fn pocket_bubble_skin(
+        this: Instance<Desktop48Backend>,
+        url: String,
+    ) -> Result<Option<PocketBubbleSkinDto>, String> {
+        let api = this.with(|backend| backend.api())?;
+        let skin = pocket_bubble_skin::get_pocket_bubble_skin(&api.client, &api.gate, &url).await?;
+        Ok(skin.map(PocketBubbleSkinDto::from))
+    }
+
+    /// 下载并解包房间 QChat 气泡皮肤（同步 DB 表 + LRU 64 缓存 + data URL）。
+    pub async fn pocket_room_bubble_skin(
+        this: Instance<Desktop48Backend>,
+        bubble_id: String,
+    ) -> Result<Option<PocketRoomBubbleSkinDto>, String> {
+        let (api, token) = Self::room_auth(this)?;
+        let skin = pocket_bubble_skin::get_room_bubble_skin(
+            &api.client,
+            &api.gate,
+            &api.device_id,
+            &token,
+            &bubble_id,
+        )
+        .await?;
+        Ok(skin.map(PocketRoomBubbleSkinDto::from))
+    }
+
+    /// 下载并解包直播进场特效 PAG，注册到本地 MediaServer 并返回 `/pag/<token>.pag` URL。
+    pub async fn pocket_entry_effect(
+        this: Instance<Desktop48Backend>,
+        url: String,
+    ) -> Result<Option<String>, String> {
+        let (api, media) =
+            this.with(|backend| -> Result<_, String> { Ok((backend.api()?, backend.media()?)) })?;
+        let Some(pag) =
+            pocket_entry_effect::get_pocket_entry_effect(&api.client, &api.gate, &url).await?
+        else {
+            return Ok(None);
+        };
+        let pag_url = media.register_pag_asset(url.trim(), pag)?;
+        Ok(Some(pag_url))
+    }
+
+    /// 下载并校验直播全屏礼物特效 PAG，注册到本地 MediaServer 并返回渲染载荷。
+    pub async fn pocket_gift_effect(
+        this: Instance<Desktop48Backend>,
+        zip_path: String,
+        zip_md5: Option<String>,
+        play_time: Option<f64>,
+        gift_name: Option<String>,
+    ) -> Result<Option<PocketGiftEffectAssetDto>, String> {
+        let (api, media) =
+            this.with(|backend| -> Result<_, String> { Ok((backend.api()?, backend.media()?)) })?;
+        let request = pocket_gift_effect::PocketGiftEffectRequest {
+            zip_path: zip_path.clone(),
+            zip_md5,
+            play_time,
+            gift_name,
+        };
+        let Some(asset) =
+            pocket_gift_effect::get_pocket_gift_effect(&api.client, &api.gate, &request).await?
+        else {
+            return Ok(None);
+        };
+        let pag_url = media.register_pag_asset(zip_path.trim(), asset.pag)?;
+        Ok(Some(PocketGiftEffectAssetDto {
+            pag_url,
+            play_time: asset.play_time,
+            gift_name: asset.gift_name,
+        }))
+    }
+
+    /// 开发调试：将当前口袋账号 Token 直接写入系统剪贴板（绝不在 DTO 中返回 token 原文）。
+    pub fn dev_copy_pocket_token(&self) -> DevCopyTokenResult {
+        if !cfg!(debug_assertions) {
+            return DevCopyTokenResult {
+                ok: false,
+                reason: "仅调试构建可用".to_string(),
+            };
+        }
+        let token = self
+            .account
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session()
+            .map(|s| s.token.trim().to_string())
+            .unwrap_or_default();
+        if token.is_empty() {
+            return DevCopyTokenResult {
+                ok: false,
+                reason: "当前未登录口袋48账号".to_string(),
+            };
+        }
+        match copy_text_to_system_clipboard(&token) {
+            Ok(()) => DevCopyTokenResult {
+                ok: true,
+                reason: String::new(),
+            },
+            Err(reason) => DevCopyTokenResult { ok: false, reason },
+        }
+    }
+
+    /// 开发调试：列出当前活跃的直播聊天室会话。
+    pub fn dev_list_pocket_chatrooms(&self) -> Vec<DevChatroomSession> {
+        if !cfg!(debug_assertions) {
+            return Vec::new();
+        }
+        let guard = self.live_chats.lock().unwrap_or_else(|p| p.into_inner());
+        let mut items: Vec<DevChatroomSession> = guard
+            .rooms
+            .iter()
+            .map(|(chatroom_id, room)| DevChatroomSession {
+                chatroom_id: chatroom_id.clone(),
+                live_id: room.live_id.clone(),
+                status: room.status.clone(),
+            })
+            .collect();
+        items.sort_by(|a, b| a.chatroom_id.cmp(&b.chatroom_id));
+        items
+    }
+
+    /// 开发调试：向活跃直播聊天室会话注入一条模拟 JSON 报文。
+    pub fn dev_inject_pocket_raw(
+        &self,
+        raw_json: String,
+        chatroom_id: Option<String>,
+    ) -> DevInjectRawResult {
+        if !cfg!(debug_assertions) {
+            return DevInjectRawResult {
+                ok: false,
+                chatroom_id: String::new(),
+                message: "仅调试构建可用".to_string(),
+            };
+        }
+        let parsed: serde_json::Value = match serde_json::from_str::<serde_json::Value>(&raw_json) {
+            Ok(val) if val.is_object() => val,
+            Ok(_) => {
+                return DevInjectRawResult {
+                    ok: false,
+                    chatroom_id: String::new(),
+                    message: "报文必须是 JSON 对象".to_string(),
+                };
+            }
+            Err(err) => {
+                return DevInjectRawResult {
+                    ok: false,
+                    chatroom_id: String::new(),
+                    message: format!("JSON 解析失败：{err}"),
+                };
+            }
+        };
+        let mut guard = self.live_chats.lock().unwrap_or_else(|p| p.into_inner());
+        let target_id = if let Some(requested) = chatroom_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if guard.rooms.contains_key(requested) {
+                requested.to_string()
+            } else {
+                return DevInjectRawResult {
+                    ok: false,
+                    chatroom_id: String::new(),
+                    message: format!("聊天室 {requested} 未连接"),
+                };
+            }
+        } else if guard.rooms.len() == 1 {
+            guard.rooms.keys().next().cloned().unwrap_or_default()
+        } else if guard.rooms.is_empty() {
+            return DevInjectRawResult {
+                ok: false,
+                chatroom_id: String::new(),
+                message: "当前没有已连接的直播聊天室，请先打开一场口袋直播".to_string(),
+            };
+        } else {
+            return DevInjectRawResult {
+                ok: false,
+                chatroom_id: String::new(),
+                message: "存在多个直播聊天室，请先在下拉框选择目标会话".to_string(),
+            };
+        };
+        let msg = build_injected_live_message(&parsed, &raw_json);
+        if let Some(room) = guard.rooms.get_mut(&target_id) {
+            room.injected.push(msg);
+        }
+        DevInjectRawResult {
+            ok: true,
+            chatroom_id: target_id.clone(),
+            message: format!("已注入到聊天室 {target_id}"),
+        }
+    }
+
+    /// 开发调试：查询 13/7 聊天室原始报文抓包开关与落盘路径。
+    pub fn dev_get_pocket_danmaku_capture(&self) -> DevDanmakuCaptureState {
+        if !cfg!(debug_assertions) {
+            return DevDanmakuCaptureState::default();
+        }
+        pocket_capture::get_state().into()
+    }
+
+    /// 开发调试：开启或关闭 13/7 聊天室原始报文抓包。
+    pub fn dev_set_pocket_danmaku_capture(&self, enabled: bool) -> DevDanmakuCaptureState {
+        if !cfg!(debug_assertions) {
+            return DevDanmakuCaptureState::default();
+        }
+        pocket_capture::set_enabled(enabled).into()
+    }
 }
 
 impl Default for Desktop48Backend {
@@ -3010,6 +3892,9 @@ impl Desktop48Backend {
             rooms: Arc::new(RoomSession::new()),
             room_cache: Arc::new(RoomCache::new()),
             unread: Arc::new(UnreadStore::load(Path::new(""))),
+            room_alerts: Arc::new(RoomAlertRuntime::new()),
+            remote_config: Arc::new(RemoteConfigStore::load(Path::new(""))),
+            allow_remote_config_fetch: false,
             live_chats: Arc::new(Mutex::new(LiveChatRooms::default())),
             server_icons: Arc::new(ServerIconCache::new()),
             bilibili_http: net::new_bilibili_client().unwrap_or_else(|_| reqwest::Client::new()),
@@ -3032,9 +3917,13 @@ impl Desktop48Backend {
         let loaded_account = AccountStore::load(&data_dir);
         let loaded_unread = UnreadStore::load(&data_dir);
         let live_chats: Arc<Mutex<LiveChatRooms>> = Arc::new(Mutex::new(LiveChatRooms::default()));
-        loaded_unread.set_active_account(account_unread_key(&loaded_account));
+        loaded_unread.set_active_account_with_identity(
+            account_unread_key(&loaded_account),
+            account_user_identity(&loaded_account),
+        );
         let loaded_room_cache = RoomCache::load(&data_dir);
         let loaded_server_icons = ServerIconCache::load(&data_dir);
+        let loaded_remote_config = Arc::new(RemoteConfigStore::load(&data_dir));
         Self {
             data_dir: data_dir.to_string_lossy().into_owned(),
             import_legacy,
@@ -3045,6 +3934,9 @@ impl Desktop48Backend {
             rooms: Arc::new(RoomSession::new()),
             room_cache: Arc::new(loaded_room_cache),
             unread: Arc::new(loaded_unread),
+            room_alerts: Arc::new(RoomAlertRuntime::new()),
+            remote_config: loaded_remote_config,
+            allow_remote_config_fetch: !ephemeral && !cfg!(test),
             live_chats,
             server_icons: Arc::new(loaded_server_icons),
             bilibili_http: net::new_bilibili_client().unwrap_or_else(|_| reqwest::Client::new()),
@@ -3208,7 +4100,7 @@ fn pocket_token_unchanged(account: &Arc<Mutex<AccountStore>>, token: &str) -> bo
 }
 
 fn expire_pocket_session(this: Instance<Desktop48Backend>) {
-    let Ok((store, rooms, unread, room_cache, live_chats)) =
+    let Ok((store, rooms, unread, room_cache, room_alerts, live_chats)) =
         this.with(|backend| -> Result<_, String> {
             backend.state.as_ref().map_err(|error| error.clone())?;
             Ok((
@@ -3216,6 +4108,7 @@ fn expire_pocket_session(this: Instance<Desktop48Backend>) {
                 backend.rooms.clone(),
                 backend.unread.clone(),
                 backend.room_cache.clone(),
+                backend.room_alerts.clone(),
                 backend.live_chats.clone(),
             ))
         })
@@ -3232,12 +4125,13 @@ fn expire_pocket_session(this: Instance<Desktop48Backend>) {
     identity::clear_post_key();
     identity::clear_im_key();
     rooms.reset();
+    room_alerts.reset();
     live_chats
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .disconnect_all();
     room_cache.clear_account_caches();
-    unread.set_active_account(None);
+    unread.set_active_account_with_identity(None, None);
 }
 
 /// 网络请求结束后统一校验：换号 / 退出期间丢弃旧账号回包；失效登录标记过期。
@@ -3251,7 +4145,7 @@ fn settle_pocket_result<T>(
         return Err("登录状态已变更，请重试".to_string());
     }
     match result {
-        Err(error) if error == "登录已过期，请重新登录" => {
+        Err(error) if error.contains("登录已过期") => {
             expire_pocket_session(this);
             Err(error)
         }
@@ -3279,6 +4173,180 @@ fn account_unread_key(store: &AccountStore) -> Option<String> {
         return Some(format!("{}_{}", session.area.trim(), mobile));
     }
     None
+}
+
+fn account_user_identity(store: &AccountStore) -> Option<String> {
+    let session = store.session()?;
+    let user_id = session.user_id.trim();
+    if !user_id.is_empty() {
+        Some(user_id.to_string())
+    } else {
+        account_unread_key(store)
+    }
+}
+
+fn sync_inspected_channel_state(
+    unread: &UnreadStore,
+    room_alerts: &RoomAlertRuntime,
+    channel_id: &str,
+    state: &room_read::RoomChannelState,
+) {
+    let mut touched_name = false;
+    match state {
+        room_read::RoomChannelState::Ok { permission, closed } => {
+            if !permission.channel_name.trim().is_empty()
+                && unread.remember_channel_name(channel_id, &permission.channel_name)
+            {
+                touched_name = true;
+            }
+            unread.sync_small_channel_state(
+                (permission.owner_id > 0).then_some(permission.owner_id),
+                &permission.server_id,
+                channel_id,
+                &permission.channel_name,
+                None,
+                Some(*closed),
+            );
+        }
+        room_read::RoomChannelState::Gated { gate, .. } => {
+            unread.sync_small_channel_state(
+                None,
+                "",
+                channel_id,
+                "",
+                Some(gate.kind.as_str()),
+                Some(false),
+            );
+        }
+        room_read::RoomChannelState::Missing { .. } => {
+            unread.sync_small_channel_state(None, "", channel_id, "", None, Some(true));
+        }
+    }
+    if touched_name {
+        room_alerts.refresh_notify_flags(&unread.push_targets());
+    }
+}
+
+fn build_injected_live_message(parsed: &serde_json::Value, raw_json: &str) -> LiveChatMessage {
+    let str_field = |keys: &[&str]| -> String {
+        for key in keys {
+            if let Some(val) = parsed.get(*key) {
+                if let Some(s) = val.as_str() {
+                    return s.to_string();
+                }
+                if val.is_object() || val.is_array() {
+                    return val.to_string();
+                }
+                if let Some(n) = val.as_i64() {
+                    return n.to_string();
+                }
+            }
+        }
+        String::new()
+    };
+    let kind = {
+        let k = str_field(&["kind", "type"]);
+        if k.is_empty() {
+            "custom".to_string()
+        } else {
+            k
+        }
+    };
+    let msg_type = parsed
+        .get("msgType")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(match kind.as_str() {
+            "text" => 0,
+            "tip" => 10,
+            "notification" => 5,
+            _ => 100,
+        });
+    let uuid = {
+        let id = str_field(&["uuid", "idClient", "msgId"]);
+        if id.is_empty() {
+            format!("dev-{}", now_ms())
+        } else {
+            id
+        }
+    };
+    let time = parsed
+        .get("time")
+        .and_then(|v| v.as_i64())
+        .filter(|t| *t > 0)
+        .unwrap_or_else(now_ms);
+    let text = parsed
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    LiveChatMessage {
+        kind,
+        uuid,
+        msg_type,
+        attach: str_field(&["attach", "attachment"]),
+        custom: str_field(&["custom", "ext"]),
+        text,
+        from_nick: str_field(&["fromNick", "nick"]),
+        from_avatar: str_field(&["fromAvatar", "avatar"]),
+        from: str_field(&["from", "fromAccount"]),
+        time,
+        raw_json: Some(raw_json.to_string()),
+    }
+}
+
+fn copy_text_to_system_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(target_os = "windows") {
+        &[
+            (
+                "powershell",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+                ],
+            ),
+            ("clip", &[]),
+        ]
+    } else {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    };
+
+    let mut last_err = "未找到系统剪贴板工具".to_string();
+    for (program, args) in candidates {
+        let spawned = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take()
+                    && let Err(err) = stdin.write_all(text.as_bytes())
+                {
+                    last_err = err.to_string();
+                    let _ = child.wait();
+                    continue;
+                }
+                match child.wait() {
+                    Ok(status) if status.success() => return Ok(()),
+                    Ok(status) => last_err = format!("{program} 退出码 {status}"),
+                    Err(err) => last_err = err.to_string(),
+                }
+            }
+            Err(err) => last_err = format!("{program}: {err}"),
+        }
+    }
+    Err(last_err)
 }
 
 fn account_from_store(store: &AccountStore, message: String) -> Account {
@@ -3313,6 +4381,59 @@ fn send_result(sent: SentRoomMessage) -> RoomSendResult {
         msg_id_server: sent.msg_id_server,
         time: sent.time,
         message: RoomMessage::from(sent.message),
+    }
+}
+
+fn gift_send_result(value: serde_json::Value) -> GiftSendResult {
+    let status = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("uncertain")
+        .to_string();
+    let balance = value.get("balance").and_then(serde_json::Value::as_f64);
+    let pending_review = value
+        .get("pendingReview")
+        .and_then(serde_json::Value::as_object)
+        .map(|pending| {
+            let text = |key: &str| {
+                pending
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            GiftPendingReview {
+                id: text("id"),
+                created_at: pending
+                    .get("createdAt")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0) as i64,
+                kind: {
+                    let kind = text("kind");
+                    if kind.is_empty() {
+                        "live".to_string()
+                    } else {
+                        kind
+                    }
+                },
+                live_id: text("liveId"),
+                room_id: text("roomId"),
+                member_name: text("memberName"),
+                gift_name: text("giftName"),
+                quantity: pending
+                    .get("quantity")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0) as i64,
+                pocket: pending
+                    .get("pocket")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            }
+        });
+    GiftSendResult {
+        status,
+        balance,
+        pending_review,
     }
 }
 
@@ -3543,7 +4664,7 @@ async fn download_album_source(
     }
     let response = client
         .get(url)
-        .header("User-Agent", "Desktop48-lite/0.3.0")
+        .header("User-Agent", "Desktop48-Native/0.3.0")
         .send()
         .await
         .map_err(|error| format!("相册图片下载失败：{error}"))?;
@@ -3772,7 +4893,7 @@ mod backend_tests {
         assert!(!snapshot.legacy_migrated);
         assert_eq!(snapshot.member_count, 2);
         assert_eq!(snapshot.followed_resolved, 1);
-        assert_eq!(snapshot.settings.len(), 5);
+        assert_eq!(snapshot.settings.len(), 13);
 
         let first = snapshot
             .members

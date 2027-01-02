@@ -25,6 +25,14 @@ pub const CONFIG_KEYS: &[&str] = &[
     "floatTopmost",
     "messageFontSize",
     "showLiveSource",
+    "danmakuShowBadges",
+    "danmakuShowSkins",
+    "danmakuShowEntryEffects",
+    "danmakuShowGiftEffects",
+    "roomMessageShowAvatarFrames",
+    "roomMessageShowBubbleSkins",
+    "roomMessageShowBackground",
+    "smallRoomQChatPreview",
 ];
 
 /// 团体别名：19（明星殿堂）归到 SNH48(10)。见 Electron `domain/member-tree.ts`。
@@ -482,6 +490,36 @@ impl Database {
         section(&data, "officialInfo")
             .iter()
             .any(|item| member_user_id(item).is_some_and(|id| id == user_id))
+    }
+
+    /// 官方账号 userId 列表（`officialInfo` 段）：小房间发现据此区分官方 server 的副频道。
+    pub fn official_ids(&self) -> Vec<i64> {
+        let data = self.read();
+        section(&data, "officialInfo")
+            .iter()
+            .filter_map(member_user_id)
+            .collect()
+    }
+
+    /// 成员或官方账号的显示名（通知标题 / 托盘标签用）：优先 `starInfo`，再回退 `officialInfo`。
+    pub fn member_display_name(&self, user_id: i64) -> Option<String> {
+        let data = self.read();
+        let read_name = |item: &Value| {
+            ["realName", "nickname", "nickName", "starName"]
+                .into_iter()
+                .find_map(|key| {
+                    item.get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                })
+        };
+        star_info(&data)
+            .iter()
+            .chain(section(&data, "officialInfo").iter())
+            .find(|item| member_user_id(item) == Some(user_id))
+            .and_then(read_name)
     }
 
     /// 成员所属队伍徽章（`teamInfo.seineTeamBadge`；无记录时为空）。
@@ -1153,6 +1191,14 @@ fn config_default(key: &str) -> Option<&'static str> {
         "floatTopmost" => Some("playing"),
         "messageFontSize" => Some("normal"),
         "showLiveSource" => Some("pocket"),
+        "danmakuShowBadges" => Some("on"),
+        "danmakuShowSkins" => Some("on"),
+        "danmakuShowEntryEffects" => Some("on"),
+        "danmakuShowGiftEffects" => Some("on"),
+        "roomMessageShowAvatarFrames" => Some("off"),
+        "roomMessageShowBubbleSkins" => Some("off"),
+        "roomMessageShowBackground" => Some("off"),
+        "smallRoomQChatPreview" => Some("0"),
         _ => None,
     }
 }
@@ -1163,6 +1209,14 @@ fn config_enum(key: &str) -> Option<&'static [&'static str]> {
         "floatTopmost" => Some(&["always", "playing", "never"]),
         "messageFontSize" => Some(&["compact", "normal", "large"]),
         "showLiveSource" => Some(&["pocket", "bilibili"]),
+        "danmakuShowBadges"
+        | "danmakuShowSkins"
+        | "danmakuShowEntryEffects"
+        | "danmakuShowGiftEffects"
+        | "roomMessageShowAvatarFrames"
+        | "roomMessageShowBubbleSkins"
+        | "roomMessageShowBackground" => Some(&["on", "off"]),
+        "smallRoomQChatPreview" => Some(&["0", "1"]),
         _ => None,
     }
 }
@@ -1553,6 +1607,25 @@ mod tests {
         assert!(err.contains("只读保护"), "{err}");
         // 缺失的主库不会因写入尝试被创建。
         assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_message_display_preferences_default_off_and_validate_toggle() {
+        let (dir, path) = temp_db("room-message-display");
+        fs::write(&path, fixture().to_string()).unwrap();
+        let db = Database::load(&path);
+        for key in [
+            "roomMessageShowAvatarFrames",
+            "roomMessageShowBubbleSkins",
+            "roomMessageShowBackground",
+        ] {
+            assert_eq!(db.config(key).unwrap(), json!("off"));
+            db.set_config(key, "on").unwrap();
+            assert_eq!(db.config(key).unwrap(), json!("on"));
+            assert!(db.set_config(key, "maybe").is_err());
+            assert_eq!(db.config(key).unwrap(), json!("on"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

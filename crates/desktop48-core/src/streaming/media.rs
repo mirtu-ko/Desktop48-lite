@@ -12,7 +12,7 @@
 //! - **首帧门控**：拿到第一块数据才发 200，上游拒连 / 未开播时回 502、迟迟不来回 504；
 //! - `stopLiveStream` 立即撤销会话并中止所有在途拉流。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -48,6 +48,9 @@ const MAX_STREAMS_PER_SESSION: usize = 3;
 #[serde(rename_all = "camelCase")]
 pub struct LiveStreamSession {
     pub url: String,
+    /// B 站本地 HLS 兜底地址（仅 FLV 候选全部失败前由前端切换）；48 源不返回该字段
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hls_url: Option<String>,
     pub live_id: String,
     /// B 站流实际画质（服务端可能降级）；48 源不返回该字段
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,6 +75,7 @@ struct StreamExtras {
     qualities: Option<Vec<crate::bilibili_live::BilibiliLiveQuality>>,
     available_max_qn: Option<u32>,
     candidates: Vec<String>,
+    fallback_candidates: Vec<String>,
     referer: String,
 }
 
@@ -82,14 +86,26 @@ struct Session {
     token: String,
     kind: StreamKind,
     candidates: Vec<String>,
+    fallback_candidates: Vec<String>,
     referer: String,
 }
 
 type ActiveEntry = (u64, watch::Sender<bool>);
 type ActiveMap = Arc<Mutex<HashMap<String, Vec<ActiveEntry>>>>;
 
+/// 本地 PAG 特效缓存槽上限：进场与全屏礼物共享，避免长直播无限累积内存。
+const MAX_PAG_ASSETS: usize = 48;
+
+struct PagAssetEntry {
+    key: String,
+    token: String,
+    bytes: Bytes,
+}
+
 struct Inner {
     sessions: Mutex<HashMap<String, Session>>,
+    pag_assets: Mutex<VecDeque<PagAssetEntry>>,
+    bilibili_client: Mutex<Option<reqwest::Client>>,
     active: ActiveMap,
     active_seq: AtomicU64,
     port: AtomicU16,
@@ -100,11 +116,26 @@ impl Inner {
     fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            pag_assets: Mutex::new(VecDeque::new()),
+            bilibili_client: Mutex::new(None),
             active: Arc::new(Mutex::new(HashMap::new())),
             active_seq: AtomicU64::new(0),
             port: AtomicU16::new(0),
             started: AtomicBool::new(false),
         }
+    }
+
+    fn bilibili_client(&self) -> Result<reqwest::Client, String> {
+        let mut guard = self
+            .bilibili_client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(client) = guard.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = net::new_bilibili_media_client()?;
+        *guard = Some(client.clone());
+        Ok(client)
     }
 
     fn register_active(&self, live_id: &str, sender: watch::Sender<bool>) -> u64 {
@@ -316,6 +347,18 @@ impl MediaServer {
         let Some(input_url) = candidates.first().cloned() else {
             return Err("未获取到 B 站直播流地址（可能尚未开播或需要登录 Cookie）".to_string());
         };
+        // HTTP-HLS(ts/avc) 兜底候选：只接受白名单内地址，非法项直接跳过，不影响 FLV 主链路
+        let mut fallback_candidates: Vec<String> = Vec::new();
+        for candidate in &stream.fallback_candidates {
+            if candidate.is_empty()
+                || candidates.contains(candidate)
+                || fallback_candidates.contains(candidate)
+                || !net::is_allowed_bilibili_media_url(candidate)
+            {
+                continue;
+            }
+            fallback_candidates.push(candidate.clone());
+        }
         let referer = if stream.referer.is_empty() {
             "https://live.bilibili.com/".to_string()
         } else {
@@ -338,6 +381,7 @@ impl MediaServer {
                 qualities: Some(qualities),
                 available_max_qn: stream.available_max_qn,
                 candidates,
+                fallback_candidates,
                 referer,
             },
         )
@@ -365,6 +409,7 @@ impl MediaServer {
                 session.input_url != input_url
                     || session.kind != kind
                     || session.candidates != extras.candidates
+                    || session.fallback_candidates != extras.fallback_candidates
                     || session.referer != extras.referer
             }
             None => true,
@@ -385,16 +430,26 @@ impl MediaServer {
                 token: token.clone(),
                 kind,
                 candidates: extras.candidates,
+                fallback_candidates: extras.fallback_candidates.clone(),
                 referer: extras.referer,
             },
         );
         drop(sessions);
 
+        let hls_url = if extras.fallback_candidates.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "http://{SERVER_HOST}:{}/live/{token}/{safe_id}.m3u8",
+                self.port()
+            ))
+        };
         Ok(LiveStreamSession {
             url: format!(
                 "http://{SERVER_HOST}:{}/live/{token}/{safe_id}.flv",
                 self.port()
             ),
+            hls_url,
             live_id: live_id.to_string(),
             qn: extras.qn,
             qualities: extras.qualities,
@@ -444,10 +499,44 @@ impl MediaServer {
         }
     }
 
+    /// 登记一份已解包并校验过的 `.pag` 特效字节，返回本机带随机 token 的 HTTP 地址。
+    /// 相同 `cache_key` 复用现有 token，避免多窗口或重复进场/送礼重复占用内存。
+    pub fn register_pag_asset(&self, cache_key: &str, bytes: Vec<u8>) -> Result<String, String> {
+        let port = self.start()?;
+        let mut guard = self
+            .inner
+            .pag_assets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !cache_key.is_empty()
+            && let Some(index) = guard.iter().position(|entry| entry.key == cache_key)
+        {
+            let entry = guard.remove(index).expect("checked index");
+            let token = entry.token.clone();
+            guard.push_back(entry);
+            return Ok(format!("http://{SERVER_HOST}:{port}/pag/{token}.pag"));
+        }
+        let token = new_session_token();
+        guard.push_back(PagAssetEntry {
+            key: cache_key.to_string(),
+            token: token.clone(),
+            bytes: Bytes::from(bytes),
+        });
+        while guard.len() > MAX_PAG_ASSETS {
+            guard.pop_front();
+        }
+        Ok(format!("http://{SERVER_HOST}:{port}/pag/{token}.pag"))
+    }
+
     /// 应用退出前清理所有会话与在途拉流。
     pub fn cleanup(&self) {
         self.inner
             .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.inner
+            .pag_assets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -505,26 +594,72 @@ pub fn safe_live_id(live_id: &str) -> String {
 fn router(inner: Arc<Inner>) -> Router {
     Router::new()
         .route("/live/{token}/{file}", get(live_flv).options(preflight))
+        .route("/pag/{file}", get(pag_asset).options(preflight))
         .route("/player/{file}", get(player_asset))
         .fallback(not_found)
         .with_state(inner)
 }
 
-/// 播放器运行时是纯静态、非敏感的随包资源。WebView 通过经典 `<script src>` 加载，
+async fn pag_asset(
+    State(inner): State<Arc<Inner>>,
+    headers: HeaderMap,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    let origin = match require_webview_origin(&headers) {
+        Ok(origin) => origin,
+        Err(msg) => return error_response(StatusCode::FORBIDDEN, msg, None),
+    };
+    let token = file.strip_suffix(".pag").unwrap_or(file.as_str());
+    let bytes = inner
+        .pag_assets
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|entry| token_matches(&entry.token, token))
+        .map(|entry| entry.bytes.clone());
+    let Some(bytes) = bytes else {
+        return error_response(StatusCode::NOT_FOUND, "PAG asset not found", Some(origin));
+    };
+    let mut response = Response::new(Body::from(bytes));
+    let res_headers = response.headers_mut();
+    res_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    res_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=600"),
+    );
+    res_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    apply_cors(response, Some(origin))
+}
+
+/// 播放器运行时是纯静态、非敏感的随包资源。WebView 通过经典 `<script src>` 与 WASM fetch 加载，
 /// 不依赖 Origin/CORS；不可变文件名允许各浮窗和 WebView 共享长期缓存。
 async fn player_asset(AxumPath(file): AxumPath<String>) -> Response {
-    let (bytes, content_type): (&'static str, &'static str) = match file.as_str() {
+    let (bytes, content_type): (&'static [u8], &'static str) = match file.as_str() {
         "mpegts-1.8.2.js" => (
-            include_str!("player_assets/mpegts-1.8.2.js"),
+            include_bytes!("player_assets/mpegts-1.8.2.js"),
             "application/javascript; charset=utf-8",
         ),
         "hls-1.7.4.js" => (
-            include_str!("player_assets/hls-1.7.4.js"),
+            include_bytes!("player_assets/hls-1.7.4.js"),
             "application/javascript; charset=utf-8",
+        ),
+        "libpag-4.5.106.min.js" => (
+            include_bytes!("player_assets/libpag-4.5.106.min.js"),
+            "application/javascript; charset=utf-8",
+        ),
+        "libpag-4.5.106.wasm" => (
+            include_bytes!("player_assets/libpag-4.5.106.wasm"),
+            "application/wasm",
         ),
         _ => return error_response(StatusCode::NOT_FOUND, "File not found", None),
     };
-    let mut response = Response::new(Body::from(Bytes::from_static(bytes.as_bytes())));
+    let mut response = Response::new(Body::from(Bytes::from_static(bytes)));
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
@@ -636,9 +771,17 @@ async fn not_found(headers: HeaderMap) -> Response {
     error_response(StatusCode::NOT_FOUND, "File not found", origin)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveFileKind {
+    Flv,
+    HlsPlaylist,
+    HlsSegment,
+}
+
 async fn live_flv(
     State(inner): State<Arc<Inner>>,
     AxumPath((token, file)): AxumPath<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     method: Method,
 ) -> Response {
@@ -647,9 +790,18 @@ async fn live_flv(
         Err(message) => return error_response(StatusCode::FORBIDDEN, message, None),
     };
 
-    let Some(live_id) = file.strip_suffix(".flv").filter(|id| !id.is_empty()) else {
+    let (live_id, file_kind) = if let Some(id) = file.strip_suffix(".flv") {
+        (id, LiveFileKind::Flv)
+    } else if let Some(id) = file.strip_suffix(".m3u8") {
+        (id, LiveFileKind::HlsPlaylist)
+    } else if let Some(id) = file.strip_suffix(".ts") {
+        (id, LiveFileKind::HlsSegment)
+    } else {
         return error_response(StatusCode::NOT_FOUND, "File not found", origin);
     };
+    if live_id.is_empty() {
+        return error_response(StatusCode::NOT_FOUND, "File not found", origin);
+    }
 
     // 会话 + token 必须在同一把锁里取：否则 stop / 重新登记后仍可能拿到旧会话。
     let session = {
@@ -670,6 +822,33 @@ async fn live_flv(
             origin,
         );
     };
+
+    match file_kind {
+        LiveFileKind::HlsPlaylist => {
+            if session.kind != StreamKind::BilibiliFlv {
+                return error_response(StatusCode::NOT_FOUND, "File not found", origin);
+            }
+            return serve_hls_playlist(
+                &inner,
+                &session,
+                live_id,
+                query.get("u").map(String::as_str),
+                origin,
+                method,
+            )
+            .await;
+        }
+        LiveFileKind::HlsSegment => {
+            if session.kind != StreamKind::BilibiliFlv {
+                return error_response(StatusCode::NOT_FOUND, "File not found", origin);
+            }
+            let Some(upstream) = query.get("u").map(String::as_str) else {
+                return error_response(StatusCode::BAD_REQUEST, "缺少 HLS 分片地址", origin);
+            };
+            return serve_hls_segment(&inner, &session, upstream, origin, method).await;
+        }
+        LiveFileKind::Flv => {}
+    }
 
     // HEAD 不触发拉流：探测可用性不应产生拉流会话。
     if method == Method::HEAD {
@@ -761,6 +940,307 @@ async fn live_flv(
     }
 }
 
+const BILIBILI_HLS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+    AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn encode_query_value(value: &str) -> String {
+    let mut url = reqwest::Url::parse("http://local/").expect("valid base url");
+    url.query_pairs_mut().append_pair("u", value);
+    // 必须取 query() 的原始（已编码）字符串；query_pairs() 会重新解码，
+    // 导致上游 URL 里的 ?a=1&b=2 在本地查询串里变成未编码的 &，被 Axum 拆成独立参数。
+    url.query()
+        .and_then(|query| query.strip_prefix("u="))
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn hls_url_kind(upstream: &str) -> Option<&'static str> {
+    let path = reqwest::Url::parse(upstream)
+        .ok()?
+        .path()
+        .to_ascii_lowercase();
+    if path.ends_with(".m3u8") {
+        Some("m3u8")
+    } else if path.ends_with(".ts") {
+        Some("ts")
+    } else {
+        None
+    }
+}
+
+fn local_hls_url(token: &str, live_id: &str, port: u16, upstream: &str) -> String {
+    let suffix = hls_url_kind(upstream).unwrap_or("ts");
+    format!(
+        "http://{SERVER_HOST}:{port}/live/{token}/{live_id}.{suffix}?u={}",
+        encode_query_value(upstream)
+    )
+}
+
+fn rewrite_uri_attributes(
+    line: &str,
+    base: &reqwest::Url,
+    token: &str,
+    live_id: &str,
+    port: u16,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(index) = rest.find("URI=\"") {
+        out.push_str(&rest[..index + 5]);
+        let after = &rest[index + 5..];
+        let Some(end) = after.find('"') else {
+            out.push_str(after);
+            rest = "";
+            break;
+        };
+        let uri = &after[..end];
+        let resolved = base
+            .join(uri)
+            .map_err(|_| "B 站 HLS 播放列表地址无效".to_string())?;
+        if !net::is_allowed_bilibili_media_url(resolved.as_str()) {
+            return Err("B 站直播流地址不在允许范围内".to_string());
+        }
+        // 只代理播放列表/分片；EXT-X-KEY / EXT-X-MAP 等 URI 保留原绝对地址，不能硬改成 .ts
+        if hls_url_kind(resolved.as_str()).is_some() {
+            out.push_str(&local_hls_url(token, live_id, port, resolved.as_str()));
+        } else {
+            out.push_str(resolved.as_str());
+        }
+        out.push('"');
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn rewrite_hls_playlist(
+    text: &str,
+    base: &reqwest::Url,
+    token: &str,
+    live_id: &str,
+    port: u16,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len() + 1024);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            out.push_str(&rewrite_uri_attributes(
+                trimmed, base, token, live_id, port,
+            )?);
+        } else {
+            let resolved = base
+                .join(trimmed)
+                .map_err(|_| "B 站 HLS 播放列表地址无效".to_string())?;
+            if !net::is_allowed_bilibili_media_url(resolved.as_str()) {
+                return Err("B 站直播流地址不在允许范围内".to_string());
+            }
+            if hls_url_kind(resolved.as_str()).is_some() {
+                out.push_str(&local_hls_url(token, live_id, port, resolved.as_str()));
+            } else {
+                out.push_str(resolved.as_str());
+            }
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+const MAX_HLS_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
+
+async fn fetch_hls_playlist(
+    client: &reqwest::Client,
+    url: &str,
+    referer: &str,
+) -> Result<(String, reqwest::Url), String> {
+    let mut response = client
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .header(reqwest::header::USER_AGENT, BILIBILI_HLS_USER_AGENT)
+        .header(reqwest::header::REFERER, referer)
+        .send()
+        .await
+        .map_err(|err| format!("请求 B 站 HLS 播放列表失败: {err}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "B 站 HLS 播放列表返回 HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    if let Some(length) = response.content_length()
+        && length > MAX_HLS_PLAYLIST_BYTES as u64
+    {
+        return Err("B 站 HLS 播放列表超过大小上限".to_string());
+    }
+    let final_url = response.url().clone();
+    let mut data = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("读取 B 站 HLS 播放列表失败: {err}"))?
+    {
+        data.extend_from_slice(&chunk);
+        if data.len() > MAX_HLS_PLAYLIST_BYTES {
+            return Err("B 站 HLS 播放列表超过大小上限".to_string());
+        }
+    }
+    let text = String::from_utf8(data)
+        .map_err(|err| format!("B 站 HLS 播放列表不是有效的 UTF-8: {err}"))?;
+    Ok((text, final_url))
+}
+
+async fn serve_hls_playlist(
+    inner: &Arc<Inner>,
+    session: &Session,
+    live_id: &str,
+    upstream: Option<&str>,
+    origin: Option<&str>,
+    method: Method,
+) -> Response {
+    // HEAD 也要先做白名单校验：不能对外宣称一个非法/不存在的上游地址可用。
+    if let Some(url) = upstream {
+        if !net::is_allowed_bilibili_media_url(url) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "B 站直播流地址不在允许范围内",
+                origin,
+            );
+        }
+    } else if !session
+        .fallback_candidates
+        .iter()
+        .any(|url| net::is_allowed_bilibili_media_url(url))
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "B 站直播流地址不在允许范围内",
+            origin,
+        );
+    }
+    if method == Method::HEAD {
+        let mut response = StatusCode::OK.into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.apple.mpegurl"),
+        );
+        no_cache_headers(response.headers_mut());
+        return apply_cors(response, origin);
+    }
+    let client = match inner.bilibili_client() {
+        Ok(client) => client,
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err, origin),
+    };
+    let mut fetched = None;
+    let mut last_error = String::from("未获取到 B 站 HLS 播放列表地址");
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(url) = upstream {
+        candidates.push(url);
+    }
+    for url in &session.fallback_candidates {
+        let url = url.as_str();
+        if !candidates.contains(&url) && net::is_allowed_bilibili_media_url(url) {
+            candidates.push(url);
+        }
+    }
+    if candidates.is_empty() {
+        return error_response(StatusCode::BAD_GATEWAY, &last_error, origin);
+    }
+    for url in candidates {
+        match fetch_hls_playlist(&client, url, &session.referer).await {
+            Ok(value) => {
+                fetched = Some(value);
+                break;
+            }
+            Err(err) => last_error = err,
+        }
+    }
+    let Some((text, final_url)) = fetched else {
+        return error_response(StatusCode::BAD_GATEWAY, &last_error, origin);
+    };
+    let body = match rewrite_hls_playlist(
+        &text,
+        &final_url,
+        &session.token,
+        live_id,
+        inner.port.load(Ordering::SeqCst),
+    ) {
+        Ok(body) => body,
+        Err(err) => {
+            return error_response(StatusCode::BAD_GATEWAY, &err, origin);
+        }
+    };
+    let mut response = Response::new(Body::from(body));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.apple.mpegurl"),
+    );
+    no_cache_headers(response.headers_mut());
+    apply_cors(response, origin)
+}
+
+async fn serve_hls_segment(
+    inner: &Arc<Inner>,
+    session: &Session,
+    upstream: &str,
+    origin: Option<&str>,
+    method: Method,
+) -> Response {
+    if !net::is_allowed_bilibili_media_url(upstream) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "B 站直播流地址不在允许范围内",
+            origin,
+        );
+    }
+    if method == Method::HEAD {
+        let mut response = StatusCode::OK.into_response();
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+        no_cache_headers(response.headers_mut());
+        return apply_cors(response, origin);
+    }
+    let client = match inner.bilibili_client() {
+        Ok(client) => client,
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err, origin),
+    };
+    let request = client
+        .get(upstream)
+        .header(reqwest::header::USER_AGENT, BILIBILI_HLS_USER_AGENT)
+        .header(reqwest::header::REFERER, &session.referer);
+    // 超时只约束等响应头；分片 body 可能持续数秒，不能用总超时把正常长分片掐断。
+    let response = match tokio::time::timeout(Duration::from_secs(10), request.send()).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("请求 B 站 HLS 分片失败: {err}"),
+                origin,
+            );
+        }
+        Err(_) => {
+            return error_response(StatusCode::BAD_GATEWAY, "请求 B 站 HLS 分片超时", origin);
+        }
+    };
+    if !response.status().is_success() {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("B 站 HLS 分片返回 HTTP {}", response.status().as_u16()),
+            origin,
+        );
+    }
+    let status = response.status();
+    let mut resp = Response::new(Body::from_stream(response.bytes_stream()));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+    no_cache_headers(resp.headers_mut());
+    apply_cors(resp, origin)
+}
+
 /// 首帧门控期间若客户端提前断开，drop 时立即取消并结束上游。
 struct CancelOnDrop {
     sender: watch::Sender<bool>,
@@ -805,7 +1285,7 @@ fn spawn_native(
             if candidates.is_empty() {
                 return Err("未获取到 B 站直播流地址（可能尚未开播或需要登录 Cookie）".to_string());
             }
-            let client = net::new_bilibili_media_client()?;
+            let client = inner.bilibili_client()?;
             tokio::spawn(async move {
                 match play_bilibili_flv(&client, &candidates, &referer, cancel, tx).await {
                     Ok(()) => crate::app_log_line!("[media] {live_id} B 站 HTTP-FLV 拉流结束"),

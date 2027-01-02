@@ -456,7 +456,7 @@ export function roomQuoteTone(
   return "fan";
 }
 
-export type RoomCopyKey = "text" | "image" | "audio" | "video";
+export type RoomCopyKey = "text" | "image" | "audio" | "video" | "share";
 
 export interface RoomCopyTarget {
   key: RoomCopyKey;
@@ -469,6 +469,7 @@ const ROOM_COPY_LABELS: Record<RoomCopyKey, string> = {
   image: "复制图片链接",
   audio: "复制语音链接",
   video: "复制视频链接",
+  share: "复制网页链接",
 };
 
 /** 一条消息可复制的内容清单：正文优先，媒体直链在后；空数组 = 无可复制内容。 */
@@ -478,10 +479,14 @@ export function roomCopyTargets(message: {
   imageUrl?: string;
   audioUrl?: string;
   videoUrl?: string;
+  shareUrl?: string;
 }): RoomCopyTarget[] {
   const targets: RoomCopyTarget[] = [];
-  if (message.kind !== "gift" && message.kind !== "live" && !isRoomPlaceholderText(message.text)) {
+  if (message.kind !== "gift" && message.kind !== "live" && message.kind !== "share" && !isRoomPlaceholderText(message.text)) {
     targets.push({ key: "text", label: ROOM_COPY_LABELS.text, text: message.text });
+  }
+  if (message.kind === "share" && message.shareUrl) {
+    targets.push({ key: "share", label: "复制网页链接", text: message.shareUrl });
   }
   if (message.imageUrl) targets.push({ key: "image", label: ROOM_COPY_LABELS.image, text: message.imageUrl });
   if (message.audioUrl) targets.push({ key: "audio", label: ROOM_COPY_LABELS.audio, text: message.audioUrl });
@@ -495,6 +500,7 @@ export function roomCopyPrimary(message: {
   imageUrl?: string;
   audioUrl?: string;
   videoUrl?: string;
+  shareUrl?: string;
 }): RoomCopyTarget | null {
   return roomCopyTargets(message)[0] ?? null;
 }
@@ -502,6 +508,11 @@ export function roomCopyPrimary(message: {
 /** 直播分享正文 → 纯标题（剥掉归一层加的 [直播分享] 前缀）。 */
 export function liveShareTitle(text: string): string {
   return text.replace(/^\[直播分享\]\s*/, "").trim();
+}
+
+/** 网页分享正文 → 纯标题（剥掉归一层加的 [分享] 前缀）。 */
+export function webShareTitle(text: string): string {
+  return text.replace(/^\[分享\]\s*/, "").trim();
 }
 
 export type RoomLiveBadgeType = "live" | "radio" | "screen" | "playback";
@@ -513,10 +524,10 @@ export function liveCardBadge(
 ): { text: string; type: RoomLiveBadgeType } {
   if (message.liveIsPlayback || onAir === false) return { text: "回放", type: "playback" };
   if (message.liveType === 1) {
-    return message.liveMode === 1 ? { text: "录屏", type: "screen" } : { text: "直播", type: "live" };
+    return message.liveMode === 1 ? { text: "录屏", type: "screen" } : { text: "视频", type: "live" };
   }
   if (message.liveType === 2) return { text: "电台", type: "radio" };
-  return { text: "直播", type: "live" };
+  return { text: "视频", type: "live" };
 }
 
 export function liveCardHint(
@@ -826,17 +837,38 @@ export interface RoomTabLike {
   icon: string;
   unread: number;
   locked: boolean;
+  closed?: boolean;
 }
 
-/** 头部频道页签：大房间恒在；小房间发现后追加，带各自未读与暗号锁。 */
+/** 房间提醒开启摘要：用于左列铃铛标记提示文案；全部未开返回空串。 */
+export function roomAlertSummary(
+  prefs: { room?: boolean; small?: boolean; live?: boolean } | null | undefined,
+): string {
+  if (!prefs) return "";
+  const parts: string[] = [];
+  if (prefs.room) parts.push("大房间消息");
+  if (prefs.small) parts.push("小房间消息");
+  if (prefs.live) parts.push("开播");
+  return parts.length > 0 ? `已开启${parts.join("、")}通知` : "";
+}
+
+/** 头部频道页签：大房间恒在；小房间发现后追加，带各自未读、暗号锁与关闭态。 */
 export function buildRoomTabs(input: {
   roomName: string;
   roomIcon: string;
   bigUnread: number;
-  small?: { name: string; icon: string; unread: number; locked: boolean } | null;
+  roomClosed?: boolean;
+  small?: { name: string; icon: string; unread: number; locked: boolean; closed?: boolean } | null;
 }): RoomTabLike[] {
   const tabs: RoomTabLike[] = [
-    { mode: "room", name: input.roomName || "房间", icon: input.roomIcon, unread: input.bigUnread, locked: false },
+    {
+      mode: "room",
+      name: input.roomName || "房间",
+      icon: input.roomIcon,
+      unread: input.bigUnread,
+      locked: false,
+      ...(input.roomClosed ? { closed: true } : {}),
+    },
   ];
   if (input.small) {
     tabs.push({
@@ -845,6 +877,7 @@ export function buildRoomTabs(input: {
       icon: input.small.icon,
       unread: input.small.unread,
       locked: input.small.locked,
+      ...(input.small.closed ? { closed: true } : {}),
     });
   }
   return tabs;

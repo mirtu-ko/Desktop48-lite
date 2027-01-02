@@ -1,4 +1,4 @@
-import { AudioPlayer, Clipboard, Image, List, Scroll, Text, Video, View, computed, createMotion, effect, lifecycle, reduceMotion, signal, windowSize, type ScrollEvent, type ScrollRef } from "nsh";
+import { AudioPlayer, Clipboard, Image, List, Notifications, Scroll, Text, Video, View, computed, createMotion, effect, lifecycle, openUrl, reduceMotion, signal, windowSize, type JSX, type ScrollEvent, type ScrollRef } from "nsh";
 import { dockReserve } from "../../shared/lib/layout-view";
 import { registerPageRefresh, unregisterPageRefresh } from "../../shared/lib/page-control";
 import { DatePicker, Input } from "nsh/base";
@@ -8,6 +8,7 @@ import type {
   LiveItem,
   RoomAlbumDownloadProgress,
   RoomAlbumDownloadSource,
+  RoomAlertPrefs,
   RoomGate,
   RoomMessage,
   RoomOverview,
@@ -18,7 +19,7 @@ import type {
   Snapshot,
 } from "desktop48-native";
 import type { AppStore } from "../../app/store";
-import { memberTeamAccent, readableInk } from "../members/member-view";
+import { memberTeamAccent } from "../members/member-view";
 import { MODAL_BACKDROP, MOTION_SURFACE } from "../../shared/ui/chrome";
 import { showToast } from "../../shared/ui/toast";
 import { hasMoreLivePage } from "../live/live-view";
@@ -26,7 +27,16 @@ import { openLiveOrPlaybackFloat, type LiveFloatOpenInput } from "../live/LivePa
 import { RoomImageViewer } from "./RoomImageViewer";
 import { RoomsSectionSwitch } from "./RoomsSectionSwitch";
 import { FanpaiComposer } from "./FanpaiComposer";
+import { GiftPanel } from "../live/GiftPanel";
 import { shouldTrackRoomEnter } from "./room-enter-tracker";
+import { resolveRoomBackground, resolveRoomBackgroundValue, roomBackgroundPositionForSize } from "./room-background";
+import {
+  buildRoomBubbleDecorations,
+  createRoomBubbleSkinStore,
+  resolveRoomBubbleLayout,
+  type RoomBubbleDecoration,
+  type RoomBubbleLayout,
+} from "./room-bubble-skin";
 import { countBucket, trackEvent } from "../../shared/lib/umami";
 import {
   buildRoomImagePreviewItems,
@@ -48,6 +58,7 @@ import {
   resolveRoomArchiveStart,
   resolveRoomDateChannel,
   roomAlbumDownloadSummary,
+  roomAlertSummary,
   roomDateFullTime,
   roomLocalDateString,
   ROOM_ARCHIVE_START,
@@ -56,6 +67,7 @@ import {
   isRoomPlaceholderText,
   liveCardBadge,
   liveShareTitle,
+  webShareTitle,
   readRoomDraft,
   roomClockTime,
   roomCompactClock,
@@ -139,18 +151,6 @@ const C = {
   fillLight: "#faf8fd",
   bg: "#ffffff",
   replyInk: "#5b556d",
-} as const;
-
-const CARD_STYLE = {
-  backgroundColor: "rgba(255,255,255,0.82)",
-  borderWidth: 1,
-  borderColor: "rgba(232,227,244,0.9)",
-  borderRadius: 18,
-  backdropFilter: "blur(18px) saturate(150%)",
-  boxShadow: [
-    { x: 0, y: 1, blur: 3, spread: 0, color: "rgba(55,42,108,0.05)" },
-    { x: 0, y: 6, blur: 16, spread: -4, color: "rgba(55,42,108,0.07)" },
-  ],
 } as const;
 
 const MSG_FILE_LIMIT = 800;
@@ -504,7 +504,217 @@ function RoomVideo(props: {
   );
 }
 
-/** 单条消息卡片：头像/昵称/身份/引用/翻牌/媒体/直播卡/礼物/长文折叠。 */
+/** 房间聊天区背景色调色板：默认 / 浅色背景 / 深色背景。 */
+interface RoomTonePalette {
+  nick: string;
+  memberInk: string;
+  time: string;
+  text: string;
+  regular: string;
+  secondary: string;
+  placeholder: string;
+  fill: string;
+  fillLight: string;
+  border: string;
+  voiceBg: string;
+  voiceTrack: string;
+}
+
+const ROOM_TONES: Record<"default" | "light" | "dark", RoomTonePalette> = {
+  default: {
+    nick: C.brand,
+    memberInk: C.cyan,
+    time: C.placeholder,
+    text: C.text,
+    regular: C.regular,
+    secondary: C.secondary,
+    placeholder: C.placeholder,
+    fill: C.fill,
+    fillLight: C.fillLight,
+    border: C.border,
+    voiceBg: "rgba(6,182,212,0.10)",
+    voiceTrack: "rgba(6,182,212,0.18)",
+  },
+  light: {
+    nick: C.brand,
+    memberInk: "#0e7490",
+    time: "#7c7591",
+    text: "#1f1b2e",
+    regular: "#3d3750",
+    secondary: "#5c5570",
+    placeholder: "#7c7591",
+    fill: "rgba(255,255,255,0.84)",
+    fillLight: "rgba(255,255,255,0.74)",
+    border: "rgba(31,27,46,0.16)",
+    voiceBg: "rgba(6,182,212,0.14)",
+    voiceTrack: "rgba(6,182,212,0.22)",
+  },
+  dark: {
+    nick: "#e4dfff",
+    memberInk: "#ffffff",
+    time: "rgba(245,243,252,0.78)",
+    text: "#f5f3fc",
+    regular: "rgba(245,243,252,0.90)",
+    secondary: "rgba(245,243,252,0.78)",
+    placeholder: "rgba(245,243,252,0.64)",
+    fill: "rgba(18,20,28,0.66)",
+    fillLight: "rgba(18,20,28,0.52)",
+    border: "rgba(255,255,255,0.18)",
+    voiceBg: "rgba(18,20,28,0.78)",
+    voiceTrack: "rgba(255,255,255,0.34)",
+  },
+};
+
+/**
+ * NSH 原生 9-patch 气泡皮肤渲染器：
+ * 实测宽高就绪后用 4 角不拉伸 + 4 边单轴拉伸 + 中心双轴拉伸绘制底板（避免拉伸变形），
+ * 外层 `overflow: "visible"` 承载角标与 GIF 四角叠加图。
+ */
+function RoomSkinnedBubble(props: {
+  layout: RoomBubbleLayout;
+  decorations: RoomBubbleDecoration[];
+  children?: JSX.Element;
+}) {
+  const box = signal<{ width: number; height: number }>({ width: 0, height: 0 });
+  const cellView = (
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    imgW: number,
+    imgH: number,
+    image: string,
+  ) => {
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return null;
+    const scaleX = dw / sw;
+    const scaleY = dh / sh;
+    return (
+      <View
+        style={{
+          position: "absolute",
+          left: dx,
+          top: dy,
+          width: dw,
+          height: dh,
+          overflow: "hidden",
+          pointerEvents: "none",
+        }}
+      >
+        <Image
+          src={image}
+          style={{
+            position: "absolute",
+            left: -sx * scaleX,
+            top: -sy * scaleY,
+            width: imgW * scaleX,
+            height: imgH * scaleY,
+            objectFit: "fill",
+            pointerEvents: "none",
+          }}
+        />
+      </View>
+    );
+  };
+
+  const cells = () => {
+    const { width, height } = box();
+    const { image, slice, imageSize, scale } = props.layout;
+    if (width <= 0 || height <= 0 || !slice || !imageSize) return null;
+    const imgW = imageSize.width;
+    const imgH = imageSize.height;
+    const sL = slice.left;
+    const sR = slice.right;
+    const sT = slice.top;
+    const sB = slice.bottom;
+    const sMW = Math.max(0, imgW - sL - sR);
+    const sMH = Math.max(0, imgH - sT - sB);
+    let dL = sL / scale;
+    let dR = sR / scale;
+    let dT = sT / scale;
+    let dB = sB / scale;
+    if (dL + dR > width) {
+      const k = width / (dL + dR);
+      dL *= k;
+      dR *= k;
+    }
+    if (dT + dB > height) {
+      const k = height / (dT + dB);
+      dT *= k;
+      dB *= k;
+    }
+    const dMW = Math.max(0, width - dL - dR);
+    const dMH = Math.max(0, height - dT - dB);
+    return [
+      cellView(0, 0, dL, dT, 0, 0, sL, sT, imgW, imgH, image),
+      cellView(dL, 0, dMW, dT, sL, 0, sMW, sT, imgW, imgH, image),
+      cellView(dL + dMW, 0, dR, dT, sL + sMW, 0, sR, sT, imgW, imgH, image),
+      cellView(0, dT, dL, dMH, 0, sT, sL, sMH, imgW, imgH, image),
+      cellView(dL, dT, dMW, dMH, sL, sT, sMW, sMH, imgW, imgH, image),
+      cellView(dL + dMW, dT, dR, dMH, sL + sMW, sT, sR, sMH, imgW, imgH, image),
+      cellView(0, dT + dMH, dL, dB, 0, sT + sMH, sL, sB, imgW, imgH, image),
+      cellView(dL, dT + dMH, dMW, dB, sL, sT + sMH, sMW, sB, imgW, imgH, image),
+      cellView(dL + dMW, dT + dMH, dR, dB, sL + sMW, sT + sMH, sR, sB, imgW, imgH, image),
+    ];
+  };
+
+  return (
+    <View
+      onLayout={(event: { bounds: { size: { width: number; height: number } } }) => {
+        const w = Math.round(event.bounds.size.width * 10) / 10;
+        const h = Math.round(event.bounds.size.height * 10) / 10;
+        if (w !== box().width || h !== box().height) box.set({ width: w, height: h });
+      }}
+      style={{
+        alignSelf: "flex-start",
+        maxWidth: "100%",
+        position: "relative",
+        overflow: "visible",
+        paddingTop: props.layout.paddingTop,
+        paddingRight: props.layout.paddingRight,
+        paddingBottom: props.layout.paddingBottom,
+        paddingLeft: props.layout.paddingLeft,
+      }}
+    >
+      <If when={box().width > 0 && box().height > 0 && props.layout.slice !== null && props.layout.imageSize !== null}>
+        <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, pointerEvents: "none" }}>
+          {cells()}
+        </View>
+      </If>
+      <If when={box().width <= 0 || box().height <= 0 || props.layout.slice === null || props.layout.imageSize === null}>
+        <Image
+          src={props.layout.image}
+          style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, width: "100%", height: "100%", objectFit: "fill", pointerEvents: "none" }}
+        />
+      </If>
+      {props.decorations.map((deco) => (
+        <Image
+          src={deco.image}
+          style={{
+            position: "absolute",
+            ...(deco.top !== undefined ? { top: deco.top } : {}),
+            ...(deco.right !== undefined ? { right: deco.right } : {}),
+            ...(deco.bottom !== undefined ? { bottom: deco.bottom } : {}),
+            ...(deco.left !== undefined ? { left: deco.left } : {}),
+            ...(deco.width !== undefined ? { width: deco.width } : {}),
+            ...(deco.height !== undefined ? { height: deco.height } : {}),
+            objectFit: "contain",
+            pointerEvents: "none",
+            zIndex: 0,
+          }}
+        />
+      ))}
+      <View style={{ position: "relative", zIndex: 1 }}>
+        {props.children}
+      </View>
+    </View>
+  );
+}
+
+/** 单条消息卡片：头像/昵称/身份/引用/翻牌/媒体/直播卡/礼物/长文折叠/装扮。 */
 function MessageCard(props: {
   message: RoomMessage;
   divider: string;
@@ -526,6 +736,10 @@ function MessageCard(props: {
   audioError: string;
   playingVideoId: string | null;
   liveOnAir: boolean | null;
+  showAvatarFrames?: boolean;
+  bubbleSkinLayout?: RoomBubbleLayout | null;
+  bubbleDecorations?: RoomBubbleDecoration[];
+  tone?: RoomTonePalette;
   onAvatarFail: (key: string) => void;
   onMediaFail: (key: string) => void;
   onToggleExpand: () => void;
@@ -537,6 +751,7 @@ function MessageCard(props: {
   onToggleVideo: () => void;
   onVideoEnd: () => void;
   onOpenLive: () => void;
+  onOpenShare: () => void;
   onRowLayout?: (y: number) => void;
 }) {
   const hovered = signal(false);
@@ -552,17 +767,26 @@ function MessageCard(props: {
   const hasQuote = () => message().kind !== "flip"
     && (message().replyToName !== "" || message().replyToText !== "" || message().replyToMessageId !== "");
   const replyLike = () => message().isMember && hasQuote();
+  const palette = () => props.tone ?? ROOM_TONES.default;
   const nickColor = () => message().isMember
-    ? (replyLike() ? C.replyInk : accent())
-    : message().kind === "gift" ? C.goldInk : C.brand;
+    ? (replyLike() ? palette().memberInk : (props.tone === ROOM_TONES.dark ? "#ffffff" : accent()))
+    : message().kind === "gift" ? C.goldInk : palette().nick;
+  const avatarFrameUrl = () => {
+    if (!props.showAvatarFrames || !message().avatarFrame) return "";
+    if (props.failedAvatars.has(`frame:${message().avatarFrame}`)) return "";
+    return message().avatarFrame;
+  };
+  const skinLayout = () => (!isImage() && !isAudio() && !isVideo() && !isLive() && !isShare() && message().kind !== "flip" && message().kind !== "reply" && message().kind !== "gift")
+    ? (props.bubbleSkinLayout ?? null)
+    : null;
   const copyTarget = () => roomCopyPrimary(message());
   const canDelete = () => props.canDelete === true && props.onDelete !== undefined;
-  const canReply = () => canReplyToRoomMessage(message());
   const quoteColors = () => QUOTE_TONES[props.quoteTone];
   const isImage = () => message().kind === "image" && message().imageUrl !== "";
   const isAudio = () => message().audioUrl !== "";
   const isVideo = () => message().videoUrl !== "";
   const isLive = () => message().kind === "live";
+  const isShare = () => message().kind === "share";
   const isSystem = () => message().kind === "system";
   const longText = () => Array.from(message().text).length > ROOM_LONG_TEXT_LIMIT;
   const audioTotal = () => Math.max(0, message().audioDurationMs / 1000);
@@ -636,10 +860,19 @@ function MessageCard(props: {
             </View>
           </If>
           <If when={!props.compact}>
-            <View class="items-center justify-center rounded-full overflow-hidden" style={{ position: "relative", width: 34, height: 34, marginTop: 2, flexShrink: 0, backgroundImage: "linear-gradient(135deg, #67d9ea, #06b6d4)" }}>
-              <Text style={{ fontSize: 14, fontWeight: 600, color: "#ffffff" }}>{initialOf(message().nick)}</Text>
-              <If when={message().avatar !== "" && !props.failedAvatars.has(message().avatar)}>
-                <Image src={message().avatar} onError={() => props.onAvatarFail(message().avatar)} style={{ position: "absolute", left: 0, top: 0, width: 34, height: 34, borderRadius: 999, objectFit: "cover" }} />
+            <View style={{ position: "relative", width: 34, height: 34, marginTop: 2, flexShrink: 0 }}>
+              <View class="items-center justify-center rounded-full overflow-hidden" style={{ position: "relative", width: 34, height: 34, backgroundImage: "linear-gradient(135deg, #67d9ea, #06b6d4)" }}>
+                <Text style={{ fontSize: 14, fontWeight: 600, color: "#ffffff" }}>{initialOf(message().nick)}</Text>
+                <If when={message().avatar !== "" && !props.failedAvatars.has(message().avatar)}>
+                  <Image src={message().avatar} onError={() => props.onAvatarFail(message().avatar)} style={{ position: "absolute", left: 0, top: 0, width: 34, height: 34, borderRadius: 999, objectFit: "cover" }} />
+                </If>
+              </View>
+              <If when={avatarFrameUrl() !== ""}>
+                <Image
+                  src={avatarFrameUrl()}
+                  onError={() => props.onAvatarFail(`frame:${avatarFrameUrl()}`)}
+                  style={{ position: "absolute", left: -5.4, top: -5.4, width: 44.8, height: 44.8, objectFit: "contain", pointerEvents: "none" }}
+                />
               </If>
             </View>
           </If>
@@ -658,7 +891,7 @@ function MessageCard(props: {
                     <Text style={{ fontSize: 10, fontWeight: 600, lineHeight: 14, color: C.warning }}>{`Lv${message().level}`}</Text>
                   </View>
                 </If>
-                <Text style={{ marginLeft: "auto", fontSize: font2xs(), color: C.placeholder, opacity: hovered() && (copyTarget() !== null || canDelete()) ? 0 : 1 }}>{roomClockTime(message().msgTimeMs)}</Text>
+                <Text style={{ marginLeft: "auto", fontSize: font2xs(), color: palette().time, opacity: hovered() && (copyTarget() !== null || canDelete()) ? 0 : 1 }}>{roomClockTime(message().msgTimeMs)}</Text>
                 <If when={copyTarget() !== null}>
                   <Button
                     accessibilityLabel={`room-copy-${message().id}`}
@@ -724,18 +957,31 @@ function MessageCard(props: {
               </View>
             </If>
 
-            <If when={message().kind !== "flip"}>
+            <If when={message().kind !== "flip" && skinLayout() !== null}>
+              <RoomSkinnedBubble layout={skinLayout()!} decorations={props.bubbleDecorations ?? []}>
+                <View style={{ maxWidth: 760 }}>
+                  <Text style={{ fontSize: fontPx(), color: skinLayout()!.textColor, lineHeight: Math.round(fontPx() * 1.6) }}>{roomTextPreview(message().text, props.expanded)}</Text>
+                  <If when={longText()}>
+                    <Button accessibilityLabel={`room-expand-${message().id}`} onPress={props.onToggleExpand} style={{ alignSelf: "flex-start", paddingLeft: 0, paddingRight: 0, paddingTop: 3, paddingBottom: 0, backgroundColor: "transparent" }}>
+                      <Text style={{ fontSize: fontSm(), color: skinLayout()!.textColor }}>{props.expanded ? "收起" : "展开全文"}</Text>
+                    </Button>
+                  </If>
+                </View>
+              </RoomSkinnedBubble>
+            </If>
+
+            <If when={message().kind !== "flip" && skinLayout() === null}>
               <View
                 style={{
                   alignSelf: "flex-start",
                   maxWidth: "100%",
-                  paddingLeft: isImage() || isAudio() || isVideo() || isLive() ? 0 : 12,
-                  paddingRight: isImage() || isAudio() || isVideo() || isLive() ? 0 : 12,
-                  paddingTop: isImage() || isAudio() || isVideo() || isLive() ? 0 : 7,
-                  paddingBottom: isImage() || isAudio() || isVideo() || isLive() ? 0 : 7,
+                  paddingLeft: isImage() || isAudio() || isVideo() || isLive() || isShare() ? 0 : 12,
+                  paddingRight: isImage() || isAudio() || isVideo() || isLive() || isShare() ? 0 : 12,
+                  paddingTop: isImage() || isAudio() || isVideo() || isLive() || isShare() ? 0 : 7,
+                  paddingBottom: isImage() || isAudio() || isVideo() || isLive() || isShare() ? 0 : 7,
                   borderRadius: 14,
                   borderTopLeftRadius: 6,
-                  backgroundColor: isImage() || isAudio() || isVideo() || isLive() ? undefined : bubbleBackground(),
+                  backgroundColor: isImage() || isAudio() || isVideo() || isLive() || isShare() ? undefined : bubbleBackground(),
                   borderWidth: bubbleBorderColor() ? 1 : 0,
                   borderColor: bubbleBorderColor(),
                 }}
@@ -826,7 +1072,43 @@ function MessageCard(props: {
                   </Button>
                 </If>
 
-                <If when={!isImage() && !isAudio() && !isVideo() && !isLive()}>
+                <If when={isShare()}>
+                  <Button
+                    accessibilityLabel={`room-share-${message().id}`}
+                    onPress={props.onOpenShare}
+                    disabled={message().shareUrl === ""}
+                    class={`overflow-hidden ${MOTION_SURFACE}`}
+                    style={{ width: 272, padding: 0, borderRadius: 12, backgroundColor: C.bg, borderWidth: 1, borderColor: C.border, alignItems: "stretch" }}
+                  >
+                    <View class="flex-row items-center" style={{ gap: 10, paddingLeft: 12, paddingRight: 10, paddingTop: 10, paddingBottom: 10 }}>
+                      <View class="flex-1 min-w-0" style={{ gap: 4 }}>
+                        <Text style={{ fontSize: fontPx(), fontWeight: 600, lineHeight: Math.round(fontPx() * 1.45), color: message().shareUrl !== "" ? C.brandInk : C.text, numberOfLines: 2 }}>
+                          {webShareTitle(message().text) || message().shareDesc || "网页分享"}
+                        </Text>
+                        <If when={message().shareDesc !== "" && webShareTitle(message().text) !== ""}>
+                          <Text style={{ fontSize: fontSm(), color: C.secondary, numberOfLines: 1 }}>{message().shareDesc}</Text>
+                        </If>
+                        <View class="flex-row items-center" style={{ gap: 4, marginTop: 2 }}>
+                          <Image src={UI_ICONS.link} style={{ width: 10, height: 10, tintColor: C.placeholder }} />
+                          <Text style={{ fontSize: fontXs(), color: C.placeholder }}>网页分享</Text>
+                          <If when={message().shareUrl !== ""}>
+                            <Text style={{ fontSize: fontXs(), color: C.secondary, marginLeft: "auto" }}>打开网页</Text>
+                          </If>
+                        </View>
+                      </View>
+                      <View class="items-center justify-center overflow-hidden" style={{ width: 64, height: 64, borderRadius: 8, backgroundColor: C.fill, flexShrink: 0 }}>
+                        <If when={message().shareCover !== "" && !props.failedMedia.has(`share:${message().id}`)}>
+                          <Image src={message().shareCover} onError={() => props.onMediaFail(`share:${message().id}`)} style={{ width: 64, height: 64, objectFit: "cover" }} />
+                        </If>
+                        <If when={message().shareCover === "" || props.failedMedia.has(`share:${message().id}`)}>
+                          <Image src={UI_ICONS.link} style={{ width: 22, height: 22, tintColor: C.placeholder }} />
+                        </If>
+                      </View>
+                    </View>
+                  </Button>
+                </If>
+
+                <If when={!isImage() && !isAudio() && !isVideo() && !isLive() && !isShare()}>
                   <View style={{ maxWidth: 760 }}>
                     <Text style={{ fontSize: fontPx(), color: bubbleColor(), lineHeight: Math.round(fontPx() * 1.6) }}>{roomTextPreview(message().text, props.expanded)}</Text>
                     <If when={longText()}>
@@ -890,6 +1172,7 @@ export function RoomsPage(props: {
   onOpenMessages: () => void;
   onOpenMember?: (userId: number) => void;
   temporaryMember?: () => number | null;
+  temporaryRoomKind?: () => "room" | "small" | null;
   onTemporaryMemberHandled?: () => void;
 }) {
   const account = () => props.store.account();
@@ -908,6 +1191,10 @@ export function RoomsPage(props: {
   };
   const settingValue = (key: string): string => props.store.settingsSnapshot().find((entry) => entry.key === key)?.value || "";
   const bodyFontSize = (): number => (settingValue("messageFontSize") === "compact" ? 12 : settingValue("messageFontSize") === "large" ? 15 : 13);
+  const displayPrefs = () => props.store.roomMessageDisplay();
+  const roomBubbleSkins = createRoomBubbleSkinStore((bubbleId) => props.store.rooms.fetchBubbleSkin(bubbleId));
+  const bgImageState = signal<"loading" | "loaded" | "error">("loading");
+  const bgImagePosition = signal("center");
   const unreadBatch = () => props.store.unread.snapshot();
 
   // ===== 左列：关注房间 =====
@@ -943,10 +1230,14 @@ export function RoomsPage(props: {
   let serverDetailRequest = "";
   const viewMode = signal<ViewMode>("room");
   const scope = signal<Scope>("homeowner");
+  const scopeReloading = signal(false);
   const smallChannelId = signal("");
   const smallQuestion = signal<RoomQuestion | null>(null);
   const smallQuestionLoading = signal(false);
   const smallGate = signal<RoomGate | null>(null);
+  const smallClosed = signal(false);
+  const smallGateCleared = signal(false);
+  const smallAccessDenied = signal("");
   const smallAnswer = signal("");
   const smallSubmitting = signal(false);
   const smallAnswerError = signal("");
@@ -954,6 +1245,17 @@ export function RoomsPage(props: {
   let smallGatePromise: Promise<void> | null = null;
   const roomPermission = signal<RoomPermission | null>(null);
   const roomClosed = signal(false);
+  const smallPreviewMode = signal(false);
+  const alertsMenuOpen = signal(false);
+  const changingAlert = signal<"room" | "small" | "live" | null>(null);
+  const previewEnabled = (): boolean =>
+    props.store.settingsSnapshot().find((entry) => entry.key === "smallRoomQChatPreview")?.value === "1";
+  const showRoomMessages = (): boolean => !smallLocked() || smallPreviewMode();
+  const giftOpen = signal(false);
+  const giftAccount = (): string => {
+    const current = account();
+    return `${current.loggedIn ? 1 : 0}|${current.userId}|${current.savedAtMs}`;
+  };
   let permissionChannel = "";
 
   // ===== 消息流 =====
@@ -1012,10 +1314,14 @@ export function RoomsPage(props: {
   const sendCooldownLeft = signal(0);
   const composing = signal(false);
   let cooldownTimer: ReturnType<typeof setInterval> | undefined;
-  const qchatOptIn = signal(false);
+  const qchatOptIn = signal(true);
+  const markAllBusy = signal(false);
   const qchatConnected = signal(false);
   const qchatStatus = signal("off");
   const qchatHint = signal("");
+  const qchatConnectingSlow = signal(false);
+  const qchatRetryBusy = signal(false);
+  let qchatSlowTimer: ReturnType<typeof setTimeout> | undefined;
   let qchatChannel: { serverId: string; channelId: string } | null = null;
   let realtimeTimer: ReturnType<typeof setInterval> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -1065,12 +1371,11 @@ export function RoomsPage(props: {
   let dateCursor = 0;
   let dateRequestId = 0;
   let dateListRef: ScrollRef | undefined;
-  let dateListHeight = 0;
   let dateContentHeight = 0;
   let dateScrollOffset = 0;
   let datePendingAnchor: { offsetY: number; contentHeight: number } | null = null;
   let albumPollTimer: ReturnType<typeof setInterval> | undefined;
-  let lastTemporaryTarget = 0;
+  let lastTemporarySignature = "";
 
   function stopAudio() {
     if (audioPlayer) {
@@ -1163,10 +1468,13 @@ export function RoomsPage(props: {
       closureChecking.add(item.channelId);
       let verdict: RoomClosureVerdict = "failed";
       try {
-        const permission = await props.store.rooms.fetchPermissions(item.channelId);
-        verdict = isRoomClosed(permission && permission.hasMsgBoardKnown ? permission.hasMsgBoard : null)
-          ? "closed"
-          : "open";
+        const inspected = await props.store.rooms.inspectChannel(item.channelId, false);
+        if (inspected.status === "ok") {
+          verdict = inspected.closed ? "closed" : "open";
+        } else {
+          const msg = inspected.status === "gated" ? (inspected.gate?.message || "") : inspected.message;
+          verdict = msg.includes("关闭") ? "closed" : "failed";
+        }
       } catch (caught) {
         verdict = errorText(caught).includes("关闭") ? "closed" : "failed";
       } finally {
@@ -1309,11 +1617,54 @@ export function RoomsPage(props: {
   const smallRequiresAnswer = (): boolean => smallRoomRequiresAnswer({
     hasChannel: smallChannelId() !== "",
     hasQuestion: smallQuestion() !== null,
-    unlocked: props.store.rooms.isUnlocked(smallChannelId()),
+    unlocked: props.store.rooms.isUnlocked(smallChannelId(), smallQuestion()?.questionId),
   });
-  const smallGateNotice = (): RoomGate | null => smallRoomGateNotice(smallGate());
-  const smallLocked = (): boolean => smallActive() && (smallRequiresAnswer() || smallGateNotice() !== null);
-  const smallGateHintText = (): string => smallRoomGateHint(smallGateNotice());
+  const smallGateNotice = (): RoomGate | null => {
+    if (smallClosed()) return null;
+    if (smallAccessDenied() !== "") {
+      return { kind: "unknown", status: 403, message: smallAccessDenied() };
+    }
+    const gate = smallGate();
+    if (gate && gate.kind === "unknown" && gate.message !== "") return gate;
+    return smallRoomGateNotice(gate);
+  };
+  const smallLocked = (): boolean => smallActive() && !smallClosed() && (smallRequiresAnswer() || smallGateNotice() !== null);
+  const smallTabLocked = (): boolean =>
+    !smallClosed()
+    && (smallRequiresAnswer() || (smallGateNotice() !== null && smallGateNotice()!.kind !== "unknown"));
+  const smallGateHintText = (): string => {
+    const notice = smallGateNotice();
+    if (notice?.kind === "unknown") {
+      return "暂时无法确认入房权限，条件满足后重新进入或重试即可查看";
+    }
+    return smallRoomGateHint(notice);
+  };
+  const smallRoomPreview = (): { text: string; starName: string; msgTime: number } | null => {
+    const channel = smallChannelId();
+    if (!channel) return null;
+    const entry = unreadBatch().previews.find((item) => item.channelId === channel);
+    if (!entry) return null;
+    const text = roomPreviewText(roomPreviewFromRawContent(entry.msgContent), 80);
+    if (!text) return null;
+    return { text, starName: entry.starName || "", msgTime: entry.msgTime || 0 };
+  };
+  const smallAlertsAvailable = (): boolean =>
+    smallChannelId() !== ""
+    && !smallClosed()
+    && smallGateCleared()
+    && !smallRequiresAnswer()
+    && smallGateNotice() === null
+    && !smallQuestionLoading()
+    && !smallPreviewMode();
+  const selectedAlerts = (): RoomAlertPrefs => {
+    const userId = selectedUserId();
+    if (!userId) return { room: false, live: false };
+    return props.store.unread.alertsFor(userId);
+  };
+  const selectedAlertCount = (): number => {
+    const prefs = selectedAlerts();
+    return Number(Boolean(prefs.room)) + Number(Boolean(prefs.small)) + Number(Boolean(prefs.live));
+  };
 
   const currentUnread = (): number => unreadChannelCountOf(unreadBatch(), selectedUserId(), readTarget());
 
@@ -1505,24 +1856,47 @@ export function RoomsPage(props: {
     if (!channel) return;
     permissionChannel = channel;
     try {
-      const permission = await props.store.rooms.fetchPermissions(channel);
+      const inspected = await props.store.rooms.inspectChannel(channel, false);
       if (permissionChannel !== channel || selectedUserId() !== userId || activeChannelId() !== channel) return;
-      roomPermission.set(permission);
-      const known = !!permission && permission.hasMsgBoardKnown;
-      const closed = known && !permission.hasMsgBoard;
-      roomClosed.set(closed);
-      if (known) {
-        const overrides = new Map(closureOverrides());
-        overrides.set(userId, closed ? "closed" : "open");
-        closureOverrides.set(overrides);
-        if (mapLoaded()) reorderRoomList();
+      const official = activeMember()?.official === true;
+      if (inspected.status === "ok") {
+        const perm = inspected.permission ?? null;
+        roomPermission.set(perm);
+        const closed = !official && inspected.closed;
+        roomClosed.set(closed);
+        if (channel === smallChannelId()) {
+          smallClosed.set(closed);
+          smallGateCleared.set(!closed);
+        } else if (channel === roomChannelId() && perm?.hasMsgBoardKnown) {
+          const overrides = new Map(closureOverrides());
+          overrides.set(userId, closed ? "closed" : "open");
+          closureOverrides.set(overrides);
+          if (mapLoaded()) reorderRoomList();
+        }
+      } else {
+        roomPermission.set(null);
+        const message = inspected.status === "gated" ? (inspected.gate?.message || "") : inspected.message;
+        const closed = !official && isRoomClosed(null, message);
+        roomClosed.set(closed);
+        if (channel === smallChannelId()) {
+          smallClosed.set(closed);
+          if (closed) smallGateCleared.set(false);
+        } else if (closed && channel === roomChannelId() && mapLoaded()) {
+          const overrides = new Map(closureOverrides());
+          overrides.set(userId, "closed");
+          closureOverrides.set(overrides);
+          reorderRoomList();
+        }
       }
     } catch (caught) {
-      if (permissionChannel === channel && selectedUserId() === userId) {
+      if (permissionChannel === channel && selectedUserId() === userId && activeChannelId() === channel) {
         roomPermission.set(null);
-        const closed = errorText(caught).includes("关闭");
+        const closed = !(activeMember()?.official) && errorText(caught).includes("关闭");
         roomClosed.set(closed);
-        if (closed && mapLoaded()) {
+        if (channel === smallChannelId()) {
+          smallClosed.set(closed);
+          if (closed) smallGateCleared.set(false);
+        } else if (closed && channel === roomChannelId() && mapLoaded()) {
           const overrides = new Map(closureOverrides());
           overrides.set(userId, "closed");
           closureOverrides.set(overrides);
@@ -1533,23 +1907,64 @@ export function RoomsPage(props: {
   }
 
   // ===== 小房间门禁 =====
-  async function loadSmallGate(channel: string, userId: number): Promise<void> {
+  async function loadSmallGate(channel: string, userId: number, force = false): Promise<void> {
     if (!channel) {
       smallQuestion.set(null);
       smallGate.set(null);
+      smallClosed.set(false);
+      smallGateCleared.set(false);
+      smallAccessDenied.set("");
       smallQuestionLoading.set(false);
       return;
     }
     const token = ++smallGateToken;
     smallQuestionLoading.set(true);
-    let question: RoomQuestion | null = null;
-    let gate: RoomGate | null = null;
-    try { question = await props.store.rooms.fetchQuestion(channel); } catch {}
-    try { gate = await props.store.rooms.fetchGate(channel); } catch {}
-    if (token !== smallGateToken || selectedUserId() !== userId || smallChannelId() !== channel) return;
-    smallQuestion.set(question);
-    smallGate.set(gate);
-    smallQuestionLoading.set(false);
+    try {
+      const inspected = await props.store.rooms.inspectChannel(channel, force);
+      if (token !== smallGateToken || selectedUserId() !== userId || smallChannelId() !== channel) return;
+      const official = activeMember()?.official === true;
+      if (inspected.status === "ok") {
+        smallGate.set(null);
+        smallQuestion.set(null);
+        smallAccessDenied.set("");
+        const closed = !official && inspected.closed;
+        smallClosed.set(closed);
+        smallGateCleared.set(!closed);
+      } else if (inspected.status === "missing") {
+        smallGate.set({ kind: "unknown", status: 0, message: inspected.message || "频道不存在" });
+        smallQuestion.set(null);
+        smallClosed.set(false);
+        smallGateCleared.set(false);
+      } else {
+        const gate = inspected.gate ?? { kind: "unknown", status: 0, message: inspected.message || "需要入房权限" };
+        if (gate.kind === "question") {
+          if (inspected.question?.questionId) {
+            smallGate.set(gate);
+            smallQuestion.set(inspected.question);
+          } else {
+            smallGate.set({ kind: "unknown", status: 0, message: "未取到暗号问题" });
+            smallQuestion.set(null);
+          }
+          smallClosed.set(false);
+          smallGateCleared.set(false);
+        } else {
+          smallGate.set(gate);
+          smallQuestion.set(null);
+          smallClosed.set(!official && isRoomClosed(null, gate.message || ""));
+          smallGateCleared.set(false);
+        }
+      }
+    } catch (caught) {
+      if (token !== smallGateToken || selectedUserId() !== userId || smallChannelId() !== channel) return;
+      smallGate.set({ kind: "unknown", status: 0, message: errorText(caught) || "暂时无法确认小房间权限" });
+      smallQuestion.set(null);
+      smallClosed.set(false);
+      smallGateCleared.set(false);
+    } finally {
+      if (token === smallGateToken && selectedUserId() === userId && smallChannelId() === channel) {
+        smallQuestionLoading.set(false);
+      }
+    }
   }
 
   async function ensureSmallChannel(userId: number, force = false) {
@@ -1565,10 +1980,13 @@ export function RoomsPage(props: {
     smallChannelId.set(nextChannel);
     smallQuestion.set(null);
     smallGate.set(null);
+    smallClosed.set(false);
+    smallGateCleared.set(false);
+    smallAccessDenied.set("");
     smallAnswer.set("");
     smallAnswerError.set("");
     smallGatePromise = null;
-    if (nextChannel) smallGatePromise = loadSmallGate(nextChannel, userId);
+    if (nextChannel) smallGatePromise = loadSmallGate(nextChannel, userId, force);
     if (!nextChannel && viewMode() === "small") {
       viewMode.set("room");
       await openActiveChannel("room", scope(), 0);
@@ -1584,6 +2002,7 @@ export function RoomsPage(props: {
     const answer = smallAnswer().trim();
     const channel = smallChannelId();
     const userId = selectedUserId();
+    const questionId = smallQuestion()?.questionId || "";
     if (!channel || !userId || smallSubmitting() || answer === "") return;
     smallSubmitting.set(true);
     smallAnswerError.set("");
@@ -1594,15 +2013,40 @@ export function RoomsPage(props: {
       trackEvent("room:unlock_small", { result: ok ? "ok" : "fail" });
     };
     try {
-      const result = await props.store.rooms.checkAnswer(channel, smallQuestion()?.questionId || "", answer);
+      const result = await props.store.rooms.checkAnswer(channel, questionId, answer);
       report(result.ok);
       if (selectedUserId() !== userId || smallChannelId() !== channel) return;
       if (!result.ok) {
         smallAnswerError.set(result.message || "暗号不正确");
         return;
       }
-      props.store.rooms.unlock(channel);
+      let confirmed = await props.store.rooms.inspectChannel(channel, true);
+      if (confirmed.status === "gated") {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        if (selectedUserId() !== userId || smallChannelId() !== channel) return;
+        confirmed = await props.store.rooms.inspectChannel(channel, true);
+      }
+      if (selectedUserId() !== userId || smallChannelId() !== channel) return;
+      if (confirmed.status === "missing") {
+        smallGate.set({ kind: "unknown", status: 0, message: confirmed.message || "频道不存在" });
+        smallQuestion.set(null);
+        smallGateCleared.set(false);
+        return;
+      }
+      if (confirmed.status === "gated" && confirmed.gate && confirmed.gate.kind !== "question") {
+        smallGate.set(confirmed.gate);
+        smallQuestion.set(null);
+        smallGateCleared.set(false);
+        return;
+      }
+      props.store.rooms.unlock(channel, questionId);
       smallAnswer.set("");
+      smallGate.set(null);
+      smallQuestion.set(null);
+      smallAccessDenied.set("");
+      const closed = confirmed.status === "ok" && !(activeMember()?.official) && confirmed.closed;
+      smallClosed.set(closed);
+      smallGateCleared.set(!closed);
       if (viewMode() !== "small" || activeChannelId() !== channel) return;
       await reloadAfterUnlock(userId);
     } catch (caught) {
@@ -1610,6 +2054,79 @@ export function RoomsPage(props: {
       smallAnswerError.set(errorText(caught));
     } finally {
       smallSubmitting.set(false);
+    }
+  }
+
+  function handleSmallAccessDenied(channel: string, userId: number, caught: unknown): boolean {
+    const text = errorText(caught);
+    if (viewMode() !== "small" || smallChannelId() !== channel) return false;
+    if (!/暂无权限访问该频道|暂无权限|无权限|没有权限/.test(text)) return false;
+    props.store.rooms.forgetUnlock(channel);
+    smallAccessDenied.set(text || "暂无权限访问该频道");
+    smallGateCleared.set(false);
+    messages.set([]);
+    chatStatus.set("ready");
+    chatStatusText.set("");
+    void loadSmallGate(channel, userId, true);
+    return true;
+  }
+
+  async function toggleRoomAlert(kind: "room" | "small" | "live") {
+    const userId = selectedUserId();
+    if (!userId || changingAlert() !== null) return;
+    const current = selectedAlerts();
+    const nextEnabled = !Boolean(current[kind]);
+    if (kind === "small" && nextEnabled && !smallAlertsAvailable()) {
+      showToast("请先解锁并确认可进入该成员的小房间", "warning");
+      return;
+    }
+    changingAlert.set(kind);
+    try {
+      if (nextEnabled) {
+        try {
+          const perm = await Notifications.permission();
+          if (perm === "default") {
+            const granted = await Notifications.requestPermission();
+            if (granted === "denied") {
+              showToast("系统通知权限未开启，可在系统设置中打开通知权限", "warning");
+            }
+          } else if (perm === "denied") {
+            showToast("系统通知权限已关闭，请前往系统设置开启", "warning");
+          }
+        } catch {}
+      }
+      const next: RoomAlertPrefs = {
+        room: Boolean(current.room),
+        small: Boolean(current.small),
+        live: Boolean(current.live),
+        [kind]: nextEnabled,
+      };
+      await props.store.unread.setAlerts(userId, next);
+      trackEvent("room:alert_toggle", { kind, value: nextEnabled ? "on" : "off" });
+    } catch (caught) {
+      showToast(`通知设置更新失败：${errorText(caught)}`, "error");
+    } finally {
+      changingAlert.set(null);
+    }
+  }
+
+  async function sendTestRoomAlert() {
+    const member = headerMember();
+    const userId = selectedUserId();
+    if (!member || !userId) return;
+    try {
+      const kind = viewMode() === "small" && smallAlertsAvailable() ? "small" : "room";
+      const notice = props.store.alerts.sendTest(userId, kind, memberDisplayName(member));
+      const perm = await Notifications.permission();
+      if (perm === "default") await Notifications.requestPermission();
+      await Notifications.show({
+        id: notice.id,
+        title: notice.title,
+        body: notice.body,
+      });
+      showToast("已发送测试通知", "success");
+    } catch (caught) {
+      showToast(`发送测试通知失败：${errorText(caught)}`, "error");
     }
   }
 
@@ -1667,6 +2184,52 @@ export function RoomsPage(props: {
     return true;
   }
 
+  async function openSmallPreview(userId: number, channel: string, scopeValue: Scope): Promise<void> {
+    const room = overview();
+    if (!room || selectedUserId() !== userId) return;
+    const requestId = selectRequestId;
+    smallPreviewMode.set(true);
+    chatStatus.set("loading");
+    chatStatusText.set("");
+    try {
+      const connected = await connectRealtime(room.serverId, channel, true);
+      if (requestId !== selectRequestId || selectedUserId() !== userId || smallChannelId() !== channel) return;
+      if (!connected) {
+        chatStatus.set("error");
+        chatStatusText.set(qchatHint() || "只读预览连接失败");
+        return;
+      }
+      const ownerId = String(userId);
+      const ownId = String(account().userId || "");
+      const keep = (message: RoomMessage): boolean =>
+        scopeValue === "all" || message.userId === ownerId || message.userId === ownId;
+      const collected: RoomMessage[] = [];
+      const seen = new Set<string>();
+      let endTime = 0;
+      const maxPages = scopeValue === "homeowner" ? 4 : 1;
+      for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+        const page = await props.store.rooms.fetchQChatHistory(room.serverId, channel, 0, endTime, "", 100, false);
+        if (requestId !== selectRequestId || selectedUserId() !== userId || smallChannelId() !== channel) return;
+        for (const message of page.messages) {
+          if (!keep(message) || seen.has(message.id)) continue;
+          seen.add(message.id);
+          collected.push(message);
+        }
+        if (!page.hasMore || page.nextTime <= 0) break;
+        endTime = page.nextTime;
+        if (scopeValue === "homeowner" && collected.length >= 12) break;
+      }
+      if (requestId !== selectRequestId || selectedUserId() !== userId || smallChannelId() !== channel) return;
+      mergeIncoming(collected, "replace");
+      chatStatus.set("ready");
+      chatStatusText.set("");
+    } catch (caught) {
+      if (requestId !== selectRequestId || selectedUserId() !== userId) return;
+      chatStatus.set("error");
+      chatStatusText.set(errorText(caught) || "只读预览加载失败");
+    }
+  }
+
   async function openChannel(mode: ViewMode, channel: string, scopeValue: Scope, hadUnread: number) {
     const userId = selectedUserId();
     const room = overview();
@@ -1675,6 +2238,9 @@ export function RoomsPage(props: {
     if (selectedUserId() !== userId) return;
     viewMode.set(mode);
     scope.set(scopeValue);
+    scopeReloading.set(false);
+    smallPreviewMode.set(false);
+    alertsMenuOpen.set(false);
     messages.set([]);
     historyCursor = 0;
     historyMissStreak = 0;
@@ -1697,12 +2263,23 @@ export function RoomsPage(props: {
     stopAudio();
     stopVideo();
     roomPermission.set(null);
-    roomClosed.set(false);
+    roomClosed.set(mode === "small" ? smallClosed() : false);
     restoreDraft(channel);
     lastMessagePollAt = 0;
     lastMessagePollChannel = "";
     const requestId = ++selectRequestId;
+    if (mode === "small" && smallClosed()) {
+      void ensureServerDetail(room.serverId);
+      chatStatus.set("ready");
+      chatStatusText.set("");
+      await markReadCapturing(userId, mode, hadUnread);
+      return;
+    }
     if (smallLocked()) {
+      if (mode === "small" && previewEnabled() && !roomClosed()) {
+        await openSmallPreview(userId, channel, scopeValue);
+        return;
+      }
       chatStatus.set("ready");
       chatStatusText.set("");
       await markReadCapturing(userId, mode, hadUnread);
@@ -1732,6 +2309,10 @@ export function RoomsPage(props: {
       }
     } catch (caught) {
       if (requestId !== selectRequestId || selectedUserId() !== userId) return;
+      if (handleSmallAccessDenied(channel, userId, caught)) {
+        unreadAnchor.set(null);
+        return;
+      }
       chatStatus.set("error");
       chatStatusText.set(errorText(caught) || "房间消息加载失败");
       unreadAnchor.set(null);
@@ -1750,6 +2331,8 @@ export function RoomsPage(props: {
     stopAudio();
     stopVideo();
     stopRealtimeTimer();
+    resetQChatSlowTimer("off");
+    props.store.unread.setViewing(null);
     if (qchatOptIn()) props.store.rooms.disconnectRealtime();
     qchatConnected.set(false);
     qchatHint.set("");
@@ -1759,11 +2342,16 @@ export function RoomsPage(props: {
     serverDetailLoading.set(false);
     viewMode.set("room");
     scope.set("homeowner");
+    scopeReloading.set(false);
+    smallPreviewMode.set(false);
     smallChannelId.set("");
     smallGateToken += 1;
     smallGatePromise = null;
     smallQuestion.set(null);
     smallGate.set(null);
+    smallClosed.set(false);
+    smallGateCleared.set(false);
+    smallAccessDenied.set("");
     smallQuestionLoading.set(false);
     smallAnswer.set("");
     smallAnswerError.set("");
@@ -1785,6 +2373,7 @@ export function RoomsPage(props: {
     essenceMessages.set([]);
     essenceOpen.set(false);
     fontMenuOpen.set(false);
+    alertsMenuOpen.set(false);
     menu.set(null);
     deleteTarget.set(null);
     albumConfirmOpen.set(false);
@@ -1811,6 +2400,7 @@ export function RoomsPage(props: {
     selectedUserId.set(0);
     chatStatus.set("idle");
     qchatStatus.set("idle");
+    resetQChatSlowTimer("idle");
   }
 
   async function enterRoomFromList(userId: number, starName: string) {
@@ -1818,13 +2408,21 @@ export function RoomsPage(props: {
     await selectMember(userId);
   }
 
-  async function selectMember(userId: number) {
+  async function selectMember(userId: number, initialMode: ViewMode = "room") {
     if (userId === selectedUserId() && chatStatus() === "ready") {
+      if (initialMode === "small" && viewMode() !== "small") {
+        await ensureSmallChannel(userId, false);
+        if (selectedUserId() === userId && smallChannelId() !== "") {
+          await setViewMode("small");
+        }
+        return;
+      }
       void ensureSmallChannel(userId, false);
       return;
     }
     teardownActiveRoom();
     qchatStatus.set("connecting");
+    resetQChatSlowTimer("connecting");
     selectedUserId.set(userId);
     chatStatus.set("loading");
     try {
@@ -1864,10 +2462,20 @@ export function RoomsPage(props: {
       }
       const official = visibleRooms().find((member) => member.userId === userId)?.official === true;
       const initialScope: Scope = official ? "all" : "homeowner";
-      const hadUnread = unreadChannelCountOf(unreadBatch(), userId, "room");
+      let targetMode: ViewMode = "room";
+      let targetChannel = big;
+      if (initialMode === "small" && !official) {
+        await ensureSmallChannel(userId, false);
+        if (selectedUserId() !== userId) return;
+        if (smallChannelId() !== "") {
+          targetMode = "small";
+          targetChannel = smallChannelId();
+        }
+      }
+      const hadUnread = unreadChannelCountOf(unreadBatch(), userId, targetMode);
       entryMarkDepth += 1;
       try {
-        await openChannel("room", big, initialScope, hadUnread);
+        await openChannel(targetMode, targetChannel, initialScope, hadUnread);
       } finally {
         entryMarkDepth = Math.max(0, entryMarkDepth - 1);
       }
@@ -1879,7 +2487,7 @@ export function RoomsPage(props: {
   }
 
   /** 打开临时房间：仅登录后经 server jump 探测频道，不写关注/落盘，只活当前会话。 */
-  async function openTemporaryRoom(userId: number) {
+  async function openTemporaryRoom(userId: number, initialMode: ViewMode = "room") {
     if (!Number.isFinite(userId) || userId <= 0) {
       props.onTemporaryMemberHandled?.();
       return;
@@ -1891,7 +2499,7 @@ export function RoomsPage(props: {
     if (followed().some((member) => member.userId === userId)) {
       temporaryRoom.set(null);
       temporaryChannel.set(null);
-      await selectMember(userId);
+      await selectMember(userId, initialMode);
       props.onTemporaryMemberHandled?.();
       return;
     }
@@ -1911,7 +2519,7 @@ export function RoomsPage(props: {
       const nextServers = new Map(memberServerIds());
       nextServers.set(userId, channel.serverId);
       memberServerIds.set(nextServers);
-      await selectMember(userId);
+      await selectMember(userId, initialMode);
     } catch (caught) {
       showToast(errorText(caught) || "未能打开该成员的大房间", "warning");
     } finally {
@@ -1962,7 +2570,7 @@ export function RoomsPage(props: {
     if (next === scope() || !selectedUserId() || chatStatus() !== "ready" || smallLocked()) return;
     unreadAnchor.set(null);
     scope.set(next);
-    messages.set([]);
+    scopeReloading.set(true);
     historyCursor = 0;
     historyMissStreak = 0;
     historyLoadArmed = true;
@@ -1982,11 +2590,15 @@ export function RoomsPage(props: {
     try {
       await fetchFirstPage(channel, next, requestId);
       if (requestId !== selectRequestId || selectedUserId() !== userId) return;
+      scopeReloading.set(false);
       chatStatus.set("ready");
       scrollToBottomSoon();
       void markSeenSilent();
     } catch (caught) {
       if (requestId !== selectRequestId || selectedUserId() !== userId) return;
+      scopeReloading.set(false);
+      if (handleSmallAccessDenied(channel, userId, caught)) return;
+      messages.set([]);
       chatStatus.set("error");
       chatStatusText.set(errorText(caught) || "房间消息加载失败");
     }
@@ -2026,7 +2638,11 @@ export function RoomsPage(props: {
       }
       if (historyExhausted() && showEndToast) showToast("没有更早的消息了");
     } catch (caught) {
-      if (requestId === selectRequestId) chatStatusText.set(errorText(caught));
+      if (requestId === selectRequestId) {
+        if (!handleSmallAccessDenied(channel, userId, caught)) {
+          chatStatusText.set(errorText(caught));
+        }
+      }
     } finally {
       lastHistoryLoadFinishedAt = Date.now();
       loadingMore.set(false);
@@ -2034,9 +2650,17 @@ export function RoomsPage(props: {
   }
 
   async function reloadAfterUnlock(userId: number) {
+    smallPreviewMode.set(false);
     const channel = smallChannelId();
     const room = overview();
     if (!channel || !room || selectedUserId() !== userId) return;
+    if (smallClosed()) {
+      messages.set([]);
+      roomClosed.set(true);
+      chatStatus.set("ready");
+      chatStatusText.set("");
+      return;
+    }
     const requestId = ++selectRequestId;
     messages.set([]);
     historyCursor = 0;
@@ -2057,6 +2681,7 @@ export function RoomsPage(props: {
       void markSeenSilent();
     } catch (caught) {
       if (requestId !== selectRequestId) return;
+      if (handleSmallAccessDenied(channel, userId, caught)) return;
       chatStatus.set("error");
       chatStatusText.set(errorText(caught) || "房间消息加载失败");
     }
@@ -2109,8 +2734,9 @@ export function RoomsPage(props: {
       if (arrivals.length) flashArrivals(arrivals);
       scrollToBottomSoon();
       void markSeenSilent();
-    } catch {
+    } catch (caught) {
       if (lastMessagePollChannel === key) lastMessagePollAt = 0;
+      handleSmallAccessDenied(channel, userId, caught);
     } finally {
       polling = false;
     }
@@ -2211,14 +2837,30 @@ export function RoomsPage(props: {
     return { serverId: room.serverId, channelId: channel };
   }
 
-  async function connectRealtime(serverId: string, channelId: string): Promise<boolean> {
+  function resetQChatSlowTimer(status: string) {
+    if (qchatSlowTimer !== undefined) {
+      clearTimeout(qchatSlowTimer);
+      qchatSlowTimer = undefined;
+    }
+    if (qchatConnectingSlow()) qchatConnectingSlow.set(false);
+    if (status === "connecting") {
+      qchatSlowTimer = setTimeout(() => {
+        qchatSlowTimer = undefined;
+        if (qchatStatus() === "connecting") qchatConnectingSlow.set(true);
+      }, 8000);
+    }
+  }
+
+  async function connectRealtime(serverId: string, channelId: string, readOnly = false, forceReconnect = false): Promise<boolean> {
     qchatConnected.set(false);
     qchatStatus.set("connecting");
+    resetQChatSlowTimer("connecting");
     qchatHint.set("正在获取云信实时凭据并建立 QChat 连接…");
     try {
-      const status = await props.store.rooms.connectRealtime(serverId, channelId);
+      const status = await props.store.rooms.connectRealtime(serverId, channelId, readOnly, forceReconnect);
       qchatConnected.set(status.connected);
       qchatStatus.set(status.status);
+      resetQChatSlowTimer(status.status);
       qchatHint.set(status.message);
       qchatChannel = { serverId, channelId };
       startRealtimeTimer();
@@ -2226,6 +2868,7 @@ export function RoomsPage(props: {
     } catch (caught) {
       qchatConnected.set(false);
       qchatStatus.set("error");
+      resetQChatSlowTimer("error");
       qchatHint.set(errorText(caught));
       qchatChannel = null;
       stopRealtimeTimer();
@@ -2235,13 +2878,29 @@ export function RoomsPage(props: {
 
   async function connectRealtimeForActive() {
     const channel = activeQChatChannel();
-    if (!channel || smallLocked()) return;
-    await connectRealtime(channel.serverId, channel.channelId);
+    if (!channel || (smallLocked() && !smallPreviewMode())) return;
+    await connectRealtime(channel.serverId, channel.channelId, smallPreviewMode());
+  }
+
+  async function retryQChatConnection() {
+    if (qchatRetryBusy()) return;
+    const channel = activeQChatChannel();
+    if (!channel || (smallLocked() && !smallPreviewMode())) return;
+    qchatRetryBusy.set(true);
+    try {
+      if (!qchatOptIn()) qchatOptIn.set(true);
+      await connectRealtime(channel.serverId, channel.channelId, smallPreviewMode(), true);
+    } finally {
+      qchatRetryBusy.set(false);
+    }
   }
 
   function applyRealtimeBatch(batch: RoomRealtimeBatch) {
+    if (smallPreviewMode()) return;
+    const prevStatus = qchatStatus();
     qchatConnected.set(batch.connected);
     qchatStatus.set(batch.status);
+    if (batch.status !== prevStatus) resetQChatSlowTimer(batch.status);
     if (batch.message !== "" || batch.status === "off") qchatHint.set(batch.message);
     if (batch.messages.length === 0) return;
     if (chatStatus() !== "ready") return;
@@ -2432,6 +3091,7 @@ export function RoomsPage(props: {
   async function confirmDisconnect() {
     confirmDialog.set(null);
     stopRealtimeTimer();
+    resetQChatSlowTimer("disconnected");
     props.store.rooms.disconnectRealtime();
     qchatOptIn.set(false);
     qchatConnected.set(false);
@@ -2470,8 +3130,24 @@ export function RoomsPage(props: {
       ? "该成员未在口袋账号关注，关注后才能发言"
       : "房主已开启全员禁言，暂时不能发言");
   }
-  const composerVisible = (): boolean => account().loggedIn && selectedUserId() !== 0 && !smallLocked() && !roomClosed() && chatStatus() === "ready";
+  const composerVisible = (): boolean =>
+    account().loggedIn
+    && selectedUserId() !== 0
+    && !smallLocked()
+    && !roomClosed()
+    && (chatStatus() === "ready" || scopeReloading());
+  const canSendGift = (): boolean => composerVisible() && roomPermission()?.sendGift === true && activeChannelId() !== "" && !qchatPreviewMode();
+  const qchatPreviewMode = (): boolean => false;
   const canSendNow = (): boolean => composerVisible() && !speakBlocked() && !sendBusy() && sendCooldownLeft() === 0 && qchatOptIn() && qchatConnected() && qchatStatus() === "connected";
+  const showQChatRetry = (): boolean =>
+    composerVisible()
+    && !speakBlocked()
+    && qchatOptIn()
+    && !qchatPreviewMode()
+    && (qchatStatus() === "disconnected"
+      || qchatStatus() === "error"
+      || qchatStatus() === "reconnecting"
+      || (qchatStatus() === "connecting" && qchatConnectingSlow()));
 
   function composerPlaceholder(): string {
     if (!composerVisible()) return "";
@@ -2480,7 +3156,7 @@ export function RoomsPage(props: {
     if (sendBusy()) return "正在发送…";
     if (sendCooldownLeft() > 0) return `发送冷却中（${Math.ceil(sendCooldownLeft() / 1000)}s）…`;
     if (!qchatOptIn()) return "点击此处连接房间后发言";
-    if (qchatStatus() === "connecting") return "正在连接房间…";
+    if (qchatStatus() === "connecting") return qchatConnectingSlow() ? "连接较慢，可点右侧重试…" : "正在连接房间…";
     if (qchatStatus() === "reconnecting") return qchatHint() || "连接断开，正在重连…";
     if (qchatStatus() !== "connected" || !qchatConnected()) return qchatHint() || "房间未连接，暂不能发言";
     return "说点什么…";
@@ -2670,10 +3346,11 @@ export function RoomsPage(props: {
       if (key === "image") return message.imageUrl;
       if (key === "audio") return message.audioUrl;
       if (key === "video") return message.videoUrl;
+      if (key === "share") return message.shareUrl;
       return "";
     })();
     if (!target) return;
-    const label = key === "text" ? "复制文字" : key === "image" ? "复制图片链接" : key === "audio" ? "复制语音链接" : "复制视频链接";
+    const label = key === "text" ? "复制文字" : key === "image" ? "复制图片链接" : key === "audio" ? "复制语音链接" : key === "share" ? "复制网页链接" : "复制视频链接";
     const result = await Clipboard.writeText(target);
     if (result === "failed") showToast(`${label}失败`, "error");
     else showToast(`已${label}`, "success");
@@ -2852,8 +3529,8 @@ export function RoomsPage(props: {
   function openDateDialog() {
     const userId = selectedUserId();
     if (!userId) return;
-    const closed = roomClosed() || isRoomClosedFor(userId);
-    const archive = closureOf(userId) ?? null;
+    const closed = viewMode() === "small" ? smallClosed() : (roomClosed() || isRoomClosedFor(userId));
+    const archive = viewMode() === "small" ? null : (closureOf(userId) ?? null);
     const serverId = activeServerId();
     const channel = resolveRoomDateChannel({
       closed,
@@ -3043,6 +3720,28 @@ export function RoomsPage(props: {
       liveMode: message.liveMode || 0,
       startTimeMs: message.liveStartTime || Date.now(),
     });
+  }
+
+  async function markAllRoomsRead() {
+    if (markAllBusy()) return;
+    const unread = unreadBatch().rooms.filter((room) => room.count > 0).length;
+    if (unread === 0) return;
+    markAllBusy.set(true);
+    try {
+      const result = await props.store.unread.markAllRead();
+      props.store.unread.refresh();
+      showToast(`已将 ${result.rooms} 个房间标为已读`, "success");
+    } catch (caught) {
+      showToast(`一键已读失败：${errorText(caught)}`, "error");
+    } finally {
+      markAllBusy.set(false);
+    }
+  }
+
+  function openShareMessage(message: RoomMessage) {
+    const url = (message.shareUrl || "").trim();
+    if (!/^https?:\/\//i.test(url)) return;
+    void openUrl(url).catch(() => showToast("打开网页失败", "error"));
   }
 
   function openProfileLive(live: LiveItem) {
@@ -3361,10 +4060,30 @@ export function RoomsPage(props: {
     if (realtimeTimer !== undefined) clearInterval(realtimeTimer);
     if (arrivingTimer !== undefined) clearTimeout(arrivingTimer);
     if (scrollToEndTimer !== undefined) clearTimeout(scrollToEndTimer);
+    if (qchatSlowTimer !== undefined) clearTimeout(qchatSlowTimer);
+    props.store.unread.setViewing(null);
     clearSendCooldown();
     stopAudio();
     stopVideo();
     if (qchatOptIn()) props.store.rooms.disconnectRealtime();
+  });
+
+  // 同步当前前台正打开的频道至通知中心：前台聚焦该频道时静默缓冲，失焦/切房后再合并补投。
+  let lastViewingSig = "";
+  effect(() => {
+    const loggedIn = account().loggedIn;
+    const pageActive = props.active();
+    const visible = lifecycle() === "active";
+    const userId = selectedUserId();
+    const mode = viewMode();
+    const ready = chatStatus() === "ready" || scopeReloading();
+    const locked = mode === "small" ? (smallLocked() || smallPreviewMode() || smallClosed()) : roomClosed();
+    const canView = loggedIn && pageActive && visible && ready && !locked && userId > 0;
+    const sig = canView ? `${userId}:${mode}` : "";
+    if (sig === lastViewingSig) return;
+    lastViewingSig = sig;
+    if (canView) props.store.unread.setViewing(userId, mode);
+    else props.store.unread.setViewing(null);
   });
 
   // 未读角标回流时，贴底阅读自动补标。
@@ -3435,16 +4154,26 @@ export function RoomsPage(props: {
     }
   });
 
-  // 模拟原版 /rooms?member=<userId> 路由：App 层写入一次性目标，进入房间页后消费。
+  let lastGiftScopeKey = "";
+  effect(() => {
+    const key = `${giftAccount()}|${activeChannelId()}`;
+    if (key === lastGiftScopeKey) return;
+    lastGiftScopeKey = key;
+    if (giftOpen()) giftOpen.set(false);
+  });
+
+  // 模拟原版 /rooms?member=<userId>&room=small 路由：App 层写入一次性目标，进入房间页后消费。
   effect(() => {
     const target = props.temporaryMember?.() ?? 0;
+    const targetKind = props.temporaryRoomKind?.() === "small" ? "small" : "room";
     if (!target) {
-      lastTemporaryTarget = 0;
+      lastTemporarySignature = "";
       return;
     }
-    if (!props.active() || lastTemporaryTarget === target) return;
-    lastTemporaryTarget = target;
-    void openTemporaryRoom(target);
+    const sig = `${target}:${targetKind}`;
+    if (!props.active() || lastTemporarySignature === sig) return;
+    lastTemporarySignature = sig;
+    void openTemporaryRoom(target, targetKind);
   });
 
   void props.store.rooms.pins.load();
@@ -3454,7 +4183,6 @@ export function RoomsPage(props: {
     startLiveTimer();
   }
 
-  const memberById = () => new Map(visibleRooms().map((member) => [member.userId, member]));
   const quoteMap = (): { byClient: Map<string, RoomMessage>; byServer: Map<string, RoomMessage> } => {
     const byClient = new Map<string, RoomMessage>();
     const byServer = new Map<string, RoomMessage>();
@@ -3473,6 +4201,30 @@ export function RoomsPage(props: {
   const displayRooms = (): RoomEntry[] => orderedRooms();
   const asideWidth = (): number => Math.min(264, Math.max(200, Math.round(windowSize().width * 0.1886)));
   const sideWidth = (): number => Math.min(300, Math.max(240, Math.round(windowSize().width * 0.30)));
+  const mainPaneWidth = (): number => Math.max(0, windowSize().width - sideWidth() - 42);
+  const headCompactIcons = (): boolean => mainPaneWidth() <= 700;
+  const headUltraNarrow = (): boolean => mainPaneWidth() <= 620;
+  const activeBackground = () => {
+    if (!displayPrefs().roomMessageShowBackground) return null;
+    const raw = resolveRoomBackgroundValue(roomPermission());
+    return resolveRoomBackground(raw);
+  };
+  let lastBgUrl = "";
+  effect(() => {
+    const bg = activeBackground();
+    const url = bg?.kind === "image" ? bg.url : "";
+    if (url === lastBgUrl) return;
+    lastBgUrl = url;
+    bgImageState.set("loading");
+    bgImagePosition.set("center");
+  });
+  const activeToneKey = (): "default" | "light" | "dark" => {
+    const bg = activeBackground();
+    if (!bg) return "default";
+    if (bg.kind === "image") return bgImageState() === "loaded" ? bg.tone : "default";
+    return bg.tone;
+  };
+  const activePalette = (): RoomTonePalette => ROOM_TONES[activeToneKey()];
   const asideVisible = (): boolean => windowSize().width > 960;
   const albumPhotos = (): RoomMessage[] => messages().filter((message) => message.imageUrl !== "");
   const isSmallPhoto = (message: RoomMessage): boolean => {
@@ -3518,12 +4270,14 @@ export function RoomsPage(props: {
     roomName: roomChannelName(),
     roomIcon: roomChannelIcon(),
     bigUnread: unreadChannelCountOf(unreadBatch(), selectedUserId(), "room"),
+    roomClosed: isRoomClosedFor(selectedUserId()),
     small: smallChannelId() !== ""
       ? {
           name: smallChannelName(),
           icon: smallChannelIcon(),
           unread: unreadChannelCountOf(unreadBatch(), selectedUserId(), "small"),
-          locked: smallRequiresAnswer(),
+          locked: smallTabLocked(),
+          closed: smallClosed(),
         }
       : null,
   });
@@ -3534,6 +4288,7 @@ export function RoomsPage(props: {
     return newest.text || "[消息]";
   };
   const statusText = (): string => {
+    if (scopeReloading()) return "";
     if (chatStatus() === "loading") return "正在加载房间消息…";
     if (chatStatus() === "error") return chatStatusText() || "房间消息加载失败";
     return "";
@@ -3547,18 +4302,34 @@ export function RoomsPage(props: {
    * 不能在行函数体里提前解构成普通对象。
    */
   function renderTimelineRow(row: () => RoomTimelineRow<RoomMessage>) {
+    const msg = () => row().message;
+    const fontScale = () => bodyFontSize() / 13;
+    const skinEligible = () => {
+      const m = msg();
+      return displayPrefs().roomMessageShowBubbleSkins
+        && m.bubbleId !== ""
+        && !m.imageUrl && !m.audioUrl && !m.videoUrl
+        && m.kind !== "live" && m.kind !== "share" && m.kind !== "gift"
+        && m.kind !== "flip" && m.kind !== "reply";
+    };
+    const bubbleSkin = () => {
+      if (!skinEligible()) return null;
+      const id = msg().bubbleId;
+      roomBubbleSkins.ensure(id);
+      return roomBubbleSkins.get(id);
+    };
     return (
       <MessageCard
-        message={row().message}
+        message={msg()}
         divider={row().divider}
         compact={row().compact}
         unreadDividerText={unreadDividerText()}
-        showUnreadDivider={unreadBeforeId() !== "" && row().message.id === unreadBeforeId()}
+        showUnreadDivider={unreadBeforeId() !== "" && msg().id === unreadBeforeId()}
         ownerId={selectedUserId()}
         fontPx={bodyFontSize()}
-        expanded={expandedMessages().has(row().message.id)}
-        quoteTone={quoteToneFor(row().message, timelineQuoteMaps())}
-        arriving={arrangingIds().has(row().message.id)}
+        expanded={expandedMessages().has(msg().id)}
+        quoteTone={quoteToneFor(msg(), timelineQuoteMaps())}
+        arriving={arrangingIds().has(msg().id)}
         failedAvatars={failedAvatars()}
         failedMedia={failedMedia()}
         playingAudioId={playingAudioId()}
@@ -3566,21 +4337,26 @@ export function RoomsPage(props: {
         audioProgress={audioProgress()}
         audioError={audioError()}
         playingVideoId={playingVideoId()}
-        liveOnAir={liveLoaded() ? liveIdsOnAir().has(row().message.liveId) : null}
+        liveOnAir={liveLoaded() ? liveIdsOnAir().has(msg().liveId) : null}
+        showAvatarFrames={displayPrefs().roomMessageShowAvatarFrames}
+        bubbleSkinLayout={resolveRoomBubbleLayout(bubbleSkin(), "left", { fontScale: fontScale() })}
+        bubbleDecorations={buildRoomBubbleDecorations(bubbleSkin(), "left")}
+        tone={activePalette()}
         onAvatarFail={markAvatarFailed}
         onMediaFail={markMediaFailed}
-        onToggleExpand={() => toggleMessageExpanded(row().message.id)}
-        onCopy={() => copyPrimary(row().message)}
-        onReply={() => startReply(row().message)}
-        onContextMenu={(event) => openMessageMenu(event, row().message)}
-        onImagePress={() => openImagePreview(row().message)}
-        onToggleAudio={() => { void toggleAudio(row().message); }}
-        onToggleVideo={() => toggleVideo(row().message)}
-        onVideoEnd={() => endVideo(row().message)}
-        onOpenLive={() => openLiveMessage(row().message)}
-        canDelete={canDelete(row().message)}
-        onDelete={() => askDeleteMessage(row().message)}
-        onRowLayout={unreadBeforeId() !== "" && row().message.id === unreadBeforeId() ? (y) => unreadDividerY.set(y) : undefined}
+        onToggleExpand={() => toggleMessageExpanded(msg().id)}
+        onCopy={() => copyPrimary(msg())}
+        onReply={() => startReply(msg())}
+        onContextMenu={(event) => openMessageMenu(event, msg())}
+        onImagePress={() => openImagePreview(msg())}
+        onToggleAudio={() => { void toggleAudio(msg()); }}
+        onToggleVideo={() => toggleVideo(msg())}
+        onVideoEnd={() => endVideo(msg())}
+        onOpenLive={() => openLiveMessage(msg())}
+        onOpenShare={() => openShareMessage(msg())}
+        canDelete={canDelete(msg())}
+        onDelete={() => askDeleteMessage(msg())}
+        onRowLayout={unreadBeforeId() !== "" && msg().id === unreadBeforeId() ? (y) => unreadDividerY.set(y) : undefined}
       />
     );
   }
@@ -3608,6 +4384,14 @@ export function RoomsPage(props: {
                 <Text style={{ fontSize: 15, fontWeight: 600, lineHeight: 20, color: C.text }}>关注房间</Text>
                 <Text style={{ fontSize: 11, lineHeight: 15, color: C.secondary, marginTop: 1 }}>{`${visibleRooms().length} 个房间${liveCount() ? ` · ${liveCount()} 直播` : ""}`}</Text>
               </View>
+              <Button accessibilityLabel="room-mark-all-read" disabled={markAllBusy()} onPress={() => { void markAllRoomsRead(); }} class="items-center justify-center rounded-full" style={{ width: 28, height: 28, backgroundColor: C.fillLight, borderWidth: 1, borderColor: C.border }}>
+                <If when={markAllBusy()}>
+                  <Text style={{ fontSize: 12, fontWeight: 700, color: C.secondary }}>…</Text>
+                </If>
+                <If when={!markAllBusy()}>
+                  <Image src={UI_ICONS.check} style={{ width: 13, height: 13, tintColor: C.secondary }} />
+                </If>
+              </Button>
               <Button accessibilityLabel="room-refresh" onPress={() => { void loadRooms(); }} disabled={!account().loggedIn || loadingRooms() || liveRefreshing()} class="items-center justify-center rounded-full" style={{ width: 28, height: 28, backgroundColor: C.fillLight, borderWidth: 1, borderColor: C.border }}>
                 <If when={loadingRooms() || liveRefreshing()}>
                   <Text style={{ fontSize: 12, fontWeight: 700, color: C.secondary }}>…</Text>
@@ -3686,6 +4470,9 @@ export function RoomsPage(props: {
                           <If when={pinned}>
                             <Image src={UI_ICONS.pin} style={{ width: 12, height: 12, tintColor: C.cyan }} />
                           </If>
+                          <If when={!member.official && !member.temporary && roomAlertSummary(props.store.unread.alertsFor(member.userId)) !== ""}>
+                            <Image accessibilityLabel={`room-alert-badge-${member.userId}`} src={UI_ICONS.bellFilled} style={{ width: 12, height: 12, tintColor: C.cyan }} />
+                          </If>
                           <If when={localOnly}>
                             <View style={{ paddingLeft: 5, paddingRight: 5, borderRadius: 8, backgroundColor: "rgba(104,97,124,0.12)" }}>
                               <Text style={{ fontSize: 10, fontWeight: 600, lineHeight: 16, color: C.secondary }}>本地</Text>
@@ -3758,8 +4545,10 @@ export function RoomsPage(props: {
           {/* 右栏：房间消息 */}
           <View class="flex-1 min-w-0 min-h-0 flex-col overflow-hidden" style={{ borderRadius: 18, backgroundColor: "rgba(255,255,255,0.8)", borderWidth: 1, borderColor: "rgba(232,227,244,0.9)", backdropFilter: "blur(18px) saturate(150%)", boxShadow: [{ x: 0, y: 1, blur: 3, spread: 0, color: "rgba(55,42,108,0.05)" }, { x: 0, y: 6, blur: 16, spread: -4, color: "rgba(55,42,108,0.07)" }] }}>
             <If when={selectedUserId() !== 0 && overview() !== null}>
-              {/* 头部：成员头像、名称、队伍徽标、频道页签、置顶 */}
-              <View class="flex-row items-center" style={{ gap: 10, paddingLeft: 16, paddingRight: 16, paddingTop: 10, paddingBottom: 10, borderBottomWidth: 1, borderBottomColor: C.border }}>
+                <If when={alertsMenuOpen()}>
+                  <View onPress={() => alertsMenuOpen.set(false)} style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, zIndex: 35 }} />
+                </If>
+                <View class="flex-row items-center" style={{ gap: 10, paddingLeft: 16, paddingRight: 16, paddingTop: 10, paddingBottom: 10, borderBottomWidth: 1, borderBottomColor: C.border, position: "relative", zIndex: alertsMenuOpen() ? 40 : undefined }}>
                 <View class="items-center justify-center rounded-full overflow-hidden" style={{ position: "relative", width: 42, height: 42, flexShrink: 0, backgroundImage: "linear-gradient(135deg, #67d9ea, #06b6d4)" }}>
                   <Text style={{ fontSize: 17, fontWeight: 600, color: "#ffffff" }}>{initialOf(headerMember() ? memberDisplayName(headerMember()!) : "")}</Text>
                   <If when={!!headerMember() && roomAvatarFor(headerMember()!) !== "" && !failedAvatars().has(roomAvatarFor(headerMember()!))}>
@@ -3769,31 +4558,34 @@ export function RoomsPage(props: {
                 <View class="flex-1 min-w-0">
                   <View class="flex-row items-center" style={{ gap: 8 }}>
                     <Text style={{ fontSize: 15, fontWeight: 600, color: C.text, numberOfLines: 1 }}>{headerMember() ? memberDisplayName(headerMember()!) : "真实房间"}</Text>
-                    <If when={!!headerMember() && shortTeamName(headerMember()!.team) !== ""}>
-                      <View style={{ paddingLeft: 6, paddingRight: 6, borderRadius: 8, backgroundColor: "rgba(116,103,199,0.12)" }}>
+                    <If when={!!headerMember() && !headUltraNarrow() && shortTeamName(headerMember()!.team) !== ""}>
+                      <View style={{ paddingLeft: 6, paddingRight: 6, borderRadius: 8, backgroundColor: "rgba(116,103,199,0.12)", flexShrink: 0 }}>
                         <Text style={{ fontSize: 10, fontWeight: 600, lineHeight: 16, color: headerMember() ? memberTeamAccent(headerMember()!) : C.brand }}>{headerMember() ? shortTeamName(headerMember()!.team) : ""}</Text>
                       </View>
                     </If>
                     <If when={roomClosed()}>
-                      <View style={{ paddingLeft: 6, paddingRight: 6, borderRadius: 8, backgroundColor: "rgba(104,97,124,0.12)" }}>
+                      <View style={{ paddingLeft: 6, paddingRight: 6, borderRadius: 8, backgroundColor: "rgba(104,97,124,0.12)", flexShrink: 0 }}>
                         <Text style={{ fontSize: 10, fontWeight: 600, lineHeight: 16, color: C.secondary }}>已关闭</Text>
                       </View>
                     </If>
                     <If when={selectedRoomLive() !== null}>
-                      <View style={{ paddingLeft: 7, paddingRight: 7, borderRadius: 999, backgroundColor: C.lives }}>
+                      <View style={{ paddingLeft: 7, paddingRight: 7, borderRadius: 999, backgroundColor: C.lives, flexShrink: 0 }}>
                         <Text style={{ fontSize: 10, fontWeight: 600, lineHeight: 17, color: "#ffffff" }}>直播中</Text>
                       </View>
                     </If>
                     <If when={temporaryRoom()?.temporary === true && temporaryRoom()?.userId === selectedUserId()}>
-                      <View accessibilityLabel="room-temp-tag" style={{ paddingLeft: 6, paddingRight: 6, borderRadius: 8, backgroundColor: "rgba(6,182,212,0.14)" }}>
+                      <View accessibilityLabel="room-temp-tag" style={{ paddingLeft: 6, paddingRight: 6, borderRadius: 8, backgroundColor: "rgba(6,182,212,0.14)", flexShrink: 0 }}>
                         <Text style={{ fontSize: 10, fontWeight: 600, lineHeight: 16, color: C.cyanInk }}>临时</Text>
                       </View>
                     </If>
                   </View>
-                  <Text style={{ marginTop: 2, fontSize: 12, color: C.secondary, numberOfLines: 1 }}>{headerSubtitle()}</Text>
+                  <If when={!headUltraNarrow()}>
+                    <Text style={{ marginTop: 2, fontSize: 12, color: C.secondary, numberOfLines: 1 }}>{headerSubtitle()}</Text>
+                  </If>
                 </View>
 
-                <View class="flex-row items-center" style={{ padding: 3, gap: 2, borderRadius: 999, backgroundColor: C.fill, flexShrink: 0, maxWidth: 340 }}>
+                <Scroll horizontal style={{ flexShrink: 1, minWidth: 0, maxWidth: headCompactIcons() ? 220 : 340 }}>
+                <View class="flex-row items-center" style={{ padding: 3, gap: 2, borderRadius: 999, backgroundColor: C.fill, flexShrink: 0 }}>
                   {tabs().map((tab) => {
                     const tabActive = viewMode() === tab.mode;
                     const iconFailed = failedMedia().has(`tab:${tab.icon}`);
@@ -3803,7 +4595,7 @@ export function RoomsPage(props: {
                         role="tab"
                         onPress={() => { void setViewMode(tab.mode); }}
                         class="flex-row items-center"
-                        style={{ gap: 4, maxWidth: 160, paddingLeft: 12, paddingRight: 12, paddingTop: 4, paddingBottom: 4, borderRadius: 999, backgroundColor: tabActive ? "transparent" : "transparent", backgroundImage: tabActive ? "linear-gradient(135deg, #38c3dc, #06b6d4)" : undefined, boxShadow: tabActive ? [{ x: 0, y: 3, blur: 10, spread: -4, color: "rgba(6,182,212,0.6)" }] : undefined }}
+                        style={{ gap: 4, flexShrink: 0, paddingLeft: 12, paddingRight: 12, paddingTop: 4, paddingBottom: 4, borderRadius: 999, backgroundColor: "transparent", backgroundImage: tabActive ? "linear-gradient(135deg, #38c3dc, #06b6d4)" : undefined, boxShadow: tabActive ? [{ x: 0, y: 3, blur: 10, spread: -4, color: "rgba(6,182,212,0.6)" }] : undefined }}
                       >
                         <If when={tab.icon !== "" && !iconFailed}>
                           <Image src={tab.icon} onError={() => markMediaFailed(`tab:${tab.icon}`)} style={{ width: 14, height: 14, borderRadius: 4, objectFit: "cover", flexShrink: 0 }} />
@@ -3814,7 +4606,12 @@ export function RoomsPage(props: {
                         <If when={tab.locked}>
                           <Image src={UI_ICONS.lock} style={{ width: 12, height: 12, tintColor: tabActive ? "#ffffff" : C.warning, flexShrink: 0 }} />
                         </If>
-                        <Text style={{ fontSize: 12, fontWeight: tabActive ? 600 : 400, color: tabActive ? "#ffffff" : C.secondary, numberOfLines: 1 }}>{tab.name}</Text>
+                        <Text style={{ fontSize: 12, fontWeight: tabActive ? 600 : 400, color: tabActive ? "#ffffff" : (tab.closed ? C.placeholder : C.secondary), opacity: !tabActive && tab.closed ? 0.72 : 1, numberOfLines: 1 }}>{tab.name}</Text>
+                        <If when={tab.closed === true}>
+                          <View style={{ paddingLeft: 4, paddingRight: 4, borderRadius: 6, backgroundColor: tabActive ? "rgba(255,255,255,0.22)" : "rgba(104,97,124,0.12)", flexShrink: 0 }}>
+                            <Text style={{ fontSize: 9, fontWeight: 600, lineHeight: 13, color: tabActive ? "#ffffff" : C.secondary }}>已关</Text>
+                          </View>
+                        </If>
                         <If when={tab.unread > 0}>
                           <View class="items-center justify-center" style={{ minWidth: 16, height: 16, paddingLeft: 4, paddingRight: 4, borderRadius: 999, backgroundColor: "#ef4444", flexShrink: 0 }}>
                             <Text style={{ fontSize: 9, fontWeight: 700, lineHeight: 11, color: "#ffffff" }}>{unreadBadgeText(tab.unread)}</Text>
@@ -3824,15 +4621,108 @@ export function RoomsPage(props: {
                     );
                   })}
                 </View>
+                </Scroll>
+
+                <If when={headerMember() !== null && !headerMember()!.official && temporaryRoom()?.temporary !== true}>
+                  <View style={{ position: "relative", flexShrink: 0 }}>
+                    <Button
+                      accessibilityLabel="room-alerts-toggle"
+                      onPress={() => alertsMenuOpen.set(!alertsMenuOpen())}
+                      class="flex-row items-center justify-center"
+                      style={{ gap: headCompactIcons() ? 0 : 5, minWidth: headCompactIcons() ? 30 : 68, paddingLeft: headCompactIcons() ? 7 : 10, paddingRight: headCompactIcons() ? 7 : 10, paddingTop: 4, paddingBottom: 4, borderRadius: 8, backgroundColor: selectedAlertCount() > 0 ? "rgba(6,182,212,0.14)" : C.fill, borderWidth: 1, borderColor: selectedAlertCount() > 0 ? "rgba(6,182,212,0.3)" : C.border }}
+                    >
+                      <Image src={selectedAlertCount() > 0 ? UI_ICONS.bellFilled : UI_ICONS.bell} style={{ width: 13, height: 13, tintColor: selectedAlertCount() > 0 ? C.cyan : C.secondary }} />
+                      <If when={!headCompactIcons()}>
+                        <Text style={{ fontSize: 12, lineHeight: 18, color: selectedAlertCount() > 0 ? C.cyanInk : C.regular }}>
+                          {selectedAlertCount() > 0 ? `通知 ${selectedAlertCount()}` : "通知"}
+                        </Text>
+                      </If>
+                    </Button>
+                    <If when={alertsMenuOpen()}>
+                      <View
+                        testID="room-alerts-popover"
+                        style={{ position: "absolute", right: 0, top: 34, width: 248, zIndex: 45, padding: 10, gap: 6, borderRadius: 12, backgroundColor: "#ffffff", borderWidth: 1, borderColor: C.border, boxShadow: [{ x: 0, y: 10, blur: 28, spread: 0, color: "rgba(55,42,108,0.16)" }] }}
+                      >
+                        <Text style={{ fontSize: 11, fontWeight: 600, color: C.secondary, paddingLeft: 4, paddingBottom: 2 }}>新消息与开播系统通知</Text>
+                        <Button
+                          accessibilityLabel="room-alert-toggle-room"
+                          disabled={changingAlert() !== null}
+                          onPress={() => { void toggleRoomAlert("room"); }}
+                          class="flex-row items-center justify-between"
+                          hoverStyle={{ backgroundColor: C.fillLight }}
+                          style={{ paddingLeft: 8, paddingRight: 8, paddingTop: 7, paddingBottom: 7, borderRadius: 8, backgroundColor: selectedAlerts().room ? "rgba(6,182,212,0.08)" : "transparent" }}
+                        >
+                          <View class="flex-1 min-w-0">
+                            <Text style={{ fontSize: 12.5, fontWeight: 500, color: C.text }}>大房间消息通知</Text>
+                            <Text style={{ fontSize: 10.5, color: C.placeholder }}>成员本人在大房间发言时提醒</Text>
+                          </View>
+                          <View style={{ width: 32, height: 18, borderRadius: 999, padding: 2, backgroundColor: selectedAlerts().room ? C.cyan : C.borderStrong, alignItems: selectedAlerts().room ? "flex-end" : "flex-start", justifyContent: "center" }}>
+                            <View style={{ width: 14, height: 14, borderRadius: 999, backgroundColor: "#ffffff" }} />
+                          </View>
+                        </Button>
+                        <If when={smallChannelId() !== ""}>
+                          <Button
+                            accessibilityLabel="room-alert-toggle-small"
+                            disabled={changingAlert() !== null || (!smallAlertsAvailable() && !selectedAlerts().small)}
+                            onPress={() => { void toggleRoomAlert("small"); }}
+                            class="flex-row items-center justify-between"
+                            hoverStyle={{ backgroundColor: C.fillLight }}
+                            style={{ paddingLeft: 8, paddingRight: 8, paddingTop: 7, paddingBottom: 7, borderRadius: 8, opacity: !smallAlertsAvailable() && !selectedAlerts().small ? 0.56 : 1, backgroundColor: selectedAlerts().small ? "rgba(6,182,212,0.08)" : "transparent" }}
+                          >
+                            <View class="flex-1 min-w-0">
+                              <Text style={{ fontSize: 12.5, fontWeight: 500, color: C.text }}>小房间消息通知</Text>
+                              <Text style={{ fontSize: 10.5, color: C.placeholder }}>
+                                {smallAlertsAvailable() || selectedAlerts().small ? "成员本人在小房间发言时提醒" : "解锁并可进入小房间后可开启"}
+                              </Text>
+                            </View>
+                            <View style={{ width: 32, height: 18, borderRadius: 999, padding: 2, backgroundColor: selectedAlerts().small ? C.cyan : C.borderStrong, alignItems: selectedAlerts().small ? "flex-end" : "flex-start", justifyContent: "center" }}>
+                              <View style={{ width: 14, height: 14, borderRadius: 999, backgroundColor: "#ffffff" }} />
+                            </View>
+                          </Button>
+                        </If>
+                        <Button
+                          accessibilityLabel="room-alert-toggle-live"
+                          disabled={changingAlert() !== null}
+                          onPress={() => { void toggleRoomAlert("live"); }}
+                          class="flex-row items-center justify-between"
+                          hoverStyle={{ backgroundColor: C.fillLight }}
+                          style={{ paddingLeft: 8, paddingRight: 8, paddingTop: 7, paddingBottom: 7, borderRadius: 8, backgroundColor: selectedAlerts().live ? "rgba(244,63,94,0.08)" : "transparent" }}
+                        >
+                          <View class="flex-1 min-w-0">
+                            <Text style={{ fontSize: 12.5, fontWeight: 500, color: C.text }}>个人开播通知</Text>
+                            <Text style={{ fontSize: 10.5, color: C.placeholder }}>检测到成员开启个人直播时提醒</Text>
+                          </View>
+                          <View style={{ width: 32, height: 18, borderRadius: 999, padding: 2, backgroundColor: selectedAlerts().live ? C.lives : C.borderStrong, alignItems: selectedAlerts().live ? "flex-end" : "flex-start", justifyContent: "center" }}>
+                            <View style={{ width: 14, height: 14, borderRadius: 999, backgroundColor: "#ffffff" }} />
+                          </View>
+                        </Button>
+                        <If when={props.store.dev.isDebug()}>
+                          <View style={{ height: 1, backgroundColor: C.border, marginTop: 2, marginBottom: 2 }} />
+                          <Button
+                            accessibilityLabel="room-alert-send-test"
+                            onPress={() => { void sendTestRoomAlert(); }}
+                            class="flex-row items-center justify-center"
+                            hoverStyle={{ backgroundColor: C.fill }}
+                            style={{ paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: C.fillLight }}
+                          >
+                            <Text style={{ fontSize: 11.5, fontWeight: 500, color: C.brand }}>发送测试通知</Text>
+                          </Button>
+                        </If>
+                      </View>
+                    </If>
+                  </View>
+                </If>
 
                 <Button
                   accessibilityLabel="room-pin-toggle"
                   onPress={() => { void togglePin(selectedUserId(), "header"); }}
                   class="flex-row items-center justify-center"
-                  style={{ gap: 5, minWidth: 74, flexShrink: 0, paddingLeft: 10, paddingRight: 10, paddingTop: 4, paddingBottom: 4, borderRadius: 8, backgroundColor: isPinned(selectedUserId()) ? "rgba(6,182,212,0.14)" : C.fill, borderWidth: 1, borderColor: isPinned(selectedUserId()) ? "rgba(6,182,212,0.3)" : C.border }}
+                  style={{ gap: headCompactIcons() ? 0 : 5, minWidth: headCompactIcons() ? 30 : 74, flexShrink: 0, paddingLeft: headCompactIcons() ? 7 : 10, paddingRight: headCompactIcons() ? 7 : 10, paddingTop: 4, paddingBottom: 4, borderRadius: 8, backgroundColor: isPinned(selectedUserId()) ? "rgba(6,182,212,0.14)" : C.fill, borderWidth: 1, borderColor: isPinned(selectedUserId()) ? "rgba(6,182,212,0.3)" : C.border }}
                 >
                   <Image src={UI_ICONS.pin} style={{ width: 13, height: 13, tintColor: isPinned(selectedUserId()) ? C.cyan : C.secondary }} />
-                  <Text style={{ fontSize: 12, lineHeight: 18, color: isPinned(selectedUserId()) ? C.cyanInk : C.regular }}>{isPinned(selectedUserId()) ? "已置顶" : "置顶"}</Text>
+                  <If when={!headCompactIcons()}>
+                    <Text style={{ fontSize: 12, lineHeight: 18, color: isPinned(selectedUserId()) ? C.cyanInk : C.regular }}>{isPinned(selectedUserId()) ? "已置顶" : "置顶"}</Text>
+                  </If>
                 </Button>
 
                 <If when={temporaryRoom()?.temporary === true && temporaryRoom()?.userId === selectedUserId()}>
@@ -3844,8 +4734,80 @@ export function RoomsPage(props: {
               </View>
 
               <View class="flex-1 min-h-0 flex-row">
-                {/* 聊天列 */}
-                <View class="flex-1 min-w-0 flex-col" style={{ position: "relative" }}>
+                {/* 聊天列（支持实色 / 图片房间背景与深浅色调自适应） */}
+                <View class="flex-1 min-w-0 flex-col" style={{ position: "relative", overflow: "hidden" }}>
+                  <If when={activeBackground()?.kind === "color"}>
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                        backgroundColor: (() => {
+                          const bg = activeBackground();
+                          return bg && bg.kind === "color" ? bg.color : undefined;
+                        })(),
+                        pointerEvents: "none",
+                      }}
+                    />
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                        backgroundColor: activeToneKey() === "dark" ? "rgba(6,7,12,0.18)" : "rgba(255,255,255,0.16)",
+                        pointerEvents: "none",
+                      }}
+                    />
+                  </If>
+                  <If when={activeBackground()?.kind === "image" && bgImageState() !== "error"}>
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                        opacity: bgImageState() === "loaded" ? 1 : 0,
+                        pointerEvents: "none",
+                      }}
+                    >
+                      <Image
+                        src={(() => {
+                          const bg = activeBackground();
+                          return bg && bg.kind === "image" ? bg.url : "";
+                        })()}
+                        onLoad={(event) => {
+                          const w = event.size?.width ?? 0;
+                          const h = event.size?.height ?? 0;
+                          bgImagePosition.set(roomBackgroundPositionForSize(w, h));
+                          bgImageState.set("loaded");
+                        }}
+                        onError={() => bgImageState.set("error")}
+                        style={{
+                          width: "100%",
+                          height: "100%",
+                          objectFit: "cover",
+                          objectPosition: bgImagePosition(),
+                          pointerEvents: "none",
+                        }}
+                      />
+                      <View
+                        style={{
+                          position: "absolute",
+                          left: 0,
+                          top: 0,
+                          right: 0,
+                          bottom: 0,
+                          backgroundImage: "linear-gradient(180deg, rgba(6,7,12,0.28) 0%, rgba(6,7,12,0.10) 22%, rgba(6,7,12,0.08) 58%, rgba(6,7,12,0.34) 100%)",
+                          pointerEvents: "none",
+                        }}
+                      />
+                    </View>
+                  </If>
                   <If when={fontMenuOpen()}>
                     <View onPress={() => fontMenuOpen.set(false)} style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, zIndex: 18 }} />
                   </If>
@@ -3942,14 +4904,27 @@ export function RoomsPage(props: {
                   </If>
 
                   {/* 小房间锁定层 */}
-                  <If when={smallLocked()}>
+                  <If when={smallLocked() && !smallPreviewMode()}>
                     <View class="flex-1 items-center justify-center" style={{ padding: 24 }}>
                       <View class="items-center" style={{ width: 340, paddingLeft: 22, paddingRight: 22, paddingTop: 26, paddingBottom: 22, gap: 12, borderRadius: 18, backgroundColor: C.bg, borderWidth: 1, borderColor: C.border, boxShadow: [{ x: 0, y: 8, blur: 28, spread: 0, color: "rgba(0,0,0,0.06)" }] }}>
                         <View class="items-center justify-center rounded-full" style={{ width: 38, height: 38, backgroundColor: C.warningLight }}>
                           <Image src={UI_ICONS.lock} style={{ width: 18, height: 18, tintColor: C.warning }} />
                         </View>
                         <If when={smallGateNotice() !== null}>
-                          <Text testID="small-gate-title" style={{ fontSize: 14, fontWeight: 600, color: C.text, textAlign: "center" }}>{`「${smallChannelName() || "小房间"}」需要权限`}</Text>
+                          <Text testID="small-gate-title" style={{ width: "100%", fontSize: 14, fontWeight: 600, color: C.text, textAlign: "center" }}>{`「${smallChannelName() || "小房间"}」需要权限`}</Text>
+                          <If when={smallRoomPreview() !== null}>
+                            <View testID="small-room-preview" style={{ width: "100%", paddingLeft: 12, paddingRight: 12, paddingTop: 8, paddingBottom: 8, gap: 2, borderRadius: 8, backgroundColor: C.fillLight, borderWidth: 1, borderColor: C.border }}>
+                              <View class="flex-row items-center justify-between" style={{ gap: 6 }}>
+                                <Text style={{ fontSize: 10.5, fontWeight: 600, color: C.secondary }}>最新消息</Text>
+                                <If when={smallRoomPreview()!.msgTime > 0}>
+                                  <Text style={{ fontSize: 10.5, color: C.placeholder }}>{roomShortDateTime(smallRoomPreview()!.msgTime)}</Text>
+                                </If>
+                              </View>
+                              <Text style={{ fontSize: 12, lineHeight: 18, color: C.regular, numberOfLines: 2 }}>
+                                {smallRoomPreview()!.starName ? `${smallRoomPreview()!.starName}：${smallRoomPreview()!.text}` : smallRoomPreview()!.text}
+                              </Text>
+                            </View>
+                          </If>
                           <If when={smallGateNotice()!.message !== ""}>
                             <View testID="small-gate-message" style={{ width: "100%", paddingLeft: 12, paddingRight: 12, paddingTop: 9, paddingBottom: 9, borderLeftWidth: 3, borderLeftColor: C.warning, borderRadius: 6, backgroundColor: C.fill }}>
                               <Text style={{ fontSize: 13, lineHeight: 21, color: C.text }}>{smallGateNotice()!.message}</Text>
@@ -3958,7 +4933,20 @@ export function RoomsPage(props: {
                           <Text testID="small-gate-hint" style={{ fontSize: 11, lineHeight: 17, color: C.placeholder, textAlign: "center" }}>{smallGateHintText()}</Text>
                         </If>
                         <If when={smallGateNotice() === null}>
-                          <Text testID="small-question-title" style={{ fontSize: 14, fontWeight: 600, color: C.text, textAlign: "center" }}>{`「${smallChannelName() || "小房间"}」需要暗号`}</Text>
+                          <Text testID="small-question-title" style={{ width: "100%", fontSize: 14, fontWeight: 600, color: C.text, textAlign: "center" }}>{`「${smallChannelName() || "小房间"}」需要暗号`}</Text>
+                          <If when={smallRoomPreview() !== null}>
+                            <View testID="small-room-preview" style={{ width: "100%", paddingLeft: 12, paddingRight: 12, paddingTop: 8, paddingBottom: 8, gap: 2, borderRadius: 8, backgroundColor: C.fillLight, borderWidth: 1, borderColor: C.border }}>
+                              <View class="flex-row items-center justify-between" style={{ gap: 6 }}>
+                                <Text style={{ fontSize: 10.5, fontWeight: 600, color: C.secondary }}>最新消息</Text>
+                                <If when={smallRoomPreview()!.msgTime > 0}>
+                                  <Text style={{ fontSize: 10.5, color: C.placeholder }}>{roomShortDateTime(smallRoomPreview()!.msgTime)}</Text>
+                                </If>
+                              </View>
+                              <Text style={{ fontSize: 12, lineHeight: 18, color: C.regular, numberOfLines: 2 }}>
+                                {smallRoomPreview()!.starName ? `${smallRoomPreview()!.starName}：${smallRoomPreview()!.text}` : smallRoomPreview()!.text}
+                              </Text>
+                            </View>
+                          </If>
                           <If when={!!smallQuestion()?.question}>
                             <View testID="small-question-text" style={{ width: "100%", paddingLeft: 12, paddingRight: 12, paddingTop: 9, paddingBottom: 9, borderLeftWidth: 3, borderLeftColor: "#f3dca6", borderRadius: 6, backgroundColor: C.fill }}>
                               <Text style={{ fontSize: 13, lineHeight: 21, color: C.text }}>{smallQuestion()?.question || ""}</Text>
@@ -3996,7 +4984,7 @@ export function RoomsPage(props: {
                   </If>
 
                   {/* 消息列表 / 空态 */}
-                  <If when={!smallLocked() && messages().length > 0}>
+                  <If when={showRoomMessages() && messages().length > 0}>
                     <Scroll
                       ref={(node) => { listRef = node ?? undefined; }}
                       class="flex-1 min-h-0"
@@ -4029,7 +5017,7 @@ export function RoomsPage(props: {
                     </Scroll>
                   </If>
 
-                  <If when={!smallLocked() && messages().length === 0}>
+                  <If when={showRoomMessages() && messages().length === 0}>
                     <View class="flex-1 items-center justify-center" style={{ padding: 28, gap: 8 }}>
                       <Image src={UI_ICONS.dockRoom} style={{ width: 30, height: 30, tintColor: C.placeholder }} />
                       <If when={chatStatus() === "loading"}>
@@ -4050,7 +5038,43 @@ export function RoomsPage(props: {
                     </View>
                   </If>
 
-                  <If when={statusText() !== "" && messages().length > 0 && !smallLocked()}>
+                  <If when={smallLocked() && smallPreviewMode()}>
+                    <View testID="small-preview-gate" class="rounded-xl" style={{ flexShrink: 0, marginLeft: 16, marginRight: 16, marginTop: 8, marginBottom: 8, paddingLeft: 12, paddingRight: 12, paddingTop: 9, paddingBottom: 9, gap: 7, backgroundColor: "#fffaf0", borderWidth: 1, borderColor: "#f3dca6" }}>
+                      <Text style={{ fontSize: 12, fontWeight: 600, color: "#7c5a18" }}>
+                        {smallGateNotice() !== null ? "只读预览 · 入房权限未满足" : "只读预览 · 入房暗号未通过"}
+                      </Text>
+                      <If when={smallGateNotice() !== null && smallGateNotice()!.message !== ""}>
+                        <Text style={{ fontSize: 11.5, lineHeight: 17, color: "#7c5a18" }}>{smallGateNotice()!.message}</Text>
+                      </If>
+                      <If when={smallGateNotice() === null}>
+                        <If when={!!smallQuestion()?.question}>
+                          <Text style={{ fontSize: 12, lineHeight: 18, color: "#5b556d" }}>{smallQuestion()?.question || ""}</Text>
+                        </If>
+                        <View class="flex-row items-center" style={{ gap: 6 }}>
+                          <View class="flex-1 min-w-0 rounded-lg overflow-hidden" style={{ height: 32, backgroundColor: "#ffffff", borderWidth: 1, borderColor: "#e8e3f4" }}>
+                            <Input
+                              testID="small-preview-answer"
+                              accessibilityLabel="small-preview-answer"
+                              value={smallAnswer()}
+                              readonly={smallSubmitting()}
+                              onChange={(event) => changeSmallAnswer(event.value)}
+                              onSubmit={() => { void submitSmallAnswer(); }}
+                              placeholder="输入暗号解锁"
+                              style={{ flex: 1, height: 30, paddingLeft: 10, paddingRight: 10, fontSize: 12, color: "#1f1b2e" }}
+                            />
+                          </View>
+                          <Button accessibilityLabel="small-preview-answer-submit" disabled={smallSubmitting() || smallAnswer().trim() === ""} onPress={() => { void submitSmallAnswer(); }} class="items-center justify-center rounded-lg" style={{ height: 32, paddingLeft: 14, paddingRight: 14, backgroundColor: smallSubmitting() || smallAnswer().trim() === "" ? "#f5f3fb" : "#7467c7" }}>
+                            <Text style={{ fontSize: 12, fontWeight: 600, color: smallSubmitting() || smallAnswer().trim() === "" ? "#9a94ab" : "#ffffff" }}>{smallSubmitting() ? "校验中…" : "进入"}</Text>
+                          </Button>
+                        </View>
+                        <If when={smallAnswerError() !== ""}>
+                          <Text style={{ fontSize: 11, color: "#f43f5e" }}>{smallAnswerError()}</Text>
+                        </If>
+                      </If>
+                    </View>
+                  </If>
+
+                  <If when={statusText() !== "" && messages().length > 0 && showRoomMessages()}>
                     <View style={{ flexShrink: 0, paddingLeft: 16, paddingRight: 16, paddingTop: 8, paddingBottom: 8, borderTopWidth: 1, borderTopColor: C.border }}>
                       <Text style={{ fontSize: 11, color: C.secondary }}>{statusText()}</Text>
                     </View>
@@ -4082,6 +5106,20 @@ export function RoomsPage(props: {
                     </Button>
                   </If>
 
+                  <If when={giftOpen() && canSendGift()}>
+                    <View style={{ position: "absolute", right: 14, bottom: 62, zIndex: 60 }}>
+                      <GiftPanel
+                        store={props.store}
+                        kind="room"
+                        channelId={activeChannelId()}
+                        account={giftAccount()}
+                        memberName={headerMember() ? memberDisplayName(headerMember()!) : ""}
+                        canSend={canSendGift()}
+                        onClose={() => giftOpen.set(false)}
+                      />
+                    </View>
+                  </If>
+
                   {/* 输入条 */}
                   <If when={composerVisible()}>
                     <View style={{ flexShrink: 0, paddingLeft: 16, paddingRight: 16, paddingTop: 10, paddingBottom: 10, borderTopWidth: 1, borderTopColor: C.border }}>
@@ -4095,9 +5133,15 @@ export function RoomsPage(props: {
                         </View>
                       </If>
                       <View class="flex-row items-center" style={{ gap: 8 }}>
-                        <If when={qchatOptIn()}>
-                          <Button accessibilityLabel="room-realtime-disconnect" onPress={() => confirmDialog.set("disconnect")} disabled={sendBusy()} style={{ paddingLeft: 4, paddingRight: 4, paddingTop: 4, paddingBottom: 4, backgroundColor: "transparent" }}>
-                            <Text style={{ fontSize: 12, color: C.dangerInk }}>断开连接</Text>
+                        <If when={canSendGift()}>
+                          <Button
+                            testID="room-gift-toggle"
+                            accessibilityLabel={giftOpen() ? "收起礼物" : "送礼物"}
+                            onPress={() => giftOpen.set(!giftOpen())}
+                            class="items-center justify-center"
+                            style={{ width: 36, height: 36, flexShrink: 0, borderRadius: 999, backgroundColor: giftOpen() ? "rgba(229,160,13,0.24)" : "rgba(229,160,13,0.12)", borderWidth: 1, borderColor: "rgba(190,133,15,0.28)" }}
+                          >
+                            <Image src={UI_ICONS.dockElections} style={{ width: 16, height: 16, tintColor: "#8a6208" }} />
                           </Button>
                         </If>
                         <View class="flex-1 min-w-0 rounded-full overflow-hidden" style={{ height: 38, backgroundColor: speakBlocked() ? C.warningBg : C.bg, borderWidth: 1, borderColor: speakBlocked() ? "#f3dca6" : C.borderStrong }}>
@@ -4131,6 +5175,23 @@ export function RoomsPage(props: {
                             </Button>
                           </If>
                         </View>
+                        <If when={showQChatRetry()}>
+                          <Button
+                            accessibilityLabel="room-qchat-retry"
+                            disabled={qchatRetryBusy()}
+                            onPress={() => { void retryQChatConnection(); }}
+                            class="items-center justify-center rounded-full"
+                            hoverStyle={{ backgroundColor: C.fill }}
+                            style={{ width: 34, height: 34, flexShrink: 0, backgroundColor: C.fillLight, borderWidth: 1, borderColor: C.border }}
+                          >
+                            <If when={qchatRetryBusy()}>
+                              <Text style={{ fontSize: 12, fontWeight: 700, color: C.secondary }}>…</Text>
+                            </If>
+                            <If when={!qchatRetryBusy()}>
+                              <Image src={UI_ICONS.refresh} style={{ width: 13, height: 13, tintColor: C.secondary }} />
+                            </If>
+                          </Button>
+                        </If>
                         <Button
                           accessibilityLabel="room-send-message"
                           onPress={() => { void sendMessage("button"); }}
@@ -4442,7 +5503,10 @@ export function RoomsPage(props: {
             </View>
             <Scroll class="flex-1 min-h-0" contentStyle={{ paddingLeft: 10, paddingRight: 10, paddingTop: 6, paddingBottom: 12 }}>
               <If when={essenceMessages().length > 0}>
-                {essenceMessages().map((message) => (
+                {essenceMessages().map((message) => {
+                  const role = roomRoleLabel(message, selectedUserId());
+                  const nickColor = role === "房主" ? C.cyanInk : role === "成员" ? C.guestInk : C.brand;
+                  return (
                   <View class="flex-row items-start" style={{ gap: 10, paddingLeft: 10, paddingRight: 10, paddingTop: 10, paddingBottom: 10, borderRadius: 10 }}>
                     <View class="items-center justify-center rounded-full overflow-hidden" style={{ width: 36, height: 36, flexShrink: 0, backgroundImage: "linear-gradient(135deg, #67d9ea, #06b6d4)" }}>
                       <Text style={{ fontSize: 13, fontWeight: 600, color: "#ffffff" }}>{initialOf(message.nick)}</Text>
@@ -4452,10 +5516,10 @@ export function RoomsPage(props: {
                     </View>
                     <View class="flex-1 min-w-0" style={{ gap: 3 }}>
                       <View class="flex-row items-center" style={{ gap: 6 }}>
-                        <Text style={{ fontSize: 12.5, fontWeight: 600, color: message.isMember ? C.cyanInk : C.brand, numberOfLines: 1 }}>{message.nick}</Text>
-                        <If when={message.isMember}>
-                          <View style={{ paddingLeft: 6, paddingRight: 6, borderRadius: 999, backgroundColor: C.cyan }}>
-                            <Text style={{ fontSize: 10, fontWeight: 600, lineHeight: 16, color: "#ffffff" }}>房主</Text>
+                        <Text style={{ fontSize: 12.5, fontWeight: 600, color: nickColor, numberOfLines: 1 }}>{message.nick}</Text>
+                        <If when={role !== null}>
+                          <View style={{ paddingLeft: 6, paddingRight: 6, borderRadius: 999, backgroundColor: role === "房主" ? C.cyan : C.guest }}>
+                            <Text style={{ fontSize: 10, fontWeight: 600, lineHeight: 16, color: "#ffffff" }}>{role}</Text>
                           </View>
                         </If>
                         <Text style={{ marginLeft: "auto", fontSize: 11, color: C.placeholder }}>{roomShortDateTime(message.msgTimeMs)}</Text>
@@ -4476,7 +5540,8 @@ export function RoomsPage(props: {
                       </If>
                     </View>
                   </View>
-                ))}
+                  );
+                })}
               </If>
               <If when={essenceMessages().length === 0}>
                 <View class="items-center justify-center" style={{ paddingTop: 50, paddingBottom: 40, gap: 8 }}>
@@ -4629,7 +5694,10 @@ export function RoomsPage(props: {
                       <Text style={{ fontSize: 12, lineHeight: 18, color: C.warningInk }}>{`这一天没有消息，以下是之前最近的一页（${dateFallbackDate()}）`}</Text>
                     </View>
                   </If>
-                  {dateMessages().map((message) => (
+                  {dateMessages().map((message) => {
+                    const role = roomRoleLabel(message, selectedUserId());
+                    const nickColor = role === "房主" ? C.cyanInk : role === "成员" ? C.guestInk : C.brand;
+                    return (
                     <View testID={`room-date-message-${message.id}`} class="flex-row items-start" style={{ gap: 9, paddingTop: 9, paddingBottom: 9, borderBottomWidth: 1, borderBottomColor: C.border }}>
                       <View class="items-center justify-center rounded-full overflow-hidden" style={{ width: 34, height: 34, flexShrink: 0, backgroundImage: "linear-gradient(135deg, #67d9ea, #06b6d4)" }}>
                         <Text style={{ fontSize: 13, fontWeight: 600, color: "#ffffff" }}>{initialOf(message.nick)}</Text>
@@ -4639,7 +5707,12 @@ export function RoomsPage(props: {
                       </View>
                       <View class="flex-1 min-w-0" style={{ gap: 4 }}>
                         <View class="flex-row items-center" style={{ gap: 6 }}>
-                          <Text style={{ flexShrink: 1, fontSize: 12.5, fontWeight: 600, color: message.isMember ? C.cyanInk : C.brand, numberOfLines: 1 }}>{message.nick}</Text>
+                          <Text style={{ flexShrink: 1, fontSize: 12.5, fontWeight: 600, color: nickColor, numberOfLines: 1 }}>{message.nick}</Text>
+                          <If when={role !== null}>
+                            <View style={{ paddingLeft: 6, paddingRight: 6, borderRadius: 999, backgroundColor: role === "房主" ? C.cyan : C.guest }}>
+                              <Text style={{ fontSize: 10, fontWeight: 600, lineHeight: 16, color: "#ffffff" }}>{role}</Text>
+                            </View>
+                          </If>
                           <Text style={{ marginLeft: "auto", flexShrink: 0, fontSize: 11, color: C.placeholder }}>{roomDateFullTime(message.msgTimeMs)}</Text>
                         </View>
                         <If when={message.imageUrl !== ""}>
@@ -4665,7 +5738,8 @@ export function RoomsPage(props: {
                         </If>
                       </View>
                     </View>
-                  ))}
+                    );
+                  })}
                   <View class="flex-row items-center justify-center" style={{ paddingTop: 10, paddingBottom: 6 }}>
                     <If when={dateLoadingMore()}>
                       <Text style={{ fontSize: 11, color: C.placeholder }}>正在加载更早的消息…</Text>

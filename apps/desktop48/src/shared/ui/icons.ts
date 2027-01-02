@@ -57,6 +57,10 @@ import position from "../../assets/icons/ui-position.svg";
 import chatLine from "../../assets/icons/ui-chat-line.svg";
 import videoPlay from "../../assets/icons/ui-video-play.svg";
 import check from "../../assets/icons/ui-check.svg";
+import bell from "../../assets/icons/ui-bell.svg";
+import bellFilled from "../../assets/icons/ui-bell-filled.svg";
+import magic from "../../assets/icons/ui-magic.svg";
+import tools from "../../assets/icons/ui-tools.svg";
 
 /** MediaIcon / Element Plus 图标资源：单色 SVG，由 NSH Image tintColor 着色。 */
 export const UI_ICONS = {
@@ -110,6 +114,10 @@ export const UI_ICONS = {
   chatLine,
   videoPlay,
   check,
+  bell,
+  bellFilled,
+  magic,
+  tools,
   playlist,
   dockAlbums,
   dockElections,
