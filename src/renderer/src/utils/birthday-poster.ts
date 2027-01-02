@@ -123,7 +123,7 @@ const BADGE_LABEL = '今日生辰'
 /** 保存对话框的建议文件名：中文姓名保留，非法字符与空白按共用规则去掉 */
 export function posterFileName(entry: BirthdayEntry, today: Date): string {
   const name = sanitizeFileName(entry.member.realName, '').replace(/\s+/g, '') || 'member'
-  return `Desktop48-lite-生日贺卡-${name}-${dayjs(today).format('YYYYMMDD')}.png`
+  return `desktop48-lite-生日贺卡-${name}-${dayjs(today).format('YYYYMMDD')}.png`
 }
 
 /** PNG data URL → Blob：卡面只做一次 PNG 编码，剪贴板兜底载荷由 base64 还原 */

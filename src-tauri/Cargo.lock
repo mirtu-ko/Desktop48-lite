@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "Desktop48-lite"
+name = "desktop48-lite"
 version = "0.2.11"
 dependencies = [
  "aes",

@@ -1,5 +1,5 @@
 [package]
-name = "Desktop48-lite"
+name = "desktop48-lite"
 version = "0.2.11"
 description = "Desktop48 lite —— 口袋48 桌面客户端（Tauri 2 重构版）"
 authors = ["Zack"]
